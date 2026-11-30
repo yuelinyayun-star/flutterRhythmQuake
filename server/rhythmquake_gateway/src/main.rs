@@ -939,7 +939,7 @@ async fn handle_admin_proxy_add(
     state.push_commission(
         "ADMIN",
         "INFO",
-        format!("【绳网扩展】新增上游监测节点: {}", body.name),
+        format!("[节点扩展] 新增上游监测节点: {}", body.name),
         format!("路由: {} -> {}", body.route, body.upstream_url),
         json!(body),
     );
@@ -984,12 +984,12 @@ async fn handle_admin_test_commission(
         return resp;
     }
     state.push_commission(
-        "PHAETHON",
+        "FAIRY",
         "INFO",
         body.title
-            .unwrap_or_else(|| "【绳网广播】系统巡检信号".to_string()),
+            .unwrap_or_else(|| "[巡检] 系统巡检信号".to_string()),
         body.summary
-            .unwrap_or_else(|| "绳网各节点通讯正常。".to_string()),
+            .unwrap_or_else(|| "各节点通讯正常。".to_string()),
         json!({ "manual": true, "timestamp": Utc::now().to_rfc3339() }),
     );
     admin_json_resp(StatusCode::OK, json!({ "status": "ok" }))
@@ -1387,7 +1387,7 @@ mod tests {
             .unwrap();
         assert_eq!(ui_resp.status().as_u16(), 200);
         let ui_html = ui_resp.text().await.unwrap();
-        assert!(ui_html.contains("INTER-KNOT // 绳网"));
+        assert!(ui_html.contains("PROXY NETWORK // RHYTHMQUAKE"));
 
         // 3. /interknot/api/status with Admin Bearer Token
         let status_resp = client

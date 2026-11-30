@@ -510,7 +510,7 @@ impl GatewayState {
         state.push_commission(
             "SYSTEM",
             "INFO",
-            "【绳网主控】RhythmQuake Rust 高性能网关已上线",
+            "[核心] RhythmQuake Rust 高性能网关已上线",
             "KMA PEWS / SASMEX 双源实时观测 / Web 反向代理探针已完成初始化。",
             json!({ "version": "2.0.0", "engine": "Axum + Tokio" }),
         );

@@ -3,1027 +3,1197 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>INTER-KNOT // 绳网 · RHYTHMQUAKE HIGH-PERF GATEWAY</title>
+  <title>RHYTHMQUAKE // PROXY NETWORK</title>
   <style>
     :root {
-      --bg-void: #0b0c10;
-      --bg-card: #15171e;
-      --bg-card-alt: #1c1f28;
-      --bg-panel: #101218;
-      --zzz-lime: #d7ff00;
-      --zzz-lime-dim: rgba(215, 255, 0, 0.14);
-      --zzz-orange: #ff5500;
-      --zzz-cyan: #00f0ff;
-      --zzz-red: #ff2a55;
-      --zzz-green: #00ff88;
-      --text-main: #f2f4f8;
-      --text-sub: #8b92a5;
-      --text-dark: #090a0d;
-      --border-grid: #272b38;
+      --bg-dark: #07080a;
+      --card-bg: #1e2025;
+      --card-inner: #15171b;
+      --card-border: #2c3038;
+      --pill-track: #0b0c0e;
+      --pill-border: #3a3e47;
+      --zzz-lime: #b8d800;
+      --zzz-lime-bright: #d9f800;
+      --zzz-blue-top: #269eff;
+      --zzz-blue-bot: #0068d6;
+      --zzz-orange-top: #ff5925;
+      --zzz-orange-bot: #c82506;
+      --zzz-green: #38e54d;
+      --zzz-red: #ff3b5c;
+      --text-white: #f4f5f7;
+      --text-gray: #9aa0ac;
+      --text-muted: #686e7a;
     }
 
     * {
       box-sizing: border-box;
       margin: 0;
       padding: 0;
+      user-select: none;
     }
 
     body {
-      background-color: var(--bg-void);
-      color: var(--text-main);
-      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+      background-color: var(--bg-dark);
+      color: var(--text-white);
+      font-family: "MiSans", "HarmonyOS Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
       min-height: 100vh;
       overflow-x: hidden;
-      background-image:
-        radial-gradient(rgba(215, 255, 0, 0.06) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(255, 255, 255, 0.015) 1px, transparent 1px),
-        linear-gradient(rgba(255, 255, 255, 0.015) 1px, transparent 1px);
-      background-size: 24px 24px, 48px 48px, 48px 48px;
+      position: relative;
     }
 
-    /* ZZZ CRT Scanline Overlay */
-    body::after {
-      content: "";
+    /* Giant angled watermark background like "PROXY NETWORK" in the game screenshot */
+    .bg-watermark {
       position: fixed;
-      inset: 0;
+      inset: -20%;
       pointer-events: none;
-      background: repeating-linear-gradient(
-        0deg,
-        rgba(0, 0, 0, 0.14) 0px,
-        rgba(0, 0, 0, 0.14) 1px,
-        transparent 1px,
-        transparent 3px
-      );
-      z-index: 9999;
-    }
-
-    /* Hazard Caution Tape Bar */
-    .hazard-bar {
-      height: 10px;
-      background: repeating-linear-gradient(
-        -45deg,
-        var(--zzz-lime),
-        var(--zzz-lime) 14px,
-        #111319 14px,
-        #111319 28px
-      );
-      border-bottom: 2px solid #000;
-    }
-
-    /* Top Navigation Header */
-    .topbar {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      padding: 16px 28px;
-      background: rgba(16, 18, 24, 0.94);
-      border-bottom: 3px solid var(--border-grid);
-      position: sticky;
-      top: 0;
-      z-index: 100;
-      backdrop-filter: blur(12px);
-    }
-
-    .brand-group {
-      display: flex;
-      align-items: center;
-      gap: 16px;
-    }
-
-    .brand-logo {
-      background: var(--zzz-lime);
-      color: var(--text-dark);
-      font-weight: 900;
-      font-size: 20px;
-      letter-spacing: 1px;
-      padding: 8px 16px;
-      clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 10px 100%, 0 calc(100% - 10px));
-      box-shadow: 4px 4px 0 var(--zzz-orange);
-      text-transform: uppercase;
-      font-style: italic;
-    }
-
-    .brand-title {
+      z-index: 0;
       display: flex;
       flex-direction: column;
+      justify-content: center;
+      gap: 30px;
+      transform: rotate(-11deg);
+      opacity: 0.045;
+      font-weight: 900;
+      font-style: italic;
+      font-size: 130px;
+      line-height: 0.88;
+      letter-spacing: -4px;
+      color: #ffffff;
+      white-space: nowrap;
     }
 
-    .brand-title h1 {
-      font-size: 20px;
-      font-weight: 900;
-      letter-spacing: 0.5px;
+    .app-shell {
+      position: relative;
+      z-index: 1;
+      max-width: 1480px;
+      margin: 0 auto;
+      padding: 18px 28px 64px;
+    }
+
+    /* =========================================================================
+       TOP HEADER BAR (Matches Screenshot 2 top bar)
+       ========================================================================= */
+    .top-bar {
       display: flex;
       align-items: center;
-      gap: 10px;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 18px;
+      margin-bottom: 14px;
     }
 
-    .brand-title .sub {
-      font-size: 11px;
-      color: var(--text-sub);
-      font-family: "Consolas", "JetBrains Mono", monospace;
-      letter-spacing: 1.5px;
+    .top-left {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
     }
 
-    .proxy-badge {
+    /* Image 1: Yellow-green horizontal striped tag with top-right chamfer */
+    .brand-tag {
+      background: repeating-linear-gradient(
+        180deg,
+        #d8f700 0px,
+        #d8f700 3px,
+        #b5d200 3px,
+        #b5d200 4px
+      );
+      color: #090a0c;
+      font-weight: 900;
+      font-style: italic;
+      font-size: 21px;
+      letter-spacing: 1px;
+      padding: 8px 22px 8px 16px;
+      clip-path: polygon(0 0, calc(100% - 13px) 0, 100% 13px, 100% 100%, 0 100%);
       display: inline-flex;
       align-items: center;
-      gap: 8px;
-      background: var(--bg-card-alt);
-      border: 2px solid var(--zzz-lime);
-      border-radius: 999px;
-      padding: 4px 14px;
-      font-size: 12px;
-      font-weight: 800;
-      color: var(--zzz-lime);
-    }
-
-    .pulse-dot {
-      width: 9px;
-      height: 9px;
-      border-radius: 50%;
-      background: var(--zzz-green);
-      box-shadow: 0 0 10px var(--zzz-green);
-      animation: pulse 1.5s infinite;
-    }
-
-    .pulse-dot.degraded {
-      background: var(--zzz-red);
-      box-shadow: 0 0 10px var(--zzz-red);
-    }
-
-    @keyframes pulse {
-      0%, 100% { transform: scale(1); opacity: 1; }
-      50% { transform: scale(1.25); opacity: 0.65; }
-    }
-
-    /* Navigation Tabs */
-    .nav-tabs {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 10px;
-    }
-
-    .tab-btn {
-      background: var(--bg-card);
-      color: var(--text-main);
-      border: 2px solid var(--border-grid);
-      padding: 9px 18px;
-      font-weight: 900;
-      font-size: 13px;
+      gap: 6px;
+      box-shadow: 0 4px 16px rgba(216, 247, 0, 0.2);
       cursor: pointer;
-      letter-spacing: 0.5px;
-      clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 8px 100%, 0 calc(100% - 8px));
-      transition: all 0.15s ease;
+    }
+
+    .brand-tag .slashes {
+      font-weight: 900;
+      letter-spacing: -2px;
+      margin-right: 4px;
+    }
+
+    /* Red/Orange rounded pill button from top-left of Screenshot 2 */
+    .back-pill-btn {
+      width: 58px;
+      height: 40px;
+      border-radius: 999px;
+      background: linear-gradient(180deg, #ff4b1f 0%, #c12200 100%);
+      border: 3px solid #000;
+      box-shadow: inset 0 2px 3px rgba(255, 255, 255, 0.35), 0 3px 10px rgba(0, 0, 0, 0.7);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: transform 0.12s ease, filter 0.12s ease;
+    }
+
+    .back-pill-btn:hover {
+      transform: scale(1.05);
+      filter: brightness(1.1);
+    }
+
+    .back-pill-btn svg {
+      width: 24px;
+      height: 24px;
+      fill: #111;
+    }
+
+    /* User Profile Pill (Avatar + Name + Blue XP Bar + Level Number) */
+    .profile-pill {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 12px;
+      background: #14161a;
+      border: 2px solid #2b2e37;
+      border-radius: 999px;
+      padding: 5px 20px 5px 7px;
+      box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.7), 0 4px 12px rgba(0, 0, 0, 0.5);
     }
 
-    .tab-btn:hover {
-      border-color: var(--zzz-lime);
-      transform: translateY(-2px);
-    }
-
-    .tab-btn.active {
-      background: var(--zzz-lime);
-      color: var(--text-dark);
-      border-color: var(--zzz-lime);
-      box-shadow: 4px 4px 0 #000;
-    }
-
-    .tab-btn .tag {
-      font-size: 10px;
-      padding: 1px 6px;
-      border-radius: 4px;
-      background: rgba(0, 0, 0, 0.25);
-      font-family: monospace;
-    }
-
-    /* Main Container */
-    .container {
-      max-width: 1460px;
-      margin: 0 auto;
-      padding: 24px 28px 60px;
-    }
-
-    /* Top KPI Banner Strip */
-    .kpi-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-      gap: 16px;
-      margin-bottom: 24px;
-    }
-
-    .kpi-card {
-      background: var(--bg-card);
-      border: 2px solid var(--border-grid);
-      padding: 16px 20px;
+    .profile-avatar {
+      width: 42px;
+      height: 42px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 30% 30%, #ffd84d, #ff5500 70%, #2a0d00);
+      border: 2px solid #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 900;
+      font-size: 16px;
+      color: #111;
+      box-shadow: 0 0 8px rgba(255, 136, 0, 0.5);
       position: relative;
-      clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 0 100%);
-      box-shadow: 6px 6px 0 rgba(0, 0, 0, 0.65);
       overflow: hidden;
     }
 
-    .kpi-card::before {
-      content: "";
-      position: absolute;
-      left: 0;
-      top: 0;
-      bottom: 0;
-      width: 5px;
-      background: var(--zzz-lime);
-    }
-
-    .kpi-card.orange::before { background: var(--zzz-orange); }
-    .kpi-card.cyan::before { background: var(--zzz-cyan); }
-    .kpi-card.green::before { background: var(--zzz-green); }
-
-    .kpi-label {
-      font-size: 11px;
-      font-weight: 800;
-      color: var(--text-sub);
-      text-transform: uppercase;
-      letter-spacing: 1px;
+    .profile-info {
       display: flex;
-      justify-content: space-between;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 128px;
     }
 
-    .kpi-value {
-      font-size: 28px;
-      font-weight: 900;
-      font-family: "Consolas", "JetBrains Mono", monospace;
-      margin: 8px 0 4px;
-      color: var(--text-main);
-    }
-
-    .kpi-sub {
-      font-size: 12px;
-      color: var(--text-sub);
-      font-family: monospace;
-    }
-
-    /* ZZZ Style Section Box */
-    .zzz-panel {
-      background: var(--bg-card);
-      border: 2px solid var(--border-grid);
-      margin-bottom: 24px;
-      box-shadow: 8px 8px 0 rgba(0, 0, 0, 0.7);
-      position: relative;
-    }
-
-    .zzz-panel-header {
-      background: var(--bg-card-alt);
-      border-bottom: 2px solid var(--border-grid);
-      padding: 14px 20px;
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-    }
-
-    .zzz-panel-title {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      font-size: 16px;
-      font-weight: 900;
-      letter-spacing: 0.5px;
-    }
-
-    .zzz-chip {
-      background: var(--zzz-lime);
-      color: var(--text-dark);
-      font-size: 11px;
-      font-weight: 900;
-      padding: 2px 9px;
-      border-radius: 3px;
-      text-transform: uppercase;
-      font-family: monospace;
-    }
-
-    .zzz-chip.orange { background: var(--zzz-orange); color: #fff; }
-    .zzz-chip.cyan { background: var(--zzz-cyan); color: #000; }
-    .zzz-chip.red { background: var(--zzz-red); color: #fff; }
-    .zzz-chip.green { background: var(--zzz-green); color: #000; }
-
-    .zzz-panel-body {
-      padding: 20px;
-    }
-
-    /* Grid Layouts */
-    .two-col {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
-      gap: 24px;
-    }
-
-    @media (max-width: 768px) {
-      .two-col { grid-template-columns: 1fr; }
-    }
-
-    /* Info Key-Value Table */
-    .kv-list {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-      gap: 12px;
-    }
-
-    .kv-item {
-      background: var(--bg-panel);
-      border: 1px solid var(--border-grid);
-      padding: 10px 14px;
-      border-left: 3px solid var(--zzz-cyan);
-    }
-
-    .kv-item .k {
-      font-size: 11px;
-      color: var(--text-sub);
-      text-transform: uppercase;
-      font-weight: 700;
-    }
-
-    .kv-item .v {
+    .profile-name {
       font-size: 14px;
       font-weight: 800;
-      font-family: "Consolas", monospace;
-      margin-top: 4px;
-      word-break: break-all;
+      color: #fff;
+      letter-spacing: 0.3px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
     }
 
-    /* Commission Post Cards (Inter-Knot Feed Style) */
-    .feed-list {
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-      max-height: 680px;
-      overflow-y: auto;
-      padding-right: 6px;
-    }
-
-    .commission-card {
-      background: var(--bg-panel);
-      border: 2px solid var(--border-grid);
-      padding: 16px 18px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
+    .xp-track {
       position: relative;
-      transition: border-color 0.15s ease;
-      clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 0 100%);
+      height: 13px;
+      background: #090a0d;
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid #262a34;
     }
 
-    .commission-card:hover {
-      border-color: var(--zzz-lime);
+    .xp-fill {
+      height: 100%;
+      width: 92%;
+      background: linear-gradient(90deg, #0077ff 0%, #00d4ff 100%);
+      border-radius: 999px;
+      transition: width 0.3s ease;
     }
 
-    .commission-card.ALERT { border-left: 6px solid var(--zzz-orange); }
-    .commission-card.ERROR { border-left: 6px solid var(--zzz-red); }
-    .commission-card.WARN { border-left: 6px solid var(--zzz-lime); }
-    .commission-card.INFO { border-left: 6px solid var(--zzz-cyan); }
+    .xp-text {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      padding-left: 8px;
+      font-size: 10px;
+      font-weight: 900;
+      font-family: "Consolas", monospace;
+      color: #fff;
+      text-shadow: 0 1px 2px #000;
+    }
 
-    .commission-top {
+    .profile-level {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      line-height: 1;
+      padding-left: 6px;
+      border-left: 1px solid #2b2f3a;
+    }
+
+    .profile-level .num {
+      font-size: 22px;
+      font-weight: 900;
+      color: #fff;
+      font-style: italic;
+    }
+
+    .profile-level .lbl {
+      font-size: 8px;
+      font-weight: 800;
+      color: var(--text-gray);
+      letter-spacing: 0.5px;
+      margin-top: 2px;
+    }
+
+    /* Main Switcher Pill (Right side of Top Bar, like 推送 / 日程) */
+    .main-switcher {
+      display: flex;
+      align-items: center;
+      background: var(--pill-track);
+      border: 3px solid var(--pill-border);
+      border-radius: 999px;
+      padding: 3px;
+      position: relative;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.7);
+    }
+
+    .main-tab {
+      position: relative;
+      border: none;
+      background: transparent;
+      color: var(--text-white);
+      font-size: 18px;
+      font-weight: 900;
+      font-style: italic;
+      padding: 8px 54px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: all 0.16s ease;
+      letter-spacing: 1px;
+    }
+
+    .main-tab.active {
+      background: repeating-linear-gradient(
+        180deg,
+        #cce800 0px,
+        #cce800 3px,
+        #b0ca00 3px,
+        #b0ca00 4px
+      );
+      color: #0b0c0e;
+      box-shadow: 0 0 16px rgba(204, 232, 0, 0.35);
+    }
+
+    /* Comic NEW! Badge */
+    .new-badge {
+      position: absolute;
+      top: -9px;
+      left: 14px;
+      background: #000;
+      color: var(--zzz-lime-bright);
+      font-size: 11px;
+      font-weight: 900;
+      font-style: italic;
+      padding: 1px 5px;
+      border-radius: 4px;
+      border: 1.5px solid var(--zzz-lime-bright);
+      letter-spacing: 0.5px;
+      transform: rotate(-4deg);
+      pointer-events: none;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.8);
+    }
+
+    /* Sub-Filter Pill Bar (Right-aligned below main switcher, like 全部 / Fairy精选 / 求助信息) */
+    .sub-bar-row {
       display: flex;
       justify-content: space-between;
       align-items: center;
       flex-wrap: wrap;
-      gap: 8px;
+      gap: 12px;
+      margin-bottom: 22px;
     }
 
-    .commission-author {
+    .status-strip {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 14px;
+      flex-wrap: wrap;
       font-size: 12px;
       font-weight: 800;
-      font-family: monospace;
+      color: var(--text-gray);
     }
 
-    .commission-time {
-      font-size: 11px;
-      color: var(--text-sub);
-      font-family: monospace;
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      background: #14161b;
+      border: 1.5px solid #2b2f3a;
+      border-radius: 999px;
+      padding: 5px 14px;
     }
 
-    .commission-title {
-      font-size: 15px;
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--zzz-green);
+      box-shadow: 0 0 8px var(--zzz-green);
+    }
+
+    .dot.warn {
+      background: var(--zzz-red);
+      box-shadow: 0 0 8px var(--zzz-red);
+    }
+
+    .sub-switcher {
+      display: inline-flex;
+      align-items: center;
+      background: var(--pill-track);
+      border: 2px solid var(--pill-border);
+      border-radius: 999px;
+      padding: 2px;
+    }
+
+    .sub-tab {
+      position: relative;
+      border: none;
+      background: transparent;
+      color: var(--text-white);
+      font-size: 14px;
       font-weight: 900;
-      color: var(--text-main);
+      font-style: italic;
+      padding: 6px 28px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: all 0.15s ease;
     }
 
-    .commission-summary {
-      font-size: 13px;
-      color: var(--text-sub);
-      line-height: 1.5;
+    .sub-tab.active {
+      background: var(--zzz-lime);
+      color: #090a0c;
     }
 
-    .commission-payload {
-      background: #08090c;
-      border: 1px solid #222634;
-      padding: 10px;
-      font-family: "Consolas", monospace;
-      font-size: 11px;
-      color: #a9ff68;
-      overflow-x: auto;
-      max-height: 160px;
-      display: none;
-    }
-
-    .commission-card.expanded .commission-payload {
-      display: block;
-    }
-
-    /* Proxy Node Grid */
-    .proxy-grid {
+    /* =========================================================================
+       4-COLUMN WATERFALL MASONRY CARDS (Matches Screenshot 2 Cards)
+       ========================================================================= */
+    .masonry-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
-      gap: 16px;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 20px;
+      align-items: start;
     }
 
-    .proxy-node-card {
-      background: var(--bg-panel);
-      border: 2px solid var(--border-grid);
+    @media (max-width: 1280px) {
+      .masonry-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
+    @media (max-width: 940px) {
+      .masonry-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 600px) {
+      .masonry-grid { grid-template-columns: 1fr; }
+    }
+
+    .masonry-col {
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .post-card {
+      position: relative;
+      background: var(--card-bg);
+      border: 3px solid #000;
+      border-radius: 20px;
+      overflow: hidden;
+      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+      cursor: pointer;
+    }
+
+    .post-card:hover {
+      transform: translateY(-4px);
+      border-color: var(--zzz-lime-bright);
+      box-shadow: 0 14px 32px rgba(0, 0, 0, 0.85), 0 0 0 2px rgba(217, 248, 0, 0.35);
+    }
+
+    .post-card .card-new {
+      position: absolute;
+      top: 8px;
+      right: 12px;
+      z-index: 5;
+      background: rgba(0, 0, 0, 0.82);
+      color: var(--zzz-lime-bright);
+      font-size: 12px;
+      font-weight: 900;
+      font-style: italic;
+      padding: 1px 7px;
+      border-radius: 5px;
+      border: 1.5px solid var(--zzz-lime-bright);
+    }
+
+    /* Card Cover Graphic Area */
+    .card-cover {
+      position: relative;
+      width: 100%;
+      min-height: 155px;
       padding: 16px;
       display: flex;
       flex-direction: column;
-      gap: 10px;
-      position: relative;
+      justify-content: space-between;
+      overflow: hidden;
+      border-bottom: 2px solid #121317;
     }
 
-    .proxy-node-card.ok { border-top: 4px solid var(--zzz-green); }
-    .proxy-node-card.fail { border-top: 4px solid var(--zzz-red); }
-    .proxy-node-card.off { border-top: 4px solid #555; opacity: 0.65; }
+    .card-cover.tall {
+      min-height: 215px;
+    }
 
-    .proxy-node-head {
+    .card-cover.theme-kma {
+      background:
+        radial-gradient(circle at 75% 30%, rgba(0, 212, 255, 0.32), transparent 60%),
+        linear-gradient(135deg, #0b192c 0%, #112d4e 55%, #0a111a 100%);
+    }
+
+    .card-cover.theme-sasmex {
+      background:
+        radial-gradient(circle at 25% 35%, rgba(255, 115, 0, 0.38), transparent 60%),
+        linear-gradient(135deg, #2b1208 0%, #4a1c0d 55%, #120907 100%);
+    }
+
+    .card-cover.theme-fairy {
+      background:
+        radial-gradient(circle at 50% 25%, rgba(166, 77, 255, 0.42), rgba(0, 240, 255, 0.2) 55%, transparent 75%),
+        linear-gradient(160deg, #1b1136 0%, #132542 60%, #0d1017 100%);
+    }
+
+    .card-cover.theme-matrix {
+      background:
+        radial-gradient(circle at 70% 40%, rgba(184, 216, 0, 0.3), transparent 60%),
+        linear-gradient(140deg, #131c0d 0%, #1c2b12 55%, #0e1116 100%);
+    }
+
+    .card-cover.theme-alert {
+      background:
+        radial-gradient(circle at 50% 40%, rgba(255, 42, 85, 0.45), transparent 65%),
+        linear-gradient(135deg, #3a0814 0%, #1e070d 100%);
+    }
+
+    /* Glossy Blue Pill Tag in Top-Left of Cover (like 🔵 Fairy精选 / 委托) */
+    .cover-badge {
+      align-self: flex-start;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 14px;
+      border-radius: 999px;
+      background: linear-gradient(180deg, var(--zzz-blue-top) 0%, var(--zzz-blue-bot) 100%);
+      border: 1.5px solid rgba(255, 255, 255, 0.45);
+      box-shadow: 0 3px 8px rgba(0, 0, 0, 0.55), inset 0 1px 1px rgba(255, 255, 255, 0.45);
+      color: #fff;
+      font-size: 12px;
+      font-weight: 900;
+      letter-spacing: 0.4px;
+      z-index: 2;
+    }
+
+    .cover-badge.orange {
+      background: linear-gradient(180deg, #ff7b29 0%, #d43800 100%);
+    }
+
+    .cover-badge.green {
+      background: linear-gradient(180deg, #2fd65b 0%, #0b8f2f 100%);
+    }
+
+    .cover-badge.purple {
+      background: linear-gradient(180deg, #9d4edd 0%, #5a189a 100%);
+    }
+
+    /* Visual Telemetry Display Inside Cover */
+    .cover-visual {
+      margin: 14px 0 22px;
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 12px;
+      z-index: 2;
+    }
+
+    .cover-big-metric {
+      font-size: 34px;
+      font-weight: 900;
+      font-family: "Consolas", "JetBrains Mono", monospace;
+      color: #fff;
+      line-height: 1;
+      text-shadow: 0 4px 14px rgba(0, 0, 0, 0.7);
+    }
+
+    .cover-big-metric small {
+      font-size: 13px;
+      font-weight: 800;
+      color: rgba(255, 255, 255, 0.75);
+      margin-left: 4px;
+    }
+
+    .cover-mini-tags {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-end;
+      gap: 4px;
+      font-family: "Consolas", monospace;
+      font-size: 11px;
+      color: rgba(255, 255, 255, 0.85);
+    }
+
+    .cover-mini-tags span {
+      background: rgba(0, 0, 0, 0.48);
+      padding: 2px 8px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+    }
+
+    /* Card Body with Overlapping Avatar + Author + [!] Title + Description */
+    .card-body {
+      padding: 0 16px 16px;
+      position: relative;
+      background: var(--card-bg);
+    }
+
+    .author-row {
+      display: flex;
+      align-items: flex-end;
+      gap: 10px;
+      margin-top: -22px;
+      margin-bottom: 10px;
+      position: relative;
+      z-index: 3;
+    }
+
+    .author-avatar {
+      width: 44px;
+      height: 44px;
+      border-radius: 50%;
+      border: 2.5px solid #0e0f12;
+      background: #2c313c;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 900;
+      font-size: 14px;
+      color: #fff;
+      box-shadow: 0 3px 8px rgba(0, 0, 0, 0.6);
+      flex-shrink: 0;
+    }
+
+    .author-avatar.av-fairy {
+      background: linear-gradient(135deg, #00e1ff, #0051ff);
+      color: #050811;
+    }
+    .author-avatar.av-kma {
+      background: linear-gradient(135deg, #4facfe, #00f2fe);
+      color: #05121c;
+    }
+    .author-avatar.av-sasmex {
+      background: linear-gradient(135deg, #ff8008, #ffc837);
+      color: #1c0c02;
+    }
+    .author-avatar.av-proxy {
+      background: linear-gradient(135deg, #b8d800, #56ab2f);
+      color: #0c1404;
+    }
+
+    .author-name {
+      font-size: 12px;
+      font-weight: 800;
+      color: var(--text-gray);
+      padding-bottom: 3px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .post-title {
+      font-size: 15px;
+      font-weight: 900;
+      line-height: 1.38;
+      color: var(--text-white);
+      margin-bottom: 7px;
+      display: flex;
+      align-items: flex-start;
+      gap: 6px;
+    }
+
+    .post-title.highlight-blue {
+      color: #32a8ff;
+    }
+
+    .post-title.highlight-orange {
+      color: #ff7b3a;
+    }
+
+    /* Blue square [!] icon from Screenshot 2 */
+    .bang-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 18px;
+      height: 18px;
+      border-radius: 4px;
+      background: #2498ff;
+      color: #0b0c10;
+      font-weight: 900;
+      font-size: 13px;
+      font-style: normal;
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+
+    .bang-icon.orange { background: #ff6a2b; }
+    .bang-icon.lime { background: var(--zzz-lime-bright); }
+
+    .post-desc {
+      font-size: 13px;
+      color: var(--text-gray);
+      line-height: 1.5;
+    }
+
+    /* Expandable Telemetry Detail drawer inside card */
+    .post-detail {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px dashed #323642;
+      font-family: "Consolas", "JetBrains Mono", monospace;
+      font-size: 11px;
+      color: #c5ccd9;
+      display: none;
+    }
+
+    .post-card.expanded .post-detail {
+      display: block;
+    }
+
+    .detail-kv {
       display: flex;
       justify-content: space-between;
-      align-items: flex-start;
+      padding: 3px 0;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.04);
       gap: 8px;
     }
 
-    .proxy-node-name {
+    .detail-kv span:first-child {
+      color: var(--text-muted);
+    }
+
+    .detail-json {
+      margin-top: 8px;
+      background: #0c0d10;
+      border: 1px solid #262932;
+      border-radius: 8px;
+      padding: 8px;
+      color: var(--zzz-lime-bright);
+      max-height: 180px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+
+    /* =========================================================================
+       SCHEDULE / ADMIN MANAGEMENT VIEW (Second Main Pill Tab)
+       ========================================================================= */
+    .view-panel {
+      display: none;
+    }
+    .view-panel.active {
+      display: block;
+    }
+
+    .admin-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(440px, 1fr));
+      gap: 22px;
+    }
+
+    @media (max-width: 640px) {
+      .admin-grid { grid-template-columns: 1fr; }
+    }
+
+    .zzz-dialog-card {
+      background: var(--card-bg);
+      border: 3px solid #000;
+      border-radius: 22px;
+      overflow: hidden;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.75);
+      margin-bottom: 22px;
+    }
+
+    .zzz-dialog-head {
+      background: #14161a;
+      padding: 14px 20px;
+      border-bottom: 2px solid #282c35;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .zzz-dialog-title {
+      font-size: 16px;
       font-weight: 900;
-      font-size: 14px;
+      font-style: italic;
+      display: flex;
+      align-items: center;
+      gap: 10px;
     }
 
-    .proxy-node-route {
-      font-family: monospace;
-      font-size: 12px;
-      color: var(--zzz-cyan);
-      background: rgba(0, 240, 255, 0.08);
-      padding: 2px 6px;
-      display: inline-block;
-      margin-top: 3px;
-    }
-
-    /* Buttons & Inputs */
-    .zzz-btn {
-      background: var(--zzz-lime);
-      color: var(--text-dark);
-      border: 2px solid #000;
-      padding: 8px 16px;
-      font-weight: 900;
-      font-size: 12px;
-      cursor: pointer;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      box-shadow: 3px 3px 0 #000;
-      transition: transform 0.1s ease, background 0.15s ease;
-    }
-
-    .zzz-btn:hover {
-      background: #e5ff44;
-      transform: translate(-1px, -1px);
-    }
-
-    .zzz-btn:active {
-      transform: translate(1px, 1px);
-    }
-
-    .zzz-btn.orange { background: var(--zzz-orange); color: #fff; }
-    .zzz-btn.cyan { background: var(--zzz-cyan); color: #000; }
-    .zzz-btn.red { background: var(--zzz-red); color: #fff; }
-    .zzz-btn.ghost {
-      background: var(--bg-card-alt);
-      color: var(--text-main);
-      border-color: var(--border-grid);
-    }
-
-    .zzz-input, .zzz-select {
-      background: #0a0c10;
-      color: var(--text-main);
-      border: 2px solid var(--border-grid);
-      padding: 8px 12px;
-      font-family: "Consolas", monospace;
-      font-size: 13px;
-      outline: none;
-      width: 100%;
-    }
-
-    .zzz-input:focus, .zzz-select:focus {
-      border-color: var(--zzz-lime);
+    .zzz-dialog-body {
+      padding: 20px;
     }
 
     .form-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-      gap: 16px;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 14px;
     }
 
-    .form-field {
+    .field {
       display: flex;
       flex-direction: column;
       gap: 6px;
     }
 
-    .form-field label {
+    .field label {
       font-size: 11px;
       font-weight: 800;
-      color: var(--text-sub);
-      text-transform: uppercase;
+      color: var(--text-gray);
     }
 
-    /* Data Table */
-    .zzz-table {
+    .pill-input, .pill-select {
+      background: #0d0e12;
+      color: var(--text-white);
+      border: 2px solid #2e323d;
+      border-radius: 12px;
+      padding: 9px 14px;
+      font-size: 13px;
+      font-family: "Consolas", monospace;
+      outline: none;
+      width: 100%;
+    }
+
+    .pill-input:focus, .pill-select:focus {
+      border-color: var(--zzz-lime-bright);
+    }
+
+    .pill-btn {
+      background: repeating-linear-gradient(
+        180deg,
+        #d8f700 0px,
+        #d8f700 3px,
+        #b8d400 3px,
+        #b8d400 4px
+      );
+      color: #090a0c;
+      border: 2px solid #000;
+      border-radius: 999px;
+      padding: 9px 22px;
+      font-weight: 900;
+      font-style: italic;
+      font-size: 13px;
+      cursor: pointer;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+      transition: transform 0.12s ease, filter 0.12s ease;
+    }
+
+    .pill-btn:hover {
+      transform: translateY(-1px);
+      filter: brightness(1.06);
+    }
+
+    .pill-btn.blue {
+      background: linear-gradient(180deg, var(--zzz-blue-top), var(--zzz-blue-bot));
+      color: #fff;
+    }
+
+    .pill-btn.orange {
+      background: linear-gradient(180deg, var(--zzz-orange-top), var(--zzz-orange-bot));
+      color: #fff;
+    }
+
+    .pill-btn.dark {
+      background: #282c35;
+      color: var(--text-white);
+    }
+
+    .client-table {
       width: 100%;
       border-collapse: collapse;
-      font-size: 13px;
-    }
-
-    .zzz-table th, .zzz-table td {
-      padding: 10px 12px;
-      text-align: left;
-      border-bottom: 1px solid var(--border-grid);
+      font-size: 12px;
       font-family: "Consolas", monospace;
     }
 
-    .zzz-table th {
-      color: var(--zzz-lime);
+    .client-table th, .client-table td {
+      padding: 10px 12px;
+      text-align: left;
+      border-bottom: 1px solid #2a2e38;
+    }
+
+    .client-table th {
+      color: var(--zzz-lime-bright);
       font-size: 11px;
-      text-transform: uppercase;
-      background: rgba(255, 255, 255, 0.02);
     }
 
-    .tab-section {
-      display: none;
-    }
-
-    .tab-section.active {
-      display: block;
-    }
-
-    .toast-banner {
+    /* Bottom-right UID & Signal bars from Screenshot 2 */
+    .uid-footer {
       position: fixed;
-      bottom: 24px;
+      right: 18px;
+      bottom: 10px;
+      z-index: 50;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      background: rgba(10, 11, 14, 0.85);
+      padding: 4px 12px;
+      border-radius: 999px;
+      border: 1px solid #252830;
+      font-family: "Consolas", monospace;
+      font-size: 11px;
+      color: var(--text-gray);
+    }
+
+    .signal-bars {
+      display: inline-flex;
+      align-items: flex-end;
+      gap: 2px;
+      height: 11px;
+    }
+
+    .signal-bars i {
+      display: block;
+      width: 3px;
+      background: var(--zzz-lime-bright);
+      border-radius: 1px;
+    }
+    .signal-bars i:nth-child(1) { height: 4px; }
+    .signal-bars i:nth-child(2) { height: 7px; }
+    .signal-bars i:nth-child(3) { height: 11px; }
+
+    .toast {
+      position: fixed;
+      bottom: 44px;
       right: 24px;
-      background: var(--zzz-lime);
-      color: #000;
+      z-index: 1000;
+      background: var(--zzz-lime-bright);
+      color: #090a0c;
       border: 3px solid #000;
-      box-shadow: 6px 6px 0 var(--zzz-orange);
-      padding: 12px 20px;
+      border-radius: 999px;
+      padding: 10px 22px;
       font-weight: 900;
+      font-style: italic;
       font-size: 13px;
-      z-index: 9000;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.8);
       display: none;
     }
   </style>
 </head>
 <body>
-  <div class="hazard-bar"></div>
+  <!-- Giant angled background watermark matching the game UI -->
+  <div class="bg-watermark">
+    <div>PROXY NETWORK // RHYTHMQUAKE</div>
+    <div>INTER-KNOT // SEISMIC RELAY</div>
+    <div>PROXY NETWORK // FAIRY SYSTEM</div>
+  </div>
 
-  <header class="topbar">
-    <div class="brand-group">
-      <div class="brand-logo">INTER-KNOT // 绳网</div>
-      <div class="brand-title">
-        <h1>
-          RHYTHMQUAKE GATEWAY
-          <span class="zzz-chip">RUST v2.0</span>
-        </h1>
-        <div class="sub">NEW ERIDU SEISMIC &amp; METEO RELAY NETWORK // PROXY NODE:PHAETHON</div>
+  <div class="app-shell">
+    <!-- TOP BAR (Matches Screenshot 1 & 2) -->
+    <header class="top-bar">
+      <div class="top-left">
+        <!-- Red/Orange pill button -->
+        <button class="back-pill-btn" title="立即刷新网关状态" onclick="refreshAll()">
+          <svg viewBox="0 0 24 24">
+            <path d="M12 5V2L7 6l5 4V7c3.31 0 6 2.69 6 6 0 2.97-2.16 5.43-5 5.91v2.02c3.95-.49 7-3.85 7-7.93 0-4.42-3.58-8-8-8zm-6 8c0-1.65.67-3.15 1.76-4.24L6.34 7.34C4.9 8.79 4 10.79 4 13c0 4.08 3.05 7.44 7 7.93v-2.02c-2.84-.48-5-2.94-5-5.91z"/>
+          </svg>
+        </button>
+
+        <!-- Image 1: Yellow-green horizontal striped chamfered tag (without writing those two characters) -->
+        <div class="brand-tag" onclick="switchMainView('feed')">
+          <span class="slashes">//</span>
+          <span>RHYTHMQUAKE</span>
+        </div>
+
+        <!-- User Profile Pill with Avatar, Name, Blue Progress Bar, and Level -->
+        <div class="profile-pill">
+          <div class="profile-avatar">RQ</div>
+          <div class="profile-info">
+            <div class="profile-name">
+              <span>悦琳雅韵</span>
+            </div>
+            <div class="xp-track">
+              <div class="xp-fill" id="xp-bar-fill"></div>
+              <div class="xp-text" id="xp-bar-text">0 / 265</div>
+            </div>
+          </div>
+          <div class="profile-level">
+            <span class="num" id="level-num">60</span>
+            <span class="lbl">LEVEL</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Main Top-Right Capsule Switcher: 推送 / 日程(主控) -->
+      <div class="main-switcher">
+        <button class="main-tab active" id="main-tab-feed" onclick="switchMainView('feed')">
+          <span class="new-badge">NEW!</span>
+          <span>推送</span>
+        </button>
+        <button class="main-tab" id="main-tab-admin" onclick="switchMainView('admin')">
+          <span class="new-badge" id="admin-new-badge" style="display:none;">AUTH</span>
+          <span>主控日程</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- SUB-HEADER FILTER PILLS (Matches 全部 / Fairy精选 / 求助信息) -->
+    <div class="sub-bar-row" id="sub-filter-row">
+      <div class="status-strip">
+        <div class="status-pill">
+          <span class="dot" id="core-health-dot"></span>
+          <span id="core-health-label">正在同步节点状态...</span>
+        </div>
+        <div class="status-pill">
+          <span>WS 终端: <strong id="top-ws-count" style="color:#fff;">0</strong></span>
+        </div>
+        <div class="status-pill">
+          <span>运行时长: <strong id="top-uptime" style="color:#fff;">--</strong></span>
+        </div>
+      </div>
+
+      <div class="sub-switcher">
+        <button class="sub-tab active" data-filter="all" onclick="setFilter('all', this)">
+          <span class="new-badge">NEW!</span>
+          <span>全部</span>
+        </button>
+        <button class="sub-tab" data-filter="fairy" onclick="setFilter('fairy', this)">
+          <span>Fairy精选</span>
+        </button>
+        <button class="sub-tab" data-filter="proxy" onclick="setFilter('proxy', this)">
+          <span>代理源矩阵</span>
+        </button>
+        <button class="sub-tab" data-filter="alert" onclick="setFilter('alert', this)">
+          <span class="new-badge" id="badge-alert-new" style="display:none;">NEW!</span>
+          <span>求助与归档</span>
+        </button>
       </div>
     </div>
 
-    <div class="nav-tabs">
-      <button class="tab-btn active" onclick="switchTab('overview')">
-        <span>01 // 绳网总览</span>
-        <span class="tag">STATUS</span>
-      </button>
-      <button class="tab-btn" onclick="switchTab('commissions')">
-        <span>02 // 实时情报流</span>
-        <span class="tag" id="badge-feed-count">0</span>
-      </button>
-      <button class="tab-btn" onclick="switchTab('upstreams')">
-        <span>03 // 代理源矩阵</span>
-        <span class="tag" id="badge-proxy-count">11</span>
-      </button>
-      <button class="tab-btn" onclick="switchTab('admin')">
-        <span>04 // 哲/铃主控台</span>
-        <span class="tag">ADMIN</span>
-      </button>
-    </div>
-
-    <div class="proxy-badge">
-      <span class="pulse-dot" id="global-dot"></span>
-      <span id="global-status-text">SYNCING...</span>
-    </div>
-  </header>
-
-  <main class="container">
-    <!-- Top KPI Strip -->
-    <div class="kpi-grid">
-      <div class="kpi-card">
-        <div class="kpi-label">
-          <span>KMA PEWS 实时测站帧</span>
-          <span class="zzz-chip" id="kpi-kma-badge">INIT</span>
-        </div>
-        <div class="kpi-value" id="kpi-kma-frames">0</div>
-        <div class="kpi-sub" id="kpi-kma-sub">测站数: -- | 帧龄: --s | RTT: --ms</div>
-      </div>
-
-      <div class="kpi-card orange">
-        <div class="kpi-label">
-          <span>SASMEX / SASNO 实时通道</span>
-          <span class="zzz-chip orange" id="kpi-sasmex-badge">FIRESTORE</span>
-        </div>
-        <div class="kpi-value" id="kpi-sasmex-updates">0</div>
-        <div class="kpi-sub" id="kpi-sasmex-sub">主源: -- | HTTP: -- | 轮询: --s</div>
-      </div>
-
-      <div class="kpi-card cyan">
-        <div class="kpi-label">
-          <span>活跃 WebSocket 终端</span>
-          <span class="zzz-chip cyan">LIVE WS</span>
-        </div>
-        <div class="kpi-value" id="kpi-ws-clients">0</div>
-        <div class="kpi-sub" id="kpi-ws-sub">KMA: 0 | EEW: 0 | SASMEX: 0</div>
-      </div>
-
-      <div class="kpi-card green">
-        <div class="kpi-label">
-          <span>聚合 API 探针健康率</span>
-          <span class="zzz-chip green" id="kpi-proxy-badge">11 NODES</span>
-        </div>
-        <div class="kpi-value" id="kpi-proxy-ratio">-- / --</div>
-        <div class="kpi-sub" id="kpi-uptime-sub">网关运行时长: --</div>
-      </div>
-    </div>
-
-    <!-- TAB 1: OVERVIEW -->
-    <section id="tab-overview" class="tab-section active">
-      <div class="two-col">
-        <!-- KMA PEWS Engine Card -->
-        <div class="zzz-panel">
-          <div class="zzz-panel-header">
-            <div class="zzz-panel-title">
-              <span class="zzz-chip">NODE-01</span>
-              <span>韩国气象厅 KMA PEWS 二进制中继引擎</span>
-            </div>
-            <span class="zzz-chip green" id="kma-panel-status">ONLINE</span>
-          </div>
-          <div class="zzz-panel-body">
-            <div class="kv-list">
-              <div class="kv-item">
-                <div class="k">远端时钟基准</div>
-                <div class="v" id="kma-clock-sync">KMA-ST</div>
-              </div>
-              <div class="kv-item">
-                <div class="k">ST 校时往返延迟</div>
-                <div class="v" id="kma-rtt">-- ms</div>
-              </div>
-              <div class="kv-item">
-                <div class="k">最新帧时间戳 (UTC)</div>
-                <div class="v" id="kma-last-frame">--</div>
-              </div>
-              <div class="kv-item">
-                <div class="k">当前加载测站总数</div>
-                <div class="v" id="kma-station-count">--</div>
-              </div>
-              <div class="kv-item">
-                <div class="k">当前帧 Phase / Event ID</div>
-                <div class="v" id="kma-phase-event">--</div>
-              </div>
-              <div class="kv-item">
-                <div class="k">最新帧 MD5 摘要</div>
-                <div class="v" id="kma-md5">--</div>
-              </div>
-              <div class="kv-item">
-                <div class="k">异常归档队列 (KMA)</div>
-                <div class="v" id="kma-archive-stat">--</div>
-              </div>
-              <div class="kv-item">
-                <div class="k">连续失败 / 官方 HTTP</div>
-                <div class="v" id="kma-fail-http">0 / 200</div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- SASMEX Dual Engine Card -->
-        <div class="zzz-panel">
-          <div class="zzz-panel-header">
-            <div class="zzz-panel-title">
-              <span class="zzz-chip orange">NODE-02</span>
-              <span>墨西哥 SASMEX 实时预警与双连接对照</span>
-            </div>
-            <span class="zzz-chip green" id="sasmex-panel-status">ONLINE</span>
-          </div>
-          <div class="zzz-panel-body">
-            <div class="kv-list">
-              <div class="kv-item">
-                <div class="k">当前 APP 主推送源</div>
-                <div class="v" id="sasmex-primary-src">firestore</div>
-              </div>
-              <div class="kv-item">
-                <div class="k">Firestore 状态 &amp; 轮询龄</div>
-                <div class="v" id="sasmex-fs-stat">--</div>
-              </div>
-              <div class="kv-item">
-                <div class="k">Firestore 去重 / 忽略旧报</div>
-                <div class="v" id="sasmex-fs-dedup">--</div>
-              </div>
-              <div class="kv-item">
-                <div class="k">Sidesis Socket.IO 状态</div>
-                <div class="v" id="sasmex-io-stat">--</div>
-              </div>
-              <div class="kv-item">
-                <div class="k">Socket.IO 帧统计 (总/业务/有效)</div>
-                <div class="v" id="sasmex-io-frames">--</div>
-              </div>
-              <div class="kv-item">
-                <div class="k">CAP 正式警报归档源</div>
-                <div class="v" id="sasmex-cap-stat">--</div>
-              </div>
-              <div class="kv-item">
-                <div class="k">最新观测事件 ID</div>
-                <div class="v" id="sasmex-latest-id">--</div>
-              </div>
-              <div class="kv-item">
-                <div class="k">SASMEX 归档统计 (主/对照)</div>
-                <div class="v" id="sasmex-archive-stat">--</div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Recent Inter-Knot Posts Preview -->
-      <div class="zzz-panel">
-        <div class="zzz-panel-header">
-          <div class="zzz-panel-title">
-            <span class="zzz-chip cyan">INTER-KNOT FEED</span>
-            <span>最新绳网情报委托贴（点击卡片展开原始报文 JSON）</span>
-          </div>
-          <button class="zzz-btn ghost" onclick="switchTab('commissions')">查看完整情报流 &rarr;</button>
-        </div>
-        <div class="zzz-panel-body">
-          <div class="feed-list" id="overview-feed-list"></div>
-        </div>
+    <!-- =====================================================================
+         VIEW 1: 4-COLUMN WATERFALL FEED (推送)
+         ===================================================================== -->
+    <section id="view-feed" class="view-panel active">
+      <div class="masonry-grid" id="masonry-container">
+        <div class="masonry-col" id="mcol-0"></div>
+        <div class="masonry-col" id="mcol-1"></div>
+        <div class="masonry-col" id="mcol-2"></div>
+        <div class="masonry-col" id="mcol-3"></div>
       </div>
     </section>
 
-    <!-- TAB 2: COMMISSIONS & ARCHIVES -->
-    <section id="tab-commissions" class="tab-section">
-      <div class="two-col">
-        <div class="zzz-panel">
-          <div class="zzz-panel-header">
-            <div class="zzz-panel-title">
-              <span class="zzz-chip">LIVE STREAM</span>
-              <span>绳网实时地震预警 / 测站 / 系统情报流</span>
-            </div>
-            <button class="zzz-btn" onclick="refreshAll()">立即同步</button>
+    <!-- =====================================================================
+         VIEW 2: ADMIN & SCHEDULE CONSOLE (主控日程)
+         ===================================================================== -->
+    <section id="view-admin" class="view-panel">
+      <!-- Auth Bar -->
+      <div class="zzz-dialog-card">
+        <div class="zzz-dialog-head">
+          <div class="zzz-dialog-title">
+            <span class="cover-badge">◉ Fairy 权限认证</span>
+            <span>管理员密钥验证 (RQ_ADMIN_TOKEN)</span>
           </div>
-          <div class="zzz-panel-body">
-            <div class="feed-list" id="full-feed-list"></div>
-          </div>
+          <span class="cover-badge green" id="admin-lock-badge">未解锁</span>
         </div>
-
-        <div class="zzz-panel">
-          <div class="zzz-panel-header">
-            <div class="zzz-panel-title">
-              <span class="zzz-chip orange">EVIDENCE VAULT</span>
-              <span>本地原文 ZIP 证据包与异常归档记录</span>
-            </div>
-          </div>
-          <div class="zzz-panel-body">
-            <div class="feed-list" id="archive-vault-list"></div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 3: UPSTREAM MATRIX -->
-    <section id="tab-upstreams" class="tab-section">
-      <div class="zzz-panel">
-        <div class="zzz-panel-header">
-          <div class="zzz-panel-title">
-            <span class="zzz-chip green">UPSTREAM MATRIX</span>
-            <span>RhythmQuake 聚合数据源 &amp; Nginx 反向代理节点健康矩阵</span>
-          </div>
-          <div style="display:flex; gap:10px;">
-            <button class="zzz-btn" onclick="triggerManualProbe()">立即全量探测</button>
-          </div>
-        </div>
-        <div class="zzz-panel-body">
-          <div class="proxy-grid" id="proxy-matrix-grid"></div>
-        </div>
-      </div>
-    </section>
-
-    <!-- TAB 4: ADMIN CONSOLE -->
-    <section id="tab-admin" class="tab-section">
-      <div class="zzz-panel">
-        <div class="zzz-panel-header">
-          <div class="zzz-panel-title">
-            <span class="zzz-chip orange">PHAETHON AUTH</span>
-            <span>法厄同管理密钥验证（保存在本地浏览器会话）</span>
-          </div>
-          <span class="zzz-chip" id="admin-auth-indicator">READY</span>
-        </div>
-        <div class="zzz-panel-body">
+        <div class="zzz-dialog-body">
           <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:flex-end;">
-            <div class="form-field" style="flex:1; min-width:260px;">
-              <label>ADMIN BEARER TOKEN (RQ_ADMIN_TOKEN)</label>
-              <input type="password" id="admin-token-input" class="zzz-input" placeholder="输入管理员密钥 (RQ_ADMIN_TOKEN 或启动日志自动生成的随机密钥)..." />
+            <div class="field" style="flex:1; min-width:260px;">
+              <label>ADMIN BEARER TOKEN (粘贴服务器生成的随机密码)</label>
+              <input type="password" id="admin-token-input" class="pill-input" placeholder="输入 ik-... 管理密码" />
             </div>
-            <button class="zzz-btn" onclick="saveAdminToken()">锁定密钥并加载配置</button>
-            <button class="zzz-btn cyan" onclick="sendTestCommission()">发送测试绳网广播</button>
+            <button class="pill-btn" onclick="saveAdminToken()">验证并解锁主控台</button>
+            <button class="pill-btn blue" onclick="triggerManualProbe()">立即全量探测上游</button>
+            <button class="pill-btn orange" onclick="sendTestCommission()">发布巡检推送帖</button>
           </div>
         </div>
       </div>
 
-      <div class="two-col">
-        <!-- Dynamic Runtime Config Editor -->
-        <div class="zzz-panel">
-          <div class="zzz-panel-header">
-            <div class="zzz-panel-title">
-              <span class="zzz-chip">RUNTIME TUNING</span>
-              <span>动态数据源热切换与轮询参数调节</span>
+      <div class="admin-grid">
+        <!-- Hot Runtime Config -->
+        <div class="zzz-dialog-card">
+          <div class="zzz-dialog-head">
+            <div class="zzz-dialog-title">
+              <span class="cover-badge">实时中继热调优</span>
+              <span>零停机切换数据源与轮询参数</span>
             </div>
           </div>
-          <div class="zzz-panel-body">
+          <div class="zzz-dialog-body">
             <div class="form-grid">
-              <div class="form-field">
-                <label>KMA PEWS 实时采集开关</label>
-                <select id="cfg-kma-enabled" class="zzz-select">
-                  <option value="true">ENABLED (开启实时轮询)</option>
-                  <option value="false">PAUSED (暂停轮询)</option>
+              <div class="field">
+                <label>KMA PEWS 实时采集</label>
+                <select id="cfg-kma-enabled" class="pill-select">
+                  <option value="true">开启 (ENABLED)</option>
+                  <option value="false">暂停 (PAUSED)</option>
                 </select>
               </div>
-              <div class="form-field">
-                <label>SASMEX 实时预警采集开关</label>
-                <select id="cfg-sasmex-enabled" class="zzz-select">
-                  <option value="true">ENABLED (开启实时监测)</option>
-                  <option value="false">PAUSED (暂停监测)</option>
+              <div class="field">
+                <label>SASMEX 实时预警采集</label>
+                <select id="cfg-sasmex-enabled" class="pill-select">
+                  <option value="true">开启 (ENABLED)</option>
+                  <option value="false">暂停 (PAUSED)</option>
                 </select>
               </div>
-              <div class="form-field">
-                <label>SASMEX APP 主数据源切换</label>
-                <select id="cfg-sasmex-primary" class="zzz-select">
-                  <option value="firestore">SASNO Firestore (主源推荐)</option>
-                  <option value="socket-io">Sidesis Socket.IO (实时网页源)</option>
+              <div class="field">
+                <label>SASMEX APP 主数据源</label>
+                <select id="cfg-sasmex-primary" class="pill-select">
+                  <option value="firestore">SASNO Firestore (主源)</option>
+                  <option value="socket-io">Sidesis Socket.IO (网页源)</option>
                 </select>
               </div>
-              <div class="form-field">
+              <div class="field">
                 <label>SASMEX 双连接对照归档</label>
-                <select id="cfg-dual-enabled" class="zzz-select">
-                  <option value="true">ENABLED (同步对照归档)</option>
-                  <option value="false">DISABLED (关闭对照)</option>
+                <select id="cfg-dual-enabled" class="pill-select">
+                  <option value="true">开启对照归档</option>
+                  <option value="false">关闭对照归档</option>
                 </select>
               </div>
-              <div class="form-field">
-                <label>SASNO Firestore 轮询间隔 (秒)</label>
-                <input type="number" step="0.5" id="cfg-sasno-poll" class="zzz-input" value="5" />
+              <div class="field">
+                <label>Firestore 轮询周期 (秒)</label>
+                <input type="number" step="0.5" id="cfg-sasno-poll" class="pill-input" value="5" />
               </div>
-              <div class="form-field">
-                <label>KMA 目标延迟秒数 (TARGET LAG)</label>
-                <input type="number" id="cfg-kma-lag" class="zzz-input" value="1" />
+              <div class="field">
+                <label>KMA 目标延迟秒数 (LAG)</label>
+                <input type="number" id="cfg-kma-lag" class="pill-input" value="1" />
               </div>
-              <div class="form-field">
-                <label>KMA 健康过期阈值 (STALE SECONDS)</label>
-                <input type="number" step="0.5" id="cfg-kma-stale" class="zzz-input" value="5" />
+              <div class="field">
+                <label>KMA 健康过期阈值 (秒)</label>
+                <input type="number" step="0.5" id="cfg-kma-stale" class="pill-input" value="5" />
               </div>
-              <div class="form-field">
-                <label>WS 心跳广播周期 (HEARTBEAT SEC)</label>
-                <input type="number" id="cfg-heartbeat" class="zzz-input" value="25" />
+              <div class="field">
+                <label>WS 心跳广播周期 (秒)</label>
+                <input type="number" id="cfg-heartbeat" class="pill-input" value="25" />
               </div>
-              <div class="form-field">
-                <label>最大客户端连接数上限</label>
-                <input type="number" id="cfg-max-clients" class="zzz-input" value="500" />
+              <div class="field">
+                <label>最大客户端连接数</label>
+                <input type="number" id="cfg-max-clients" class="pill-input" value="500" />
               </div>
-              <div class="form-field">
-                <label>客户端接入鉴权 Token (留空免鉴权)</label>
-                <input type="text" id="cfg-access-token" class="zzz-input" placeholder="可选 KMA_RELAY_TOKEN" />
+              <div class="field">
+                <label>客户端接入 Token (留空免鉴权)</label>
+                <input type="text" id="cfg-access-token" class="pill-input" placeholder="可选 KMA_RELAY_TOKEN" />
               </div>
             </div>
-            <div style="margin-top: 18px; display:flex; gap:12px;">
-              <button class="zzz-btn" onclick="applyRuntimeConfig()">应用热更新配置 (零停机生效)</button>
-              <button class="zzz-btn orange" onclick="forceResyncClock()">强制重校 KMA-ST 时钟</button>
+            <div style="margin-top:18px; display:flex; gap:12px; flex-wrap:wrap;">
+              <button class="pill-btn" onclick="applyRuntimeConfig()">保存并热更新配置</button>
+              <button class="pill-btn orange" onclick="forceResyncClock()">强制重校 KMA-ST 时钟</button>
             </div>
           </div>
         </div>
 
-        <!-- Register New Upstream Source -->
-        <div class="zzz-panel">
-          <div class="zzz-panel-header">
-            <div class="zzz-panel-title">
-              <span class="zzz-chip cyan">NEW SOURCE</span>
-              <span>动态注册新上游监测源（为后续扩展新震源预留）</span>
+        <!-- Register Custom Source -->
+        <div class="zzz-dialog-card">
+          <div class="zzz-dialog-head">
+            <div class="zzz-dialog-title">
+              <span class="cover-badge orange">扩展新震源</span>
+              <span>动态注册新上游监测节点</span>
             </div>
           </div>
-          <div class="zzz-panel-body">
+          <div class="zzz-dialog-body">
             <div class="form-grid">
-              <div class="form-field">
-                <label>节点唯一标识 ID</label>
-                <input type="text" id="new-node-id" class="zzz-input" placeholder="例如: cwa-eew-custom" />
+              <div class="field">
+                <label>节点 ID</label>
+                <input type="text" id="new-node-id" class="pill-input" placeholder="如: cwa-eew" />
               </div>
-              <div class="form-field">
+              <div class="field">
                 <label>显示名称</label>
-                <input type="text" id="new-node-name" class="zzz-input" placeholder="例如: CWA 台湾气象署速报" />
+                <input type="text" id="new-node-name" class="pill-input" placeholder="如: CWA 实时地震速报" />
               </div>
-              <div class="form-field">
-                <label>网关路由标识</label>
-                <input type="text" id="new-node-route" class="zzz-input" placeholder="例如: /api/cwa/*" />
+              <div class="field">
+                <label>网关路由</label>
+                <input type="text" id="new-node-route" class="pill-input" placeholder="如: /api/cwa/*" />
               </div>
-              <div class="form-field">
-                <label>所属分类标签</label>
-                <input type="text" id="new-node-cat" class="zzz-input" value="SEISMIC / CUSTOM" />
+              <div class="field">
+                <label>分类标签</label>
+                <input type="text" id="new-node-cat" class="pill-input" value="SEISMIC / CUSTOM" />
               </div>
-              <div class="form-field">
-                <label>上游基准地址</label>
-                <input type="text" id="new-node-upstream" class="zzz-input" placeholder="https://..." />
+              <div class="field">
+                <label>上游基准 URL</label>
+                <input type="text" id="new-node-upstream" class="pill-input" placeholder="https://..." />
               </div>
-              <div class="form-field">
-                <label>健康探测 URL</label>
-                <input type="text" id="new-node-probe" class="zzz-input" placeholder="https://..." />
+              <div class="field">
+                <label>健康探测 URL (仅限公网 HTTPS)</label>
+                <input type="text" id="new-node-probe" class="pill-input" placeholder="https://..." />
               </div>
             </div>
-            <div style="margin-top: 18px;">
-              <button class="zzz-btn cyan" onclick="addCustomProxyNode()">添加至绳网监测矩阵</button>
+            <div style="margin-top:18px;">
+              <button class="pill-btn blue" onclick="addCustomProxyNode()">添加至监测瀑布流</button>
             </div>
           </div>
         </div>
       </div>
 
-      <!-- Active WebSocket Clients Manager -->
-      <div class="zzz-panel">
-        <div class="zzz-panel-header">
-          <div class="zzz-panel-title">
-            <span class="zzz-chip">CONNECTED CLIENTS</span>
-            <span>在线 WebSocket 终端列表与连接控制</span>
+      <!-- Active WebSocket Clients -->
+      <div class="zzz-dialog-card">
+        <div class="zzz-dialog-head">
+          <div class="zzz-dialog-title">
+            <span class="cover-badge green">在线终端管理</span>
+            <span>活跃 WebSocket 客户端连接列表</span>
           </div>
-          <button class="zzz-btn ghost" onclick="refreshAll()">刷新列表</button>
+          <button class="pill-btn dark" onclick="refreshAll()">刷新</button>
         </div>
-        <div class="zzz-panel-body" style="overflow-x:auto;">
-          <table class="zzz-table">
+        <div class="zzz-dialog-body" style="overflow-x:auto;">
+          <table class="client-table">
             <thead>
               <tr>
-                <th>CLIENT ID</th>
-                <th>订阅频道 (CHANNEL)</th>
-                <th>远端地址 (REMOTE)</th>
+                <th>ID</th>
+                <th>频道 (CHANNEL)</th>
+                <th>客户端 IP</th>
                 <th>接入时间 (UTC)</th>
                 <th>已发帧数</th>
                 <th>操作</th>
               </tr>
             </thead>
             <tbody id="clients-table-body">
-              <tr><td colspan="6" style="color:var(--text-sub);">暂无活跃连接</td></tr>
+              <tr><td colspan="6" style="color:var(--text-gray);">请先在上方输入管理员密钥解锁客户端列表</td></tr>
             </tbody>
           </table>
         </div>
       </div>
     </section>
-  </main>
+  </div>
 
-  <div class="toast-banner" id="toast-banner">OPERATION COMPLETE</div>
+  <!-- Bottom Right UID Footer matching Screenshot 2 -->
+  <div class="uid-footer">
+    <span>UID: <strong id="footer-uid" style="color:#fff;">RQ-64902078</strong></span>
+    <span class="signal-bars"><i></i><i></i><i></i></span>
+  </div>
+
+  <div class="toast" id="toast-box">操作已完成</div>
 
   <script>
     let adminToken = localStorage.getItem('rq_interknot_admin_token') || '';
     document.getElementById('admin-token-input').value = adminToken;
+    let currentFilter = 'all';
+    let lastStatusData = null;
     let configInitialized = false;
+    let expandedCardIds = new Set();
 
     function showToast(msg) {
-      const el = document.getElementById('toast-banner');
+      const el = document.getElementById('toast-box');
       el.textContent = '// ' + msg;
       el.style.display = 'block';
-      setTimeout(() => { el.style.display = 'none'; }, 3200);
+      setTimeout(() => { el.style.display = 'none'; }, 3000);
     }
 
-    function switchTab(name) {
-      document.querySelectorAll('.tab-section').forEach(s => s.classList.remove('active'));
-      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-      document.getElementById('tab-' + name).classList.add('active');
-      const idx = { overview: 0, commissions: 1, upstreams: 2, admin: 3 }[name] || 0;
-      document.querySelectorAll('.tab-btn')[idx].classList.add('active');
-    }
-
-    function saveAdminToken() {
-      adminToken = document.getElementById('admin-token-input').value.trim();
-      localStorage.setItem('rq_interknot_admin_token', adminToken);
-      configInitialized = false;
-      refreshAll();
-      showToast('管理密钥已保存并同步');
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     function formatUptime(secs) {
@@ -1036,32 +1206,37 @@
       return `${m}m ${s}s`;
     }
 
-    function escapeHtml(str) {
-      return String(str ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
+    function switchMainView(view) {
+      document.getElementById('view-feed').classList.toggle('active', view === 'feed');
+      document.getElementById('view-admin').classList.toggle('active', view === 'admin');
+      document.getElementById('main-tab-feed').classList.toggle('active', view === 'feed');
+      document.getElementById('main-tab-admin').classList.toggle('active', view === 'admin');
+      document.getElementById('sub-filter-row').style.display = view === 'feed' ? 'flex' : 'none';
     }
 
-    function renderCommissionCard(post) {
-      const payloadStr = JSON.stringify(post.payload || {}, null, 2);
-      const chipClass = post.level === 'ALERT' ? 'orange' : (post.level === 'ERROR' ? 'red' : (post.level === 'WARN' ? '' : 'cyan'));
-      return `
-        <div class="commission-card ${escapeHtml(post.level)}" onclick="this.classList.toggle('expanded')">
-          <div class="commission-top">
-            <div class="commission-author">
-              <span class="zzz-chip ${chipClass}">${escapeHtml(post.channel)}</span>
-              <span>#${post.id} // ${escapeHtml(post.level)}</span>
-            </div>
-            <div class="commission-time">${escapeHtml(post.timestamp_utc)}</div>
-          </div>
-          <div class="commission-title">${escapeHtml(post.title)}</div>
-          <div class="commission-summary">${escapeHtml(post.summary)}</div>
-          <pre class="commission-payload">${escapeHtml(payloadStr)}</pre>
-        </div>
-      `;
+    function setFilter(filter, btn) {
+      currentFilter = filter;
+      document.querySelectorAll('.sub-tab').forEach(b => b.classList.remove('active'));
+      if (btn) btn.classList.add('active');
+      if (lastStatusData) renderWaterfall(lastStatusData);
+    }
+
+    function toggleCardExpand(cardId, el) {
+      if (expandedCardIds.has(cardId)) {
+        expandedCardIds.delete(cardId);
+        el.classList.remove('expanded');
+      } else {
+        expandedCardIds.add(cardId);
+        el.classList.add('expanded');
+      }
+    }
+
+    function saveAdminToken() {
+      adminToken = document.getElementById('admin-token-input').value.trim();
+      localStorage.setItem('rq_interknot_admin_token', adminToken);
+      configInitialized = false;
+      refreshAll();
+      showToast('管理员密钥已更新');
     }
 
     async function refreshAll() {
@@ -1071,171 +1246,345 @@
         });
         if (!resp.ok) return;
         const data = await resp.json();
-        updateDashboard(data);
+        lastStatusData = data;
+        updateTopStatus(data);
+        renderWaterfall(data);
+        updateAdminView(data);
       } catch (e) {
-        console.error('Status fetch failed:', e);
+        console.error('Status fetch error:', e);
       }
     }
 
-    function updateDashboard(data) {
+    function updateTopStatus(data) {
       const kma = data.kmaHealth || {};
       const sasmex = data.sasmexHealth || {};
-      const io = data.sidesisIo || {};
+      const proxy = data.proxyMatrix || {};
+      const healthy = kma.status === 'ok' && sasmex.status === 'ok';
+
+      document.getElementById('core-health-dot').className = 'dot' + (healthy ? '' : ' warn');
+      document.getElementById('core-health-label').textContent = healthy
+        ? `核心中继运行稳定 · KMA ${kma.stationCount ?? 0} 站 · 代理源 ${proxy.healthy ?? 0}/${proxy.enabled ?? 0}`
+        : `注意：部分中继处于降级或校时中`;
+
+      document.getElementById('top-ws-count').textContent = data.totalClients ?? 0;
+      document.getElementById('top-uptime').textContent = formatUptime(data.uptimeSeconds ?? 0);
+
+      // Update Top-Left Profile XP bar with accepted frames & station health
+      const accepted = kma.acceptedFrames ?? 0;
+      const stCount = kma.stationCount ?? 265;
+      const pct = Math.min(100, Math.max(15, Math.round(((proxy.healthy ?? 1) / Math.max(1, proxy.enabled ?? 1)) * 100)));
+      document.getElementById('xp-bar-fill').style.width = pct + '%';
+      document.getElementById('xp-bar-text').textContent = `${accepted} 帧 / ${stCount} 站`;
+      document.getElementById('level-num').textContent = Math.min(60, 40 + (proxy.healthy ?? 0));
+
+      const lockBadge = document.getElementById('admin-lock-badge');
+      const topAuthBadge = document.getElementById('admin-new-badge');
+      if (data.isAdmin) {
+        lockBadge.textContent = '已解锁主控权限';
+        lockBadge.className = 'cover-badge green';
+        topAuthBadge.style.display = 'inline-block';
+        topAuthBadge.textContent = 'ADMIN';
+      } else {
+        lockBadge.textContent = '只读观察模式';
+        lockBadge.className = 'cover-badge orange';
+        topAuthBadge.style.display = 'none';
+      }
+    }
+
+    function buildCards(data) {
+      const cards = [];
+      const kma = data.kmaHealth || {};
+      const sasmex = data.sasmexHealth || {};
       const fs = data.sasnoFirestore || {};
+      const io = data.sidesisIo || {};
       const cap = kma.sasmexCap || {};
       const proxy = data.proxyMatrix || {};
-      const clients = data.clients || [];
+      const counts = data.channelCounts || {};
       const feed = data.commissionFeed || [];
       const archives = data.recentArchives || [];
 
-      const overallHealthy = kma.status === 'ok' && sasmex.status === 'ok';
-      const dot = document.getElementById('global-dot');
-      dot.className = 'pulse-dot' + (overallHealthy ? '' : ' degraded');
-      document.getElementById('global-status-text').textContent = overallHealthy
-        ? 'ALL CORE RELAYS NOMINAL'
-        : 'ATTENTION // NODE DEGRADED';
+      // 1. Fairy Featured Card: KMA PEWS Engine
+      cards.push({
+        id: 'core-kma',
+        category: 'fairy',
+        isNew: kma.status === 'ok',
+        coverTheme: 'theme-kma tall',
+        badgeText: '◉ Fairy精选',
+        badgeClass: '',
+        bigMetric: `${(kma.acceptedFrames ?? 0).toLocaleString()}<small>FRAMES</small>`,
+        miniTags: [
+          `ST RTT: ${kma.clockRoundTripMs ?? '--'} ms`,
+          `帧龄: ${kma.lastFrameAgeSeconds ?? '--'} s`,
+          `${kma.stationCount ?? 0} 测站在线`
+        ],
+        avatarClass: 'av-fairy',
+        avatarText: 'KMA',
+        author: '韩国气象厅 PEWS 实时中继',
+        bangClass: '',
+        titleClass: 'highlight-blue',
+        title: `[核心] KMA 二进制测站与速报流 (${(kma.status || 'init').toUpperCase()})`,
+        desc: `当前锚定 KMA-ST 官方时钟，最新帧 Phase ${data.kmaDiagnostics?.phase ?? '--'} / 事件 #${data.kmaDiagnostics?.eventId ?? '--'}，在线订阅终端 ${counts['kma-station'] ?? 0} 个。`,
+        kvs: [
+          ['时间基准', kma.clockSynced ? 'KMA-ST 已同步' : '未同步'],
+          ['最新帧 UTC', kma.lastFrameUtc || '--'],
+          ['官方 HTTP 状态', String(kma.lastOfficialHttpStatus ?? '--')],
+          ['帧 MD5', data.kmaMd5 || '--'],
+          ['异常归档累计', `${kma.anomalyArchive?.savedSinceStart ?? 0} 份 (失败 ${kma.anomalyArchive?.failedSinceStart ?? 0})`]
+        ],
+        json: kma
+      });
 
-      // KPI 1: KMA
-      document.getElementById('kpi-kma-badge').textContent = (kma.status || 'INIT').toUpperCase();
-      document.getElementById('kpi-kma-badge').className = 'zzz-chip ' + (kma.status === 'ok' ? 'green' : 'red');
-      document.getElementById('kpi-kma-frames').textContent = (kma.acceptedFrames ?? 0).toLocaleString();
-      document.getElementById('kpi-kma-sub').textContent =
-        `测站: ${kma.stationCount ?? 0} | 帧龄: ${kma.lastFrameAgeSeconds ?? '--'}s | RTT: ${kma.clockRoundTripMs ?? '--'}ms`;
+      // 2. Fairy Featured Card: SASMEX / SASNO Dual Engine
+      cards.push({
+        id: 'core-sasmex',
+        category: 'fairy',
+        isNew: true,
+        coverTheme: 'theme-sasmex',
+        badgeText: '◉ Fairy精选',
+        badgeClass: '',
+        bigMetric: `${(sasmex.primaryTransport || 'FIRESTORE').toUpperCase()}`,
+        miniTags: [
+          `FS HTTP: ${fs.httpStatus ?? '--'}`,
+          `轮询龄: ${fs.lastPollAgeSeconds ?? '--'} s`,
+          `IO: ${io.connected ? 'ONLINE' : 'WAIT'}`
+        ],
+        avatarClass: 'av-sasmex',
+        avatarText: 'MX',
+        author: 'SASMEX 墨西哥地震预警中心',
+        bangClass: 'orange',
+        titleClass: 'highlight-orange',
+        title: `[双源] SASNO Firestore & Sidesis 实时监测`,
+        desc: `单轮询合并架构已消除 429 冲突。Firestore 去重 ${fs.duplicateContents ?? 0} 次；Socket.IO 累计接收 ${io.frames ?? 0} 帧（业务帧 ${io.business_frames ?? 0}）。`,
+        kvs: [
+          ['当前 APP 主源', sasmex.primaryTransport || 'firestore'],
+          ['最新观测事件 ID', fs.latestObservedEventId || cap.latestEventId || '--'],
+          ['Firestore 退避周期', `${fs.retryDelaySeconds ?? 5} s`],
+          ['CAP 正式警报索引', `${cap.alertIndexCount ?? 0} 条 (${cap.status || '--'})`],
+          ['归档包 (主源 / 对照)', `${kma.sasmexArchive?.savedSinceStart ?? 0} / ${data.compareArchive?.savedSinceStart ?? 0}`]
+        ],
+        json: { sasmexHealth: sasmex, sidesisIo: io }
+      });
 
-      // KPI 2: SASMEX
-      const primaryTransport = (sasmex.primaryTransport || 'firestore').toUpperCase();
-      document.getElementById('kpi-sasmex-badge').textContent = primaryTransport;
-      document.getElementById('kpi-sasmex-updates').textContent =
-        `${fs.acceptedUpdates ?? 0} / ${io.new_eew_contents ?? 0}`;
-      document.getElementById('kpi-sasmex-sub').textContent =
-        `FS HTTP: ${fs.httpStatus ?? '--'} (${fs.lastPollAgeSeconds ?? '--'}s) | IO: ${io.connected ? 'CONNECTED' : 'OFF'}`;
+      // 3. Fairy Featured Card: WebSocket Multiplexer & Memory Perf
+      cards.push({
+        id: 'core-ws-perf',
+        category: 'fairy',
+        isNew: false,
+        coverTheme: 'theme-fairy',
+        badgeText: '◉ Fairy精选',
+        badgeClass: 'purple',
+        bigMetric: `${data.totalClients ?? 0}<small>CLIENTS</small>`,
+        miniTags: [
+          `KMA: ${counts['kma-station'] ?? 0}`,
+          `EEW: ${counts['kma-eew'] ?? 0}`,
+          `SASMEX: ${counts['sasmex-eew'] ?? 0}`
+        ],
+        avatarClass: 'av-fairy',
+        avatarText: 'RS',
+        author: 'Fairy 高并发广播内核_三号机',
+        bangClass: 'lime',
+        titleClass: '',
+        title: `[网关] Tokio 零阻塞广播与背压隔离矩阵`,
+        desc: `单帧 JSON 仅序列化一次，每客户端独立异步发送超时保护，彻底根除慢连接引发的 1011 Keepalive 超时断线。`,
+        kvs: [
+          ['网关启动时间', data.startedAtUtc || '--'],
+          ['连续运行时长', formatUptime(data.uptimeSeconds ?? 0)],
+          ['KMA 测站频道连接', String(counts['kma-station'] ?? 0)],
+          ['KMA 速报频道连接', String(counts['kma-eew'] ?? 0)],
+          ['SASMEX 频道连接', String(counts['sasmex-eew'] ?? 0)]
+        ],
+        json: counts
+      });
 
-      // KPI 3: WS Clients
-      const cCounts = data.channelCounts || {};
-      document.getElementById('kpi-ws-clients').textContent = data.totalClients ?? 0;
-      document.getElementById('kpi-ws-sub').textContent =
-        `KMA: ${cCounts['kma-station'] ?? 0} | EEW: ${cCounts['kma-eew'] ?? 0} | SASMEX: ${cCounts['sasmex-eew'] ?? 0}`;
+      // 4. Live Commission Posts from Gateway
+      feed.forEach(post => {
+        const isAlert = post.level === 'ALERT' || post.level === 'ERROR' || post.level === 'WARN';
+        cards.push({
+          id: 'post-' + post.id,
+          category: isAlert ? 'alert' : 'fairy',
+          isNew: post.id > (feed[0]?.id - 3),
+          coverTheme: isAlert ? 'theme-alert' : 'theme-fairy',
+          badgeText: isAlert ? '紧急情报' : '实时播报',
+          badgeClass: isAlert ? 'orange' : '',
+          bigMetric: `#${post.id}<small>${post.level}</small>`,
+          miniTags: [
+            post.channel,
+            (post.timestamp_utc || '').slice(11, 19) + ' UTC'
+          ],
+          avatarClass: isAlert ? 'av-sasmex' : 'av-kma',
+          avatarText: (post.channel || 'RQ').slice(0, 3),
+          author: `情报节点_${post.channel}`,
+          bangClass: isAlert ? 'orange' : '',
+          titleClass: isAlert ? 'highlight-orange' : 'highlight-blue',
+          title: post.title,
+          desc: post.summary,
+          kvs: [
+            ['情报编号', '#' + post.id],
+            ['来源频道', post.channel],
+            ['等级', post.level],
+            ['时间戳', post.timestamp_utc]
+          ],
+          json: post.payload
+        });
+      });
 
-      // KPI 4: Proxy Matrix
-      document.getElementById('kpi-proxy-ratio').textContent =
-        `${proxy.healthy ?? 0} / ${proxy.enabled ?? 0}`;
-      document.getElementById('kpi-uptime-sub').textContent =
-        `运行时长: ${formatUptime(data.uptimeSeconds ?? 0)}`;
-      document.getElementById('badge-proxy-count').textContent = proxy.total ?? 0;
-
-      // Overview KMA details
-      document.getElementById('kma-panel-status').textContent = kma.status === 'ok' ? 'HEALTHY' : 'DEGRADED';
-      document.getElementById('kma-panel-status').className = 'zzz-chip ' + (kma.status === 'ok' ? 'green' : 'red');
-      document.getElementById('kma-clock-sync').textContent = kma.clockSynced ? `SYNCED (${kma.timeSource})` : 'UNSYNCED';
-      document.getElementById('kma-rtt').textContent = `${kma.clockRoundTripMs ?? '--'} ms`;
-      document.getElementById('kma-last-frame').textContent = kma.lastFrameUtc || '--';
-      document.getElementById('kma-station-count').textContent = `${kma.stationCount ?? 0} STATIONS`;
-      document.getElementById('kma-phase-event').textContent =
-        `Phase ${data.kmaDiagnostics?.phase ?? '--'} / #${data.kmaDiagnostics?.eventId ?? '--'}`;
-      document.getElementById('kma-md5').textContent = data.kmaMd5 || '--';
-      const ka = kma.anomalyArchive || {};
-      document.getElementById('kma-archive-stat').textContent =
-        `已存: ${ka.savedSinceStart ?? 0} | 队列: ${ka.queued ?? 0} | 失败: ${ka.failedSinceStart ?? 0}`;
-      document.getElementById('kma-fail-http').textContent =
-        `${kma.consecutiveFailures ?? 0} / HTTP ${kma.lastOfficialHttpStatus ?? '--'}`;
-
-      // Overview SASMEX details
-      document.getElementById('sasmex-panel-status').textContent = sasmex.status === 'ok' ? 'HEALTHY' : 'DEGRADED';
-      document.getElementById('sasmex-panel-status').className = 'zzz-chip ' + (sasmex.status === 'ok' ? 'green' : 'red');
-      document.getElementById('sasmex-primary-src').textContent = sasmex.primaryTransport || 'firestore';
-      document.getElementById('sasmex-fs-stat').textContent =
-        `HTTP ${fs.httpStatus ?? '--'} | 龄 ${fs.lastPollAgeSeconds ?? '--'}s | 间隔 ${fs.retryDelaySeconds ?? 5}s`;
-      document.getElementById('sasmex-fs-dedup').textContent =
-        `重复: ${fs.duplicateContents ?? 0} | 忽略旧报: ${fs.ignoredOldEvents ?? 0}`;
-      document.getElementById('sasmex-io-stat').textContent =
-        io.connected ? `ONLINE (重连 ${io.attempts ?? 1} 次)` : `DISCONNECTED (${io.last_error || 'waiting'})`;
-      document.getElementById('sasmex-io-frames').textContent =
-        `${io.frames ?? 0} / ${io.business_frames ?? 0} / ${io.eligible_eew_frames ?? 0}`;
-      document.getElementById('sasmex-cap-stat').textContent =
-        `${cap.status || '--'} | 索引 ${cap.alertIndexCount ?? 0} 条 | 龄 ${cap.lastPollAgeSeconds ?? '--'}s`;
-      document.getElementById('sasmex-latest-id').textContent =
-        fs.latestObservedEventId || io.latest_event?.id || cap.latestEventId || '--';
-      const sa = kma.sasmexArchive || {};
-      const ca = data.compareArchive || {};
-      document.getElementById('sasmex-archive-stat').textContent =
-        `主源: ${sa.savedSinceStart ?? 0} | 对照: ${ca.savedSinceStart ?? 0}`;
-
-      // Feed rendering
-      document.getElementById('badge-feed-count').textContent = feed.length;
-      const feedHtml = feed.map(renderCommissionCard).join('') || '<div style="color:var(--text-sub);">暂无情报记录</div>';
-      document.getElementById('overview-feed-list').innerHTML = feed.slice(0, 6).map(renderCommissionCard).join('');
-      document.getElementById('full-feed-list').innerHTML = feedHtml;
-
-      // Archive vault rendering
-      const vaultHtml = archives.map(a => `
-        <div class="commission-card INFO" onclick="this.classList.toggle('expanded')">
-          <div class="commission-top">
-            <div class="commission-author">
-              <span class="zzz-chip orange">${escapeHtml(a.prefix)}</span>
-              <span>${(a.sizeBytes / 1024).toFixed(1)} KiB</span>
-            </div>
-            <div class="commission-time">${escapeHtml(a.recordedAtUtc)}</div>
-          </div>
-          <div class="commission-title">${escapeHtml(a.fileName)}</div>
-          <div class="commission-summary">SHA-256: ${escapeHtml(a.sha256)}</div>
-          <pre class="commission-payload">${escapeHtml(JSON.stringify(a.summary, null, 2))}</pre>
-        </div>
-      `).join('') || '<div style="color:var(--text-sub);">本次启动以来暂无新生成的异常/事件归档包（所有常规帧均正常）</div>';
-      document.getElementById('archive-vault-list').innerHTML = vaultHtml;
-
-      // Proxy Matrix rendering
-      const nodes = proxy.nodes || [];
-      document.getElementById('proxy-matrix-grid').innerHTML = nodes.map(n => {
+      // 5. Upstream Proxy Nodes (11 Nginx reverse-proxied data sources)
+      (proxy.nodes || []).forEach((n, idx) => {
         const cfg = n.config || {};
-        const stateClass = !cfg.enabled ? 'off' : (n.healthy ? 'ok' : 'fail');
-        const badgeClass = !cfg.enabled ? '' : (n.healthy ? 'green' : 'red');
-        const badgeText = !cfg.enabled ? 'DISABLED' : (n.healthy ? `HTTP ${n.last_status_code || 200}` : 'FAULT');
-        return `
-          <div class="proxy-node-card ${stateClass}">
-            <div class="proxy-node-head">
-              <div>
-                <div class="proxy-node-name">${escapeHtml(cfg.name)}</div>
-                <span class="proxy-node-route">${escapeHtml(cfg.route)}</span>
-              </div>
-              <span class="zzz-chip ${badgeClass}">${escapeHtml(badgeText)}</span>
-            </div>
-            <div style="font-size:12px; color:var(--text-sub); font-family:monospace;">
-              <div>分类: ${escapeHtml(cfg.category)} | 延迟: <strong style="color:var(--text-main);">${n.last_latency_ms ?? '--'} ms</strong></div>
-              <div style="margin-top:4px; word-break:break-all;">上游: ${escapeHtml(cfg.upstream_url)}</div>
-              <div style="margin-top:4px;">成功率: ${n.total_success}/${n.total_checks} | 错误: ${escapeHtml(n.last_error || 'None')}</div>
-            </div>
-            <div style="display:flex; gap:8px; margin-top:6px;">
-              <button class="zzz-btn ghost js-proxy-toggle" style="padding:4px 10px; font-size:11px;"
-                data-node-id="${escapeHtml(cfg.id)}" data-next-enabled="${!cfg.enabled}">
-                ${cfg.enabled ? '暂停探测' : '启用探测'}
-              </button>
-            </div>
-          </div>
-        `;
-      }).join('');
+        const ok = cfg.enabled && n.healthy;
+        cards.push({
+          id: 'proxy-' + cfg.id,
+          category: 'proxy',
+          isNew: !ok && cfg.enabled,
+          coverTheme: !cfg.enabled ? 'theme-fairy' : (ok ? 'theme-matrix' : 'theme-alert'),
+          badgeText: cfg.category || '代理节点',
+          badgeClass: !cfg.enabled ? 'purple' : (ok ? 'green' : 'orange'),
+          bigMetric: `${n.last_latency_ms ?? '--'}<small>ms</small>`,
+          miniTags: [
+            !cfg.enabled ? 'PAUSED' : (ok ? `HTTP ${n.last_status_code || 200}` : 'FAULT'),
+            `成功率 ${n.total_success}/${n.total_checks}`
+          ],
+          avatarClass: 'av-proxy',
+          avatarText: String(idx + 1).padStart(2, '0'),
+          author: cfg.route || '/api/*',
+          bangClass: ok ? 'lime' : 'orange',
+          titleClass: ok ? '' : 'highlight-orange',
+          title: `[数据源] ${cfg.name}`,
+          desc: ok
+            ? `反代链路响应正常 (${n.last_latency_ms ?? '--'} ms)，上游地址 ${cfg.upstream_url}`
+            : `探测状态: ${n.last_error || (cfg.enabled ? '等待探测' : '已手动暂停')}`,
+          kvs: [
+            ['节点 ID', cfg.id],
+            ['反代路由', cfg.route],
+            ['上游地址', cfg.upstream_url],
+            ['最近状态码', String(n.last_status_code ?? '--')],
+            ['最近检测 UTC', n.last_checked_utc || '--']
+          ],
+          json: n
+        });
+      });
 
-      // Clients Table
-      if (clients.length === 0) {
-        document.getElementById('clients-table-body').innerHTML =
-          '<tr><td colspan="6" style="color:var(--text-sub);">暂无活跃 WebSocket 客户端</td></tr>';
+      // 6. Local Archive Evidence Packages
+      archives.forEach((a, idx) => {
+        cards.push({
+          id: 'arch-' + idx + '-' + a.fileName,
+          category: 'alert',
+          isNew: idx === 0,
+          coverTheme: 'theme-sasmex',
+          badgeText: '证据归档包',
+          badgeClass: 'orange',
+          bigMetric: `${(a.sizeBytes / 1024).toFixed(1)}<small>KiB</small>`,
+          miniTags: [
+            a.prefix,
+            (a.recordedAtUtc || '').slice(11, 19) + ' UTC'
+          ],
+          avatarClass: 'av-sasmex',
+          avatarText: 'ZIP',
+          author: 'Telegram 云盘归档队列',
+          bangClass: 'orange',
+          titleClass: 'highlight-orange',
+          title: `[证据包] ${a.fileName}`,
+          desc: `SHA-256: ${(a.sha256 || '').slice(0, 24)}... 已原子写入本地 outbox 等待校验上传。`,
+          kvs: [
+            ['文件名', a.fileName],
+            ['字节大小', `${a.sizeBytes} Bytes`],
+            ['记录时间', a.recordedAtUtc]
+          ],
+          json: a.summary
+        });
+      });
+
+      return cards;
+    }
+
+    function renderWaterfall(data) {
+      const allCards = buildCards(data);
+      const alertCount = allCards.filter(c => c.category === 'alert').length;
+      const alertBadge = document.getElementById('badge-alert-new');
+      alertBadge.style.display = alertCount > 0 ? 'inline-block' : 'none';
+
+      const filtered = allCards.filter(c => {
+        if (currentFilter === 'all') return true;
+        return c.category === currentFilter;
+      });
+
+      const cols = [
+        document.getElementById('mcol-0'),
+        document.getElementById('mcol-1'),
+        document.getElementById('mcol-2'),
+        document.getElementById('mcol-3')
+      ];
+      const colHtml = ['', '', '', ''];
+
+      filtered.forEach((card, i) => {
+        const colIdx = i % 4;
+        const isExpanded = expandedCardIds.has(card.id);
+        const miniTagsHtml = (card.miniTags || []).map(t => `<span>${escapeHtml(t)}</span>`).join('');
+        const kvsHtml = (card.kvs || []).map(([k, v]) => `
+          <div class="detail-kv">
+            <span>${escapeHtml(k)}</span>
+            <span>${escapeHtml(v)}</span>
+          </div>
+        `).join('');
+
+        colHtml[colIdx] += `
+          <article class="post-card ${isExpanded ? 'expanded' : ''}" onclick="toggleCardExpand('${escapeHtml(card.id)}', this)">
+            ${card.isNew ? '<span class="card-new">NEW!</span>' : ''}
+            <div class="card-cover ${escapeHtml(card.coverTheme)}">
+              <span class="cover-badge ${escapeHtml(card.badgeClass)}">${escapeHtml(card.badgeText)}</span>
+              <div class="cover-visual">
+                <div class="cover-big-metric">${card.bigMetric}</div>
+                <div class="cover-mini-tags">${miniTagsHtml}</div>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="author-row">
+                <div class="author-avatar ${escapeHtml(card.avatarClass)}">${escapeHtml(card.avatarText)}</div>
+                <div class="author-name">${escapeHtml(card.author)}</div>
+              </div>
+              <h3 class="post-title ${escapeHtml(card.titleClass)}">
+                <i class="bang-icon ${escapeHtml(card.bangClass)}">!</i>
+                <span>${escapeHtml(card.title)}</span>
+              </h3>
+              <p class="post-desc">${escapeHtml(card.desc)}</p>
+              <div class="post-detail">
+                ${kvsHtml}
+                <pre class="detail-json">${escapeHtml(JSON.stringify(card.json || {}, null, 2))}</pre>
+              </div>
+            </div>
+          </article>
+        `;
+      });
+
+      cols.forEach((col, idx) => {
+        col.innerHTML = colHtml[idx];
+      });
+    }
+
+    function updateAdminView(data) {
+      const clients = data.clients || [];
+      const tbody = document.getElementById('clients-table-body');
+      if (!data.isAdmin) {
+        tbody.innerHTML = '<tr><td colspan="6" style="color:var(--text-gray);">请先在上方输入管理员密钥并点击「验证并解锁主控台」</td></tr>';
+      } else if (clients.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="6" style="color:var(--text-gray);">当前暂无活跃的 WebSocket 客户端连接</td></tr>';
       } else {
-        document.getElementById('clients-table-body').innerHTML = clients.map(c => `
+        tbody.innerHTML = clients.map(c => `
           <tr>
             <td>#${c.id}</td>
-            <td><span class="zzz-chip cyan">${escapeHtml(c.channel)}</span></td>
+            <td><span class="cover-badge">${escapeHtml(c.channel)}</span></td>
             <td>${escapeHtml(c.remote_addr)}</td>
             <td>${escapeHtml(c.connected_at_utc)}</td>
             <td>${c.messages_sent}</td>
             <td>
-              <button class="zzz-btn red" style="padding:4px 10px; font-size:11px;" onclick="kickClient(${c.id})">
-                断开连接
+              <button class="pill-btn orange" style="padding:4px 14px; font-size:11px;" onclick="kickClient(${c.id})">
+                断开
               </button>
             </td>
           </tr>
         `).join('');
       }
 
-      // Runtime Config Form Population (only once unless forced)
       if (data.runtimeConfig && !configInitialized) {
         const rc = data.runtimeConfig;
         document.getElementById('cfg-kma-enabled').value = String(rc.kma_enabled);
@@ -1264,7 +1613,7 @@
       const json = await resp.json().catch(() => ({}));
       if (!resp.ok) {
         showToast('错误: ' + (json.error || resp.status));
-        throw new Error(json.error || 'Admin request failed');
+        throw new Error(json.error || 'Request failed');
       }
       return json;
     }
@@ -1300,12 +1649,6 @@
       showToast('全部上游节点探测已完成');
     }
 
-    async function toggleProxyNode(id, enabled) {
-      await adminPost('/interknot/api/admin/proxy-toggle', { id, enabled });
-      await refreshAll();
-      showToast(`节点 ${id} 已${enabled ? '启用' : '暂停'}`);
-    }
-
     async function addCustomProxyNode() {
       const id = document.getElementById('new-node-id').value.trim();
       const name = document.getElementById('new-node-name').value.trim();
@@ -1314,14 +1657,14 @@
       const upstream_url = document.getElementById('new-node-upstream').value.trim();
       const probe_url = document.getElementById('new-node-probe').value.trim() || upstream_url;
       if (!id || !name || !upstream_url) {
-        showToast('请填写完整的节点 ID、名称与上游地址');
+        showToast('请填写完整的节点 ID、名称与公网 HTTPS 地址');
         return;
       }
       await adminPost('/interknot/api/admin/proxy-add', {
         id, name, route: route || '/api/' + id, upstream_url, probe_url, category: category || 'CUSTOM', enabled: true, method: 'HEAD'
       });
       await refreshAll();
-      showToast('新数据源已注册至绳网矩阵');
+      showToast('新数据源已加入监测瀑布流');
     }
 
     async function kickClient(id) {
@@ -1332,34 +1675,24 @@
 
     async function sendTestCommission() {
       await adminPost('/interknot/api/admin/test-commission', {
-        title: '【法厄同主控】绳网联络信道巡检正常',
-        summary: '管理员手动触发了一次全链路状态广播检查。'
+        title: '[巡检] Fairy 全链路通信广播正常',
+        summary: '主控台触发了一次实时推送卡片巡检，所有订阅通道工作正常。'
       });
       await refreshAll();
-      showToast('测试委托贴已发布至绳网');
+      switchMainView('feed');
+      showToast('测试推送卡已发布');
     }
 
-    // Live WebSocket subscription for instant Inter-Knot updates
-    function connectInterKnotStream() {
+    function connectLiveStream() {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${proto}//${location.host}/interknot/ws`);
       ws.onmessage = () => { refreshAll(); };
-      ws.onclose = () => { setTimeout(connectInterKnotStream, 4000); };
+      ws.onclose = () => { setTimeout(connectLiveStream, 4000); };
     }
-
-    document.getElementById('proxy-matrix-grid').addEventListener('click', (ev) => {
-      const btn = ev.target.closest('.js-proxy-toggle');
-      if (!btn) return;
-      const nodeId = btn.dataset.nodeId;
-      const nextEnabled = btn.dataset.nextEnabled === 'true';
-      if (nodeId) {
-        toggleProxyNode(nodeId, nextEnabled);
-      }
-    });
 
     refreshAll();
     setInterval(refreshAll, 2500);
-    connectInterKnotStream();
+    connectLiveStream();
   </script>
 </body>
 </html>
