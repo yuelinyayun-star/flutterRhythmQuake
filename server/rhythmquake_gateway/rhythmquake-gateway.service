@@ -1,0 +1,38 @@
+[Unit]
+Description=RhythmQuake Inter-Knot Rust High-Performance Gateway (KMA PEWS + SASMEX + Proxy Monitor)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rhythmquake
+Group=rhythmquake
+WorkingDirectory=/opt/rhythmquake/rhythmquake-gateway
+EnvironmentFile=-/etc/rhythmquake/kma-pews-relay.env
+Environment=KMA_ANOMALY_DIRECTORY=/var/lib/rhythmquake-kma-anomalies/outbox
+Environment=KMA_ANOMALY_MAX_PENDING_BYTES=67108864
+Environment=SASMEX_ARCHIVE_DIRECTORY=/var/lib/rhythmquake-sasmex-archive/outbox
+Environment=SASMEX_ARCHIVE_MAX_PENDING_BYTES=67108864
+Environment=SASMEX_COMPARE_DIRECTORY=/var/lib/rhythmquake-sasmex-compare
+Environment=SASMEX_PRIMARY_SOURCE=firestore
+Environment=SASNO_PROJECT_ID=sasno-d79e1
+Environment=SASNO_POLL_SECONDS=5
+ExecStart=/opt/rhythmquake/rhythmquake-gateway/rhythmquake_gateway
+Restart=always
+RestartSec=2
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+StateDirectory=rhythmquake-kma-anomalies rhythmquake-sasmex-archive rhythmquake-sasmex-compare
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/rhythmquake-kma-anomalies /var/lib/rhythmquake-sasmex-archive /var/lib/rhythmquake-sasmex-compare
+
+[Install]
+WantedBy=multi-user.target

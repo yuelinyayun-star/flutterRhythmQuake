@@ -1,0 +1,1353 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>INTER-KNOT // 绳网 · RHYTHMQUAKE HIGH-PERF GATEWAY</title>
+  <style>
+    :root {
+      --bg-void: #0b0c10;
+      --bg-card: #15171e;
+      --bg-card-alt: #1c1f28;
+      --bg-panel: #101218;
+      --zzz-lime: #d7ff00;
+      --zzz-lime-dim: rgba(215, 255, 0, 0.14);
+      --zzz-orange: #ff5500;
+      --zzz-cyan: #00f0ff;
+      --zzz-red: #ff2a55;
+      --zzz-green: #00ff88;
+      --text-main: #f2f4f8;
+      --text-sub: #8b92a5;
+      --text-dark: #090a0d;
+      --border-grid: #272b38;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      background-color: var(--bg-void);
+      color: var(--text-main);
+      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+      min-height: 100vh;
+      overflow-x: hidden;
+      background-image:
+        radial-gradient(rgba(215, 255, 0, 0.06) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(255, 255, 255, 0.015) 1px, transparent 1px),
+        linear-gradient(rgba(255, 255, 255, 0.015) 1px, transparent 1px);
+      background-size: 24px 24px, 48px 48px, 48px 48px;
+    }
+
+    /* ZZZ CRT Scanline Overlay */
+    body::after {
+      content: "";
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      background: repeating-linear-gradient(
+        0deg,
+        rgba(0, 0, 0, 0.14) 0px,
+        rgba(0, 0, 0, 0.14) 1px,
+        transparent 1px,
+        transparent 3px
+      );
+      z-index: 9999;
+    }
+
+    /* Hazard Caution Tape Bar */
+    .hazard-bar {
+      height: 10px;
+      background: repeating-linear-gradient(
+        -45deg,
+        var(--zzz-lime),
+        var(--zzz-lime) 14px,
+        #111319 14px,
+        #111319 28px
+      );
+      border-bottom: 2px solid #000;
+    }
+
+    /* Top Navigation Header */
+    .topbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 16px 28px;
+      background: rgba(16, 18, 24, 0.94);
+      border-bottom: 3px solid var(--border-grid);
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      backdrop-filter: blur(12px);
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+
+    .brand-logo {
+      background: var(--zzz-lime);
+      color: var(--text-dark);
+      font-weight: 900;
+      font-size: 20px;
+      letter-spacing: 1px;
+      padding: 8px 16px;
+      clip-path: polygon(0 0, calc(100% - 10px) 0, 100% 10px, 100% 100%, 10px 100%, 0 calc(100% - 10px));
+      box-shadow: 4px 4px 0 var(--zzz-orange);
+      text-transform: uppercase;
+      font-style: italic;
+    }
+
+    .brand-title {
+      display: flex;
+      flex-direction: column;
+    }
+
+    .brand-title h1 {
+      font-size: 20px;
+      font-weight: 900;
+      letter-spacing: 0.5px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-title .sub {
+      font-size: 11px;
+      color: var(--text-sub);
+      font-family: "Consolas", "JetBrains Mono", monospace;
+      letter-spacing: 1.5px;
+    }
+
+    .proxy-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--bg-card-alt);
+      border: 2px solid var(--zzz-lime);
+      border-radius: 999px;
+      padding: 4px 14px;
+      font-size: 12px;
+      font-weight: 800;
+      color: var(--zzz-lime);
+    }
+
+    .pulse-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--zzz-green);
+      box-shadow: 0 0 10px var(--zzz-green);
+      animation: pulse 1.5s infinite;
+    }
+
+    .pulse-dot.degraded {
+      background: var(--zzz-red);
+      box-shadow: 0 0 10px var(--zzz-red);
+    }
+
+    @keyframes pulse {
+      0%, 100% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.25); opacity: 0.65; }
+    }
+
+    /* Navigation Tabs */
+    .nav-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .tab-btn {
+      background: var(--bg-card);
+      color: var(--text-main);
+      border: 2px solid var(--border-grid);
+      padding: 9px 18px;
+      font-weight: 900;
+      font-size: 13px;
+      cursor: pointer;
+      letter-spacing: 0.5px;
+      clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 8px 100%, 0 calc(100% - 8px));
+      transition: all 0.15s ease;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .tab-btn:hover {
+      border-color: var(--zzz-lime);
+      transform: translateY(-2px);
+    }
+
+    .tab-btn.active {
+      background: var(--zzz-lime);
+      color: var(--text-dark);
+      border-color: var(--zzz-lime);
+      box-shadow: 4px 4px 0 #000;
+    }
+
+    .tab-btn .tag {
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: rgba(0, 0, 0, 0.25);
+      font-family: monospace;
+    }
+
+    /* Main Container */
+    .container {
+      max-width: 1460px;
+      margin: 0 auto;
+      padding: 24px 28px 60px;
+    }
+
+    /* Top KPI Banner Strip */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 16px;
+      margin-bottom: 24px;
+    }
+
+    .kpi-card {
+      background: var(--bg-card);
+      border: 2px solid var(--border-grid);
+      padding: 16px 20px;
+      position: relative;
+      clip-path: polygon(0 0, calc(100% - 14px) 0, 100% 14px, 100% 100%, 0 100%);
+      box-shadow: 6px 6px 0 rgba(0, 0, 0, 0.65);
+      overflow: hidden;
+    }
+
+    .kpi-card::before {
+      content: "";
+      position: absolute;
+      left: 0;
+      top: 0;
+      bottom: 0;
+      width: 5px;
+      background: var(--zzz-lime);
+    }
+
+    .kpi-card.orange::before { background: var(--zzz-orange); }
+    .kpi-card.cyan::before { background: var(--zzz-cyan); }
+    .kpi-card.green::before { background: var(--zzz-green); }
+
+    .kpi-label {
+      font-size: 11px;
+      font-weight: 800;
+      color: var(--text-sub);
+      text-transform: uppercase;
+      letter-spacing: 1px;
+      display: flex;
+      justify-content: space-between;
+    }
+
+    .kpi-value {
+      font-size: 28px;
+      font-weight: 900;
+      font-family: "Consolas", "JetBrains Mono", monospace;
+      margin: 8px 0 4px;
+      color: var(--text-main);
+    }
+
+    .kpi-sub {
+      font-size: 12px;
+      color: var(--text-sub);
+      font-family: monospace;
+    }
+
+    /* ZZZ Style Section Box */
+    .zzz-panel {
+      background: var(--bg-card);
+      border: 2px solid var(--border-grid);
+      margin-bottom: 24px;
+      box-shadow: 8px 8px 0 rgba(0, 0, 0, 0.7);
+      position: relative;
+    }
+
+    .zzz-panel-header {
+      background: var(--bg-card-alt);
+      border-bottom: 2px solid var(--border-grid);
+      padding: 14px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .zzz-panel-title {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 16px;
+      font-weight: 900;
+      letter-spacing: 0.5px;
+    }
+
+    .zzz-chip {
+      background: var(--zzz-lime);
+      color: var(--text-dark);
+      font-size: 11px;
+      font-weight: 900;
+      padding: 2px 9px;
+      border-radius: 3px;
+      text-transform: uppercase;
+      font-family: monospace;
+    }
+
+    .zzz-chip.orange { background: var(--zzz-orange); color: #fff; }
+    .zzz-chip.cyan { background: var(--zzz-cyan); color: #000; }
+    .zzz-chip.red { background: var(--zzz-red); color: #fff; }
+    .zzz-chip.green { background: var(--zzz-green); color: #000; }
+
+    .zzz-panel-body {
+      padding: 20px;
+    }
+
+    /* Grid Layouts */
+    .two-col {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+      gap: 24px;
+    }
+
+    @media (max-width: 768px) {
+      .two-col { grid-template-columns: 1fr; }
+    }
+
+    /* Info Key-Value Table */
+    .kv-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+    }
+
+    .kv-item {
+      background: var(--bg-panel);
+      border: 1px solid var(--border-grid);
+      padding: 10px 14px;
+      border-left: 3px solid var(--zzz-cyan);
+    }
+
+    .kv-item .k {
+      font-size: 11px;
+      color: var(--text-sub);
+      text-transform: uppercase;
+      font-weight: 700;
+    }
+
+    .kv-item .v {
+      font-size: 14px;
+      font-weight: 800;
+      font-family: "Consolas", monospace;
+      margin-top: 4px;
+      word-break: break-all;
+    }
+
+    /* Commission Post Cards (Inter-Knot Feed Style) */
+    .feed-list {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      max-height: 680px;
+      overflow-y: auto;
+      padding-right: 6px;
+    }
+
+    .commission-card {
+      background: var(--bg-panel);
+      border: 2px solid var(--border-grid);
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      position: relative;
+      transition: border-color 0.15s ease;
+      clip-path: polygon(0 0, calc(100% - 12px) 0, 100% 12px, 100% 100%, 0 100%);
+    }
+
+    .commission-card:hover {
+      border-color: var(--zzz-lime);
+    }
+
+    .commission-card.ALERT { border-left: 6px solid var(--zzz-orange); }
+    .commission-card.ERROR { border-left: 6px solid var(--zzz-red); }
+    .commission-card.WARN { border-left: 6px solid var(--zzz-lime); }
+    .commission-card.INFO { border-left: 6px solid var(--zzz-cyan); }
+
+    .commission-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .commission-author {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 800;
+      font-family: monospace;
+    }
+
+    .commission-time {
+      font-size: 11px;
+      color: var(--text-sub);
+      font-family: monospace;
+    }
+
+    .commission-title {
+      font-size: 15px;
+      font-weight: 900;
+      color: var(--text-main);
+    }
+
+    .commission-summary {
+      font-size: 13px;
+      color: var(--text-sub);
+      line-height: 1.5;
+    }
+
+    .commission-payload {
+      background: #08090c;
+      border: 1px solid #222634;
+      padding: 10px;
+      font-family: "Consolas", monospace;
+      font-size: 11px;
+      color: #a9ff68;
+      overflow-x: auto;
+      max-height: 160px;
+      display: none;
+    }
+
+    .commission-card.expanded .commission-payload {
+      display: block;
+    }
+
+    /* Proxy Node Grid */
+    .proxy-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+      gap: 16px;
+    }
+
+    .proxy-node-card {
+      background: var(--bg-panel);
+      border: 2px solid var(--border-grid);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      position: relative;
+    }
+
+    .proxy-node-card.ok { border-top: 4px solid var(--zzz-green); }
+    .proxy-node-card.fail { border-top: 4px solid var(--zzz-red); }
+    .proxy-node-card.off { border-top: 4px solid #555; opacity: 0.65; }
+
+    .proxy-node-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 8px;
+    }
+
+    .proxy-node-name {
+      font-weight: 900;
+      font-size: 14px;
+    }
+
+    .proxy-node-route {
+      font-family: monospace;
+      font-size: 12px;
+      color: var(--zzz-cyan);
+      background: rgba(0, 240, 255, 0.08);
+      padding: 2px 6px;
+      display: inline-block;
+      margin-top: 3px;
+    }
+
+    /* Buttons & Inputs */
+    .zzz-btn {
+      background: var(--zzz-lime);
+      color: var(--text-dark);
+      border: 2px solid #000;
+      padding: 8px 16px;
+      font-weight: 900;
+      font-size: 12px;
+      cursor: pointer;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      box-shadow: 3px 3px 0 #000;
+      transition: transform 0.1s ease, background 0.15s ease;
+    }
+
+    .zzz-btn:hover {
+      background: #e5ff44;
+      transform: translate(-1px, -1px);
+    }
+
+    .zzz-btn:active {
+      transform: translate(1px, 1px);
+    }
+
+    .zzz-btn.orange { background: var(--zzz-orange); color: #fff; }
+    .zzz-btn.cyan { background: var(--zzz-cyan); color: #000; }
+    .zzz-btn.red { background: var(--zzz-red); color: #fff; }
+    .zzz-btn.ghost {
+      background: var(--bg-card-alt);
+      color: var(--text-main);
+      border-color: var(--border-grid);
+    }
+
+    .zzz-input, .zzz-select {
+      background: #0a0c10;
+      color: var(--text-main);
+      border: 2px solid var(--border-grid);
+      padding: 8px 12px;
+      font-family: "Consolas", monospace;
+      font-size: 13px;
+      outline: none;
+      width: 100%;
+    }
+
+    .zzz-input:focus, .zzz-select:focus {
+      border-color: var(--zzz-lime);
+    }
+
+    .form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      gap: 16px;
+    }
+
+    .form-field {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .form-field label {
+      font-size: 11px;
+      font-weight: 800;
+      color: var(--text-sub);
+      text-transform: uppercase;
+    }
+
+    /* Data Table */
+    .zzz-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    .zzz-table th, .zzz-table td {
+      padding: 10px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--border-grid);
+      font-family: "Consolas", monospace;
+    }
+
+    .zzz-table th {
+      color: var(--zzz-lime);
+      font-size: 11px;
+      text-transform: uppercase;
+      background: rgba(255, 255, 255, 0.02);
+    }
+
+    .tab-section {
+      display: none;
+    }
+
+    .tab-section.active {
+      display: block;
+    }
+
+    .toast-banner {
+      position: fixed;
+      bottom: 24px;
+      right: 24px;
+      background: var(--zzz-lime);
+      color: #000;
+      border: 3px solid #000;
+      box-shadow: 6px 6px 0 var(--zzz-orange);
+      padding: 12px 20px;
+      font-weight: 900;
+      font-size: 13px;
+      z-index: 9000;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="hazard-bar"></div>
+
+  <header class="topbar">
+    <div class="brand-group">
+      <div class="brand-logo">INTER-KNOT // 绳网</div>
+      <div class="brand-title">
+        <h1>
+          RHYTHMQUAKE GATEWAY
+          <span class="zzz-chip">RUST v2.0</span>
+        </h1>
+        <div class="sub">NEW ERIDU SEISMIC &amp; METEO RELAY NETWORK // PROXY NODE:PHAETHON</div>
+      </div>
+    </div>
+
+    <div class="nav-tabs">
+      <button class="tab-btn active" onclick="switchTab('overview')">
+        <span>01 // 绳网总览</span>
+        <span class="tag">STATUS</span>
+      </button>
+      <button class="tab-btn" onclick="switchTab('commissions')">
+        <span>02 // 实时情报流</span>
+        <span class="tag" id="badge-feed-count">0</span>
+      </button>
+      <button class="tab-btn" onclick="switchTab('upstreams')">
+        <span>03 // 代理源矩阵</span>
+        <span class="tag" id="badge-proxy-count">11</span>
+      </button>
+      <button class="tab-btn" onclick="switchTab('admin')">
+        <span>04 // 哲/铃主控台</span>
+        <span class="tag">ADMIN</span>
+      </button>
+    </div>
+
+    <div class="proxy-badge">
+      <span class="pulse-dot" id="global-dot"></span>
+      <span id="global-status-text">SYNCING...</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Top KPI Strip -->
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">
+          <span>KMA PEWS 实时测站帧</span>
+          <span class="zzz-chip" id="kpi-kma-badge">INIT</span>
+        </div>
+        <div class="kpi-value" id="kpi-kma-frames">0</div>
+        <div class="kpi-sub" id="kpi-kma-sub">测站数: -- | 帧龄: --s | RTT: --ms</div>
+      </div>
+
+      <div class="kpi-card orange">
+        <div class="kpi-label">
+          <span>SASMEX / SASNO 实时通道</span>
+          <span class="zzz-chip orange" id="kpi-sasmex-badge">FIRESTORE</span>
+        </div>
+        <div class="kpi-value" id="kpi-sasmex-updates">0</div>
+        <div class="kpi-sub" id="kpi-sasmex-sub">主源: -- | HTTP: -- | 轮询: --s</div>
+      </div>
+
+      <div class="kpi-card cyan">
+        <div class="kpi-label">
+          <span>活跃 WebSocket 终端</span>
+          <span class="zzz-chip cyan">LIVE WS</span>
+        </div>
+        <div class="kpi-value" id="kpi-ws-clients">0</div>
+        <div class="kpi-sub" id="kpi-ws-sub">KMA: 0 | EEW: 0 | SASMEX: 0</div>
+      </div>
+
+      <div class="kpi-card green">
+        <div class="kpi-label">
+          <span>聚合 API 探针健康率</span>
+          <span class="zzz-chip green" id="kpi-proxy-badge">11 NODES</span>
+        </div>
+        <div class="kpi-value" id="kpi-proxy-ratio">-- / --</div>
+        <div class="kpi-sub" id="kpi-uptime-sub">网关运行时长: --</div>
+      </div>
+    </div>
+
+    <!-- TAB 1: OVERVIEW -->
+    <section id="tab-overview" class="tab-section active">
+      <div class="two-col">
+        <!-- KMA PEWS Engine Card -->
+        <div class="zzz-panel">
+          <div class="zzz-panel-header">
+            <div class="zzz-panel-title">
+              <span class="zzz-chip">NODE-01</span>
+              <span>韩国气象厅 KMA PEWS 二进制中继引擎</span>
+            </div>
+            <span class="zzz-chip green" id="kma-panel-status">ONLINE</span>
+          </div>
+          <div class="zzz-panel-body">
+            <div class="kv-list">
+              <div class="kv-item">
+                <div class="k">远端时钟基准</div>
+                <div class="v" id="kma-clock-sync">KMA-ST</div>
+              </div>
+              <div class="kv-item">
+                <div class="k">ST 校时往返延迟</div>
+                <div class="v" id="kma-rtt">-- ms</div>
+              </div>
+              <div class="kv-item">
+                <div class="k">最新帧时间戳 (UTC)</div>
+                <div class="v" id="kma-last-frame">--</div>
+              </div>
+              <div class="kv-item">
+                <div class="k">当前加载测站总数</div>
+                <div class="v" id="kma-station-count">--</div>
+              </div>
+              <div class="kv-item">
+                <div class="k">当前帧 Phase / Event ID</div>
+                <div class="v" id="kma-phase-event">--</div>
+              </div>
+              <div class="kv-item">
+                <div class="k">最新帧 MD5 摘要</div>
+                <div class="v" id="kma-md5">--</div>
+              </div>
+              <div class="kv-item">
+                <div class="k">异常归档队列 (KMA)</div>
+                <div class="v" id="kma-archive-stat">--</div>
+              </div>
+              <div class="kv-item">
+                <div class="k">连续失败 / 官方 HTTP</div>
+                <div class="v" id="kma-fail-http">0 / 200</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- SASMEX Dual Engine Card -->
+        <div class="zzz-panel">
+          <div class="zzz-panel-header">
+            <div class="zzz-panel-title">
+              <span class="zzz-chip orange">NODE-02</span>
+              <span>墨西哥 SASMEX 实时预警与双连接对照</span>
+            </div>
+            <span class="zzz-chip green" id="sasmex-panel-status">ONLINE</span>
+          </div>
+          <div class="zzz-panel-body">
+            <div class="kv-list">
+              <div class="kv-item">
+                <div class="k">当前 APP 主推送源</div>
+                <div class="v" id="sasmex-primary-src">firestore</div>
+              </div>
+              <div class="kv-item">
+                <div class="k">Firestore 状态 &amp; 轮询龄</div>
+                <div class="v" id="sasmex-fs-stat">--</div>
+              </div>
+              <div class="kv-item">
+                <div class="k">Firestore 去重 / 忽略旧报</div>
+                <div class="v" id="sasmex-fs-dedup">--</div>
+              </div>
+              <div class="kv-item">
+                <div class="k">Sidesis Socket.IO 状态</div>
+                <div class="v" id="sasmex-io-stat">--</div>
+              </div>
+              <div class="kv-item">
+                <div class="k">Socket.IO 帧统计 (总/业务/有效)</div>
+                <div class="v" id="sasmex-io-frames">--</div>
+              </div>
+              <div class="kv-item">
+                <div class="k">CAP 正式警报归档源</div>
+                <div class="v" id="sasmex-cap-stat">--</div>
+              </div>
+              <div class="kv-item">
+                <div class="k">最新观测事件 ID</div>
+                <div class="v" id="sasmex-latest-id">--</div>
+              </div>
+              <div class="kv-item">
+                <div class="k">SASMEX 归档统计 (主/对照)</div>
+                <div class="v" id="sasmex-archive-stat">--</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Recent Inter-Knot Posts Preview -->
+      <div class="zzz-panel">
+        <div class="zzz-panel-header">
+          <div class="zzz-panel-title">
+            <span class="zzz-chip cyan">INTER-KNOT FEED</span>
+            <span>最新绳网情报委托贴（点击卡片展开原始报文 JSON）</span>
+          </div>
+          <button class="zzz-btn ghost" onclick="switchTab('commissions')">查看完整情报流 &rarr;</button>
+        </div>
+        <div class="zzz-panel-body">
+          <div class="feed-list" id="overview-feed-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: COMMISSIONS & ARCHIVES -->
+    <section id="tab-commissions" class="tab-section">
+      <div class="two-col">
+        <div class="zzz-panel">
+          <div class="zzz-panel-header">
+            <div class="zzz-panel-title">
+              <span class="zzz-chip">LIVE STREAM</span>
+              <span>绳网实时地震预警 / 测站 / 系统情报流</span>
+            </div>
+            <button class="zzz-btn" onclick="refreshAll()">立即同步</button>
+          </div>
+          <div class="zzz-panel-body">
+            <div class="feed-list" id="full-feed-list"></div>
+          </div>
+        </div>
+
+        <div class="zzz-panel">
+          <div class="zzz-panel-header">
+            <div class="zzz-panel-title">
+              <span class="zzz-chip orange">EVIDENCE VAULT</span>
+              <span>本地原文 ZIP 证据包与异常归档记录</span>
+            </div>
+          </div>
+          <div class="zzz-panel-body">
+            <div class="feed-list" id="archive-vault-list"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: UPSTREAM MATRIX -->
+    <section id="tab-upstreams" class="tab-section">
+      <div class="zzz-panel">
+        <div class="zzz-panel-header">
+          <div class="zzz-panel-title">
+            <span class="zzz-chip green">UPSTREAM MATRIX</span>
+            <span>RhythmQuake 聚合数据源 &amp; Nginx 反向代理节点健康矩阵</span>
+          </div>
+          <div style="display:flex; gap:10px;">
+            <button class="zzz-btn" onclick="triggerManualProbe()">立即全量探测</button>
+          </div>
+        </div>
+        <div class="zzz-panel-body">
+          <div class="proxy-grid" id="proxy-matrix-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: ADMIN CONSOLE -->
+    <section id="tab-admin" class="tab-section">
+      <div class="zzz-panel">
+        <div class="zzz-panel-header">
+          <div class="zzz-panel-title">
+            <span class="zzz-chip orange">PHAETHON AUTH</span>
+            <span>法厄同管理密钥验证（保存在本地浏览器会话）</span>
+          </div>
+          <span class="zzz-chip" id="admin-auth-indicator">READY</span>
+        </div>
+        <div class="zzz-panel-body">
+          <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:flex-end;">
+            <div class="form-field" style="flex:1; min-width:260px;">
+              <label>ADMIN BEARER TOKEN (RQ_ADMIN_TOKEN / KMA_RELAY_TOKEN)</label>
+              <input type="password" id="admin-token-input" class="zzz-input" placeholder="输入管理密钥 (默认 interknot-rhythm-2026)..." />
+            </div>
+            <button class="zzz-btn" onclick="saveAdminToken()">锁定密钥并加载配置</button>
+            <button class="zzz-btn cyan" onclick="sendTestCommission()">发送测试绳网广播</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <!-- Dynamic Runtime Config Editor -->
+        <div class="zzz-panel">
+          <div class="zzz-panel-header">
+            <div class="zzz-panel-title">
+              <span class="zzz-chip">RUNTIME TUNING</span>
+              <span>动态数据源热切换与轮询参数调节</span>
+            </div>
+          </div>
+          <div class="zzz-panel-body">
+            <div class="form-grid">
+              <div class="form-field">
+                <label>KMA PEWS 实时采集开关</label>
+                <select id="cfg-kma-enabled" class="zzz-select">
+                  <option value="true">ENABLED (开启实时轮询)</option>
+                  <option value="false">PAUSED (暂停轮询)</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label>SASMEX 实时预警采集开关</label>
+                <select id="cfg-sasmex-enabled" class="zzz-select">
+                  <option value="true">ENABLED (开启实时监测)</option>
+                  <option value="false">PAUSED (暂停监测)</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label>SASMEX APP 主数据源切换</label>
+                <select id="cfg-sasmex-primary" class="zzz-select">
+                  <option value="firestore">SASNO Firestore (主源推荐)</option>
+                  <option value="socket-io">Sidesis Socket.IO (实时网页源)</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label>SASMEX 双连接对照归档</label>
+                <select id="cfg-dual-enabled" class="zzz-select">
+                  <option value="true">ENABLED (同步对照归档)</option>
+                  <option value="false">DISABLED (关闭对照)</option>
+                </select>
+              </div>
+              <div class="form-field">
+                <label>SASNO Firestore 轮询间隔 (秒)</label>
+                <input type="number" step="0.5" id="cfg-sasno-poll" class="zzz-input" value="5" />
+              </div>
+              <div class="form-field">
+                <label>KMA 目标延迟秒数 (TARGET LAG)</label>
+                <input type="number" id="cfg-kma-lag" class="zzz-input" value="1" />
+              </div>
+              <div class="form-field">
+                <label>KMA 健康过期阈值 (STALE SECONDS)</label>
+                <input type="number" step="0.5" id="cfg-kma-stale" class="zzz-input" value="5" />
+              </div>
+              <div class="form-field">
+                <label>WS 心跳广播周期 (HEARTBEAT SEC)</label>
+                <input type="number" id="cfg-heartbeat" class="zzz-input" value="25" />
+              </div>
+              <div class="form-field">
+                <label>最大客户端连接数上限</label>
+                <input type="number" id="cfg-max-clients" class="zzz-input" value="500" />
+              </div>
+              <div class="form-field">
+                <label>客户端接入鉴权 Token (留空免鉴权)</label>
+                <input type="text" id="cfg-access-token" class="zzz-input" placeholder="可选 KMA_RELAY_TOKEN" />
+              </div>
+            </div>
+            <div style="margin-top: 18px; display:flex; gap:12px;">
+              <button class="zzz-btn" onclick="applyRuntimeConfig()">应用热更新配置 (零停机生效)</button>
+              <button class="zzz-btn orange" onclick="forceResyncClock()">强制重校 KMA-ST 时钟</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Register New Upstream Source -->
+        <div class="zzz-panel">
+          <div class="zzz-panel-header">
+            <div class="zzz-panel-title">
+              <span class="zzz-chip cyan">NEW SOURCE</span>
+              <span>动态注册新上游监测源（为后续扩展新震源预留）</span>
+            </div>
+          </div>
+          <div class="zzz-panel-body">
+            <div class="form-grid">
+              <div class="form-field">
+                <label>节点唯一标识 ID</label>
+                <input type="text" id="new-node-id" class="zzz-input" placeholder="例如: cwa-eew-custom" />
+              </div>
+              <div class="form-field">
+                <label>显示名称</label>
+                <input type="text" id="new-node-name" class="zzz-input" placeholder="例如: CWA 台湾气象署速报" />
+              </div>
+              <div class="form-field">
+                <label>网关路由标识</label>
+                <input type="text" id="new-node-route" class="zzz-input" placeholder="例如: /api/cwa/*" />
+              </div>
+              <div class="form-field">
+                <label>所属分类标签</label>
+                <input type="text" id="new-node-cat" class="zzz-input" value="SEISMIC / CUSTOM" />
+              </div>
+              <div class="form-field">
+                <label>上游基准地址</label>
+                <input type="text" id="new-node-upstream" class="zzz-input" placeholder="https://..." />
+              </div>
+              <div class="form-field">
+                <label>健康探测 URL</label>
+                <input type="text" id="new-node-probe" class="zzz-input" placeholder="https://..." />
+              </div>
+            </div>
+            <div style="margin-top: 18px;">
+              <button class="zzz-btn cyan" onclick="addCustomProxyNode()">添加至绳网监测矩阵</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Active WebSocket Clients Manager -->
+      <div class="zzz-panel">
+        <div class="zzz-panel-header">
+          <div class="zzz-panel-title">
+            <span class="zzz-chip">CONNECTED CLIENTS</span>
+            <span>在线 WebSocket 终端列表与连接控制</span>
+          </div>
+          <button class="zzz-btn ghost" onclick="refreshAll()">刷新列表</button>
+        </div>
+        <div class="zzz-panel-body" style="overflow-x:auto;">
+          <table class="zzz-table">
+            <thead>
+              <tr>
+                <th>CLIENT ID</th>
+                <th>订阅频道 (CHANNEL)</th>
+                <th>远端地址 (REMOTE)</th>
+                <th>接入时间 (UTC)</th>
+                <th>已发帧数</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="clients-table-body">
+              <tr><td colspan="6" style="color:var(--text-sub);">暂无活跃连接</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast-banner" id="toast-banner">OPERATION COMPLETE</div>
+
+  <script>
+    let adminToken = localStorage.getItem('rq_interknot_admin_token') || 'interknot-rhythm-2026';
+    document.getElementById('admin-token-input').value = adminToken;
+    let configInitialized = false;
+
+    function showToast(msg) {
+      const el = document.getElementById('toast-banner');
+      el.textContent = '// ' + msg;
+      el.style.display = 'block';
+      setTimeout(() => { el.style.display = 'none'; }, 3200);
+    }
+
+    function switchTab(name) {
+      document.querySelectorAll('.tab-section').forEach(s => s.classList.remove('active'));
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.getElementById('tab-' + name).classList.add('active');
+      const idx = { overview: 0, commissions: 1, upstreams: 2, admin: 3 }[name] || 0;
+      document.querySelectorAll('.tab-btn')[idx].classList.add('active');
+    }
+
+    function saveAdminToken() {
+      adminToken = document.getElementById('admin-token-input').value.trim();
+      localStorage.setItem('rq_interknot_admin_token', adminToken);
+      configInitialized = false;
+      refreshAll();
+      showToast('管理密钥已保存并同步');
+    }
+
+    function formatUptime(secs) {
+      const d = Math.floor(secs / 86400);
+      const h = Math.floor((secs % 86400) / 3600);
+      const m = Math.floor((secs % 3600) / 60);
+      const s = Math.floor(secs % 60);
+      if (d > 0) return `${d}d ${h}h ${m}m`;
+      if (h > 0) return `${h}h ${m}m ${s}s`;
+      return `${m}m ${s}s`;
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+    }
+
+    function renderCommissionCard(post) {
+      const payloadStr = JSON.stringify(post.payload || {}, null, 2);
+      const chipClass = post.level === 'ALERT' ? 'orange' : (post.level === 'ERROR' ? 'red' : (post.level === 'WARN' ? '' : 'cyan'));
+      return `
+        <div class="commission-card ${escapeHtml(post.level)}" onclick="this.classList.toggle('expanded')">
+          <div class="commission-top">
+            <div class="commission-author">
+              <span class="zzz-chip ${chipClass}">${escapeHtml(post.channel)}</span>
+              <span>#${post.id} // ${escapeHtml(post.level)}</span>
+            </div>
+            <div class="commission-time">${escapeHtml(post.timestamp_utc)}</div>
+          </div>
+          <div class="commission-title">${escapeHtml(post.title)}</div>
+          <div class="commission-summary">${escapeHtml(post.summary)}</div>
+          <pre class="commission-payload">${escapeHtml(payloadStr)}</pre>
+        </div>
+      `;
+    }
+
+    async function refreshAll() {
+      try {
+        const resp = await fetch('/interknot/api/status', {
+          headers: adminToken ? { 'Authorization': 'Bearer ' + adminToken } : {}
+        });
+        if (!resp.ok) return;
+        const data = await resp.json();
+        updateDashboard(data);
+      } catch (e) {
+        console.error('Status fetch failed:', e);
+      }
+    }
+
+    function updateDashboard(data) {
+      const kma = data.kmaHealth || {};
+      const sasmex = data.sasmexHealth || {};
+      const io = data.sidesisIo || {};
+      const fs = data.sasnoFirestore || {};
+      const cap = kma.sasmexCap || {};
+      const proxy = data.proxyMatrix || {};
+      const clients = data.clients || [];
+      const feed = data.commissionFeed || [];
+      const archives = data.recentArchives || [];
+
+      const overallHealthy = kma.status === 'ok' && sasmex.status === 'ok';
+      const dot = document.getElementById('global-dot');
+      dot.className = 'pulse-dot' + (overallHealthy ? '' : ' degraded');
+      document.getElementById('global-status-text').textContent = overallHealthy
+        ? 'ALL CORE RELAYS NOMINAL'
+        : 'ATTENTION // NODE DEGRADED';
+
+      // KPI 1: KMA
+      document.getElementById('kpi-kma-badge').textContent = (kma.status || 'INIT').toUpperCase();
+      document.getElementById('kpi-kma-badge').className = 'zzz-chip ' + (kma.status === 'ok' ? 'green' : 'red');
+      document.getElementById('kpi-kma-frames').textContent = (kma.acceptedFrames ?? 0).toLocaleString();
+      document.getElementById('kpi-kma-sub').textContent =
+        `测站: ${kma.stationCount ?? 0} | 帧龄: ${kma.lastFrameAgeSeconds ?? '--'}s | RTT: ${kma.clockRoundTripMs ?? '--'}ms`;
+
+      // KPI 2: SASMEX
+      const primaryTransport = (sasmex.primaryTransport || 'firestore').toUpperCase();
+      document.getElementById('kpi-sasmex-badge').textContent = primaryTransport;
+      document.getElementById('kpi-sasmex-updates').textContent =
+        `${fs.acceptedUpdates ?? 0} / ${io.new_eew_contents ?? 0}`;
+      document.getElementById('kpi-sasmex-sub').textContent =
+        `FS HTTP: ${fs.httpStatus ?? '--'} (${fs.lastPollAgeSeconds ?? '--'}s) | IO: ${io.connected ? 'CONNECTED' : 'OFF'}`;
+
+      // KPI 3: WS Clients
+      const cCounts = data.channelCounts || {};
+      document.getElementById('kpi-ws-clients').textContent = data.totalClients ?? 0;
+      document.getElementById('kpi-ws-sub').textContent =
+        `KMA: ${cCounts['kma-station'] ?? 0} | EEW: ${cCounts['kma-eew'] ?? 0} | SASMEX: ${cCounts['sasmex-eew'] ?? 0}`;
+
+      // KPI 4: Proxy Matrix
+      document.getElementById('kpi-proxy-ratio').textContent =
+        `${proxy.healthy ?? 0} / ${proxy.enabled ?? 0}`;
+      document.getElementById('kpi-uptime-sub').textContent =
+        `运行时长: ${formatUptime(data.uptimeSeconds ?? 0)}`;
+      document.getElementById('badge-proxy-count').textContent = proxy.total ?? 0;
+
+      // Overview KMA details
+      document.getElementById('kma-panel-status').textContent = kma.status === 'ok' ? 'HEALTHY' : 'DEGRADED';
+      document.getElementById('kma-panel-status').className = 'zzz-chip ' + (kma.status === 'ok' ? 'green' : 'red');
+      document.getElementById('kma-clock-sync').textContent = kma.clockSynced ? `SYNCED (${kma.timeSource})` : 'UNSYNCED';
+      document.getElementById('kma-rtt').textContent = `${kma.clockRoundTripMs ?? '--'} ms`;
+      document.getElementById('kma-last-frame').textContent = kma.lastFrameUtc || '--';
+      document.getElementById('kma-station-count').textContent = `${kma.stationCount ?? 0} STATIONS`;
+      document.getElementById('kma-phase-event').textContent =
+        `Phase ${data.kmaDiagnostics?.phase ?? '--'} / #${data.kmaDiagnostics?.eventId ?? '--'}`;
+      document.getElementById('kma-md5').textContent = data.kmaMd5 || '--';
+      const ka = kma.anomalyArchive || {};
+      document.getElementById('kma-archive-stat').textContent =
+        `已存: ${ka.savedSinceStart ?? 0} | 队列: ${ka.queued ?? 0} | 失败: ${ka.failedSinceStart ?? 0}`;
+      document.getElementById('kma-fail-http').textContent =
+        `${kma.consecutiveFailures ?? 0} / HTTP ${kma.lastOfficialHttpStatus ?? '--'}`;
+
+      // Overview SASMEX details
+      document.getElementById('sasmex-panel-status').textContent = sasmex.status === 'ok' ? 'HEALTHY' : 'DEGRADED';
+      document.getElementById('sasmex-panel-status').className = 'zzz-chip ' + (sasmex.status === 'ok' ? 'green' : 'red');
+      document.getElementById('sasmex-primary-src').textContent = sasmex.primaryTransport || 'firestore';
+      document.getElementById('sasmex-fs-stat').textContent =
+        `HTTP ${fs.httpStatus ?? '--'} | 龄 ${fs.lastPollAgeSeconds ?? '--'}s | 间隔 ${fs.retryDelaySeconds ?? 5}s`;
+      document.getElementById('sasmex-fs-dedup').textContent =
+        `重复: ${fs.duplicateContents ?? 0} | 忽略旧报: ${fs.ignoredOldEvents ?? 0}`;
+      document.getElementById('sasmex-io-stat').textContent =
+        io.connected ? `ONLINE (重连 ${io.attempts ?? 1} 次)` : `DISCONNECTED (${io.last_error || 'waiting'})`;
+      document.getElementById('sasmex-io-frames').textContent =
+        `${io.frames ?? 0} / ${io.business_frames ?? 0} / ${io.eligible_eew_frames ?? 0}`;
+      document.getElementById('sasmex-cap-stat').textContent =
+        `${cap.status || '--'} | 索引 ${cap.alertIndexCount ?? 0} 条 | 龄 ${cap.lastPollAgeSeconds ?? '--'}s`;
+      document.getElementById('sasmex-latest-id').textContent =
+        fs.latestObservedEventId || io.latest_event?.id || cap.latestEventId || '--';
+      const sa = kma.sasmexArchive || {};
+      const ca = data.compareArchive || {};
+      document.getElementById('sasmex-archive-stat').textContent =
+        `主源: ${sa.savedSinceStart ?? 0} | 对照: ${ca.savedSinceStart ?? 0}`;
+
+      // Feed rendering
+      document.getElementById('badge-feed-count').textContent = feed.length;
+      const feedHtml = feed.map(renderCommissionCard).join('') || '<div style="color:var(--text-sub);">暂无情报记录</div>';
+      document.getElementById('overview-feed-list').innerHTML = feed.slice(0, 6).map(renderCommissionCard).join('');
+      document.getElementById('full-feed-list').innerHTML = feedHtml;
+
+      // Archive vault rendering
+      const vaultHtml = archives.map(a => `
+        <div class="commission-card INFO" onclick="this.classList.toggle('expanded')">
+          <div class="commission-top">
+            <div class="commission-author">
+              <span class="zzz-chip orange">${escapeHtml(a.prefix)}</span>
+              <span>${(a.sizeBytes / 1024).toFixed(1)} KiB</span>
+            </div>
+            <div class="commission-time">${escapeHtml(a.recordedAtUtc)}</div>
+          </div>
+          <div class="commission-title">${escapeHtml(a.fileName)}</div>
+          <div class="commission-summary">SHA-256: ${escapeHtml(a.sha256)}</div>
+          <pre class="commission-payload">${escapeHtml(JSON.stringify(a.summary, null, 2))}</pre>
+        </div>
+      `).join('') || '<div style="color:var(--text-sub);">本次启动以来暂无新生成的异常/事件归档包（所有常规帧均正常）</div>';
+      document.getElementById('archive-vault-list').innerHTML = vaultHtml;
+
+      // Proxy Matrix rendering
+      const nodes = proxy.nodes || [];
+      document.getElementById('proxy-matrix-grid').innerHTML = nodes.map(n => {
+        const cfg = n.config || {};
+        const stateClass = !cfg.enabled ? 'off' : (n.healthy ? 'ok' : 'fail');
+        const badgeClass = !cfg.enabled ? '' : (n.healthy ? 'green' : 'red');
+        const badgeText = !cfg.enabled ? 'DISABLED' : (n.healthy ? `HTTP ${n.last_status_code || 200}` : 'FAULT');
+        return `
+          <div class="proxy-node-card ${stateClass}">
+            <div class="proxy-node-head">
+              <div>
+                <div class="proxy-node-name">${escapeHtml(cfg.name)}</div>
+                <span class="proxy-node-route">${escapeHtml(cfg.route)}</span>
+              </div>
+              <span class="zzz-chip ${badgeClass}">${escapeHtml(badgeText)}</span>
+            </div>
+            <div style="font-size:12px; color:var(--text-sub); font-family:monospace;">
+              <div>分类: ${escapeHtml(cfg.category)} | 延迟: <strong style="color:var(--text-main);">${n.last_latency_ms ?? '--'} ms</strong></div>
+              <div style="margin-top:4px; word-break:break-all;">上游: ${escapeHtml(cfg.upstream_url)}</div>
+              <div style="margin-top:4px;">成功率: ${n.total_success}/${n.total_checks} | 错误: ${escapeHtml(n.last_error || 'None')}</div>
+            </div>
+            <div style="display:flex; gap:8px; margin-top:6px;">
+              <button class="zzz-btn ghost" style="padding:4px 10px; font-size:11px;"
+                onclick="toggleProxyNode('${escapeHtml(cfg.id)}', ${!cfg.enabled})">
+                ${cfg.enabled ? '暂停探测' : '启用探测'}
+              </button>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      // Clients Table
+      if (clients.length === 0) {
+        document.getElementById('clients-table-body').innerHTML =
+          '<tr><td colspan="6" style="color:var(--text-sub);">暂无活跃 WebSocket 客户端</td></tr>';
+      } else {
+        document.getElementById('clients-table-body').innerHTML = clients.map(c => `
+          <tr>
+            <td>#${c.id}</td>
+            <td><span class="zzz-chip cyan">${escapeHtml(c.channel)}</span></td>
+            <td>${escapeHtml(c.remote_addr)}</td>
+            <td>${escapeHtml(c.connected_at_utc)}</td>
+            <td>${c.messages_sent}</td>
+            <td>
+              <button class="zzz-btn red" style="padding:4px 10px; font-size:11px;" onclick="kickClient(${c.id})">
+                断开连接
+              </button>
+            </td>
+          </tr>
+        `).join('');
+      }
+
+      // Runtime Config Form Population (only once unless forced)
+      if (data.runtimeConfig && !configInitialized) {
+        const rc = data.runtimeConfig;
+        document.getElementById('cfg-kma-enabled').value = String(rc.kma_enabled);
+        document.getElementById('cfg-sasmex-enabled').value = String(rc.sasmex_enabled);
+        document.getElementById('cfg-sasmex-primary').value = rc.sasno_primary_source || 'firestore';
+        document.getElementById('cfg-dual-enabled').value = String(rc.dual_monitor_enabled);
+        document.getElementById('cfg-sasno-poll').value = rc.sasno_poll_seconds;
+        document.getElementById('cfg-kma-lag').value = rc.target_lag_seconds;
+        document.getElementById('cfg-kma-stale').value = rc.stale_after_seconds;
+        document.getElementById('cfg-heartbeat').value = rc.heartbeat_seconds;
+        document.getElementById('cfg-max-clients').value = rc.max_clients;
+        document.getElementById('cfg-access-token').value = rc.access_token || '';
+        configInitialized = true;
+      }
+    }
+
+    async function adminPost(url, body) {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer ' + adminToken
+        },
+        body: JSON.stringify(body || {})
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        showToast('错误: ' + (json.error || resp.status));
+        throw new Error(json.error || 'Admin request failed');
+      }
+      return json;
+    }
+
+    async function applyRuntimeConfig() {
+      const payload = {
+        kma_enabled: document.getElementById('cfg-kma-enabled').value === 'true',
+        sasmex_enabled: document.getElementById('cfg-sasmex-enabled').value === 'true',
+        sasno_primary_source: document.getElementById('cfg-sasmex-primary').value,
+        dual_monitor_enabled: document.getElementById('cfg-dual-enabled').value === 'true',
+        sasno_poll_seconds: parseFloat(document.getElementById('cfg-sasno-poll').value) || 5,
+        target_lag_seconds: parseInt(document.getElementById('cfg-kma-lag').value, 10) || 1,
+        stale_after_seconds: parseFloat(document.getElementById('cfg-kma-stale').value) || 5,
+        heartbeat_seconds: parseFloat(document.getElementById('cfg-heartbeat').value) || 25,
+        max_clients: parseInt(document.getElementById('cfg-max-clients').value, 10) || 500,
+        access_token: document.getElementById('cfg-access-token').value.trim()
+      };
+      await adminPost('/interknot/api/admin/config', payload);
+      configInitialized = false;
+      await refreshAll();
+      showToast('运行参数已热更新生效');
+    }
+
+    async function forceResyncClock() {
+      await adminPost('/interknot/api/admin/resync-clock', {});
+      await refreshAll();
+      showToast('KMA-ST 远端时钟已重新同步');
+    }
+
+    async function triggerManualProbe() {
+      await adminPost('/interknot/api/admin/probe-now', {});
+      await refreshAll();
+      showToast('全部上游节点探测已完成');
+    }
+
+    async function toggleProxyNode(id, enabled) {
+      await adminPost('/interknot/api/admin/proxy-toggle', { id, enabled });
+      await refreshAll();
+      showToast(`节点 ${id} 已${enabled ? '启用' : '暂停'}`);
+    }
+
+    async function addCustomProxyNode() {
+      const id = document.getElementById('new-node-id').value.trim();
+      const name = document.getElementById('new-node-name').value.trim();
+      const route = document.getElementById('new-node-route').value.trim();
+      const category = document.getElementById('new-node-cat').value.trim();
+      const upstream_url = document.getElementById('new-node-upstream').value.trim();
+      const probe_url = document.getElementById('new-node-probe').value.trim() || upstream_url;
+      if (!id || !name || !upstream_url) {
+        showToast('请填写完整的节点 ID、名称与上游地址');
+        return;
+      }
+      await adminPost('/interknot/api/admin/proxy-add', {
+        id, name, route: route || '/api/' + id, upstream_url, probe_url, category: category || 'CUSTOM', enabled: true, method: 'HEAD'
+      });
+      await refreshAll();
+      showToast('新数据源已注册至绳网矩阵');
+    }
+
+    async function kickClient(id) {
+      await adminPost('/interknot/api/admin/kick-client', { id });
+      await refreshAll();
+      showToast('已断开客户端 #' + id);
+    }
+
+    async function sendTestCommission() {
+      await adminPost('/interknot/api/admin/test-commission', {
+        title: '【法厄同主控】绳网联络信道巡检正常',
+        summary: '管理员手动触发了一次全链路状态广播检查。'
+      });
+      await refreshAll();
+      showToast('测试委托贴已发布至绳网');
+    }
+
+    // Live WebSocket subscription for instant Inter-Knot updates
+    function connectInterKnotStream() {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${location.host}/interknot/ws`);
+      ws.onmessage = () => { refreshAll(); };
+      ws.onclose = () => { setTimeout(connectInterKnotStream, 4000); };
+    }
+
+    refreshAll();
+    setInterval(refreshAll, 2500);
+    connectInterKnotStream();
+  </script>
+</body>
+</html>
