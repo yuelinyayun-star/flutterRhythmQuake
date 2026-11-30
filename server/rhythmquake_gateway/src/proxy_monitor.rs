@@ -153,6 +153,57 @@ pub struct ProxyProbeMonitor {
     interval_secs: Arc<RwLock<u64>>,
 }
 
+pub const MAX_PROXY_NODES: usize = 64;
+
+pub fn validate_custom_probe_url(raw: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|_| "invalid probe_url".to_string())?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err("probe_url must use http or https".to_string());
+    }
+    let Some(host) = parsed.host() else {
+        return Err("probe_url must include a host".to_string());
+    };
+    match host {
+        url::Host::Domain(domain) => {
+            let lower = domain.to_ascii_lowercase();
+            if lower == "localhost"
+                || lower.ends_with(".localhost")
+                || lower.ends_with(".local")
+                || lower.ends_with(".internal")
+            {
+                return Err("probe_url cannot target local/internal hostnames".to_string());
+            }
+        }
+        url::Host::Ipv4(ip) => {
+            if ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || (ip.octets()[0] == 100 && (ip.octets()[1] & 0b1100_0000) == 64)
+            {
+                return Err("probe_url cannot target private, loopback, or link-local IPv4".to_string());
+            }
+        }
+        url::Host::Ipv6(ip) => {
+            let seg0 = ip.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            if ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || is_unique_local
+                || is_link_local
+            {
+                return Err("probe_url cannot target private, loopback, or link-local IPv6".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
 impl ProxyProbeMonitor {
     pub fn new() -> Self {
         let mut map = BTreeMap::new();
@@ -200,8 +251,11 @@ impl ProxyProbeMonitor {
         }
     }
 
-    pub fn upsert_custom_node(&self, cfg: ProxyNodeConfig) {
+    pub fn upsert_custom_node(&self, cfg: ProxyNodeConfig) -> Result<(), String> {
         let mut guard = self.nodes.write().unwrap();
+        if !guard.contains_key(&cfg.id) && guard.len() >= MAX_PROXY_NODES {
+            return Err(format!("maximum proxy nodes ({}) reached", MAX_PROXY_NODES));
+        }
         let id = cfg.id.clone();
         guard.insert(
             id,
@@ -217,6 +271,7 @@ impl ProxyProbeMonitor {
                 total_success: 0,
             },
         );
+        Ok(())
     }
 
     pub fn remove_node(&self, id: &str) -> bool {
@@ -296,8 +351,13 @@ impl ProxyProbeMonitor {
         });
     }
 
-    pub fn summary_json(&self) -> Value {
-        let list = self.snapshot();
+    pub fn summary_json(&self, include_probe_url: bool) -> Value {
+        let mut list = self.snapshot();
+        if !include_probe_url {
+            for node in &mut list {
+                node.config.probe_url = "***REDACTED***".to_string();
+            }
+        }
         let total = list.len();
         let enabled = list.iter().filter(|n| n.config.enabled).count();
         let healthy = list

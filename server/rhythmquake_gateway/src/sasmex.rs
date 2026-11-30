@@ -244,23 +244,59 @@ fn extract_f64(val: Option<&Value>) -> Option<f64> {
     None
 }
 
+fn get_non_null<'a>(obj: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    for &key in keys {
+        if let Some(v) = obj.get(key) {
+            if !v.is_null() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn get_map_non_null<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
+    for &key in keys {
+        if let Some(v) = obj.get(key) {
+            if !v.is_null() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
 fn event_time_ms(val: Option<&Value>) -> Result<i64, String> {
     let Some(v) = val else {
         return Err("SASNO event has no valid unix timestamp".to_string());
     };
+    if v.is_boolean() {
+        return Err("SASNO event has no valid unix timestamp".to_string());
+    }
     let unix = if let Some(i) = v.as_i64() {
         i
     } else if let Some(f) = v.as_f64() {
+        if !f.is_finite() || f <= 0.0 || f > 9_999_999_999_999.0 {
+            return Err("SASNO event has no valid unix timestamp".to_string());
+        }
         f as i64
     } else if let Some(s) = v.as_str() {
-        s.trim()
-            .parse::<i64>()
-            .map_err(|_| "SASNO event has no valid unix timestamp".to_string())?
+        let trimmed = s.trim();
+        if let Ok(i) = trimmed.parse::<i64>() {
+            i
+        } else if let Ok(f) = trimmed.parse::<f64>() {
+            if !f.is_finite() || f <= 0.0 || f > 9_999_999_999_999.0 {
+                return Err("SASNO event has no valid unix timestamp".to_string());
+            }
+            f as i64
+        } else {
+            return Err("SASNO event has no valid unix timestamp".to_string());
+        }
     } else {
         return Err("SASNO event has no valid unix timestamp".to_string());
     };
-    if unix <= 0 {
-        return Err("SASNO event has a non-positive unix timestamp".to_string());
+    if unix <= 0 || unix > 9_999_999_999_999 {
+        return Err("SASNO event has a non-positive or out-of-range unix timestamp".to_string());
     }
     Ok(if unix < 1_000_000_000_000 {
         unix * 1000
@@ -270,24 +306,17 @@ fn event_time_ms(val: Option<&Value>) -> Result<i64, String> {
 }
 
 pub fn parse_sasno_event(document: &Value) -> Result<Value, String> {
-    let source = document
-        .get("SASNOEVENTDATA")
-        .or_else(|| document.get("sasnoeventdata"))
-        .unwrap_or(document);
+    let source = get_non_null(document, &["SASNOEVENTDATA", "sasnoeventdata"]).unwrap_or(document);
 
     if !source.is_object() {
         return Err("SASNO event payload is not an object".to_string());
     }
 
     let epoch_ms = event_time_ms(source.get("unix"))?;
-    let epicenter = source
-        .get("epicenter")
-        .or_else(|| source.get("epicentro"))
-        .and_then(|v| v.as_object());
+    let epicenter = get_non_null(source, &["epicenter", "epicentro"]).and_then(|v| v.as_object());
 
-    let latitude = epicenter.and_then(|e| extract_f64(e.get("latitude").or_else(|| e.get("lat"))));
-    let longitude =
-        epicenter.and_then(|e| extract_f64(e.get("longitude").or_else(|| e.get("lng"))));
+    let latitude = epicenter.and_then(|e| extract_f64(get_map_non_null(e, &["latitude", "lat"])));
+    let longitude = epicenter.and_then(|e| extract_f64(get_map_non_null(e, &["longitude", "lng"])));
 
     let region_raw = source
         .get("region")
@@ -300,9 +329,7 @@ pub fn parse_sasno_event(document: &Value) -> Result<Value, String> {
         region_raw.to_string()
     };
 
-    let intensity = source
-        .get("intensity")
-        .or_else(|| source.get("intensidad"))
+    let intensity = get_non_null(source, &["intensity", "intensidad"])
         .and_then(|v| v.as_str())
         .map(|s| s.trim())
         .unwrap_or("");
@@ -500,11 +527,15 @@ fn parse_iso_timestamp_ms(val: Option<&Value>) -> Option<i64> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(normalized) {
         return Some(dt.timestamp_millis());
     }
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(normalized, "%Y-%m-%dT%H:%M:%S") {
-        return Some(naive.and_utc().timestamp_millis());
-    }
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(normalized, "%Y-%m-%d %H:%M:%S") {
-        return Some(naive.and_utc().timestamp_millis());
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+    ] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(normalized, fmt) {
+            return Some(naive.and_utc().timestamp_millis());
+        }
     }
     None
 }
@@ -718,16 +749,16 @@ fn parse_cap_circle(value: &str) -> Option<Value> {
     if trimmed.is_empty() {
         return None;
     }
-    let mut parts = trimmed.split_whitespace();
-    let coord_part = parts.next()?;
-    let radius_part = parts.next();
-    if parts.next().is_some() {
+    let (lat_part, rest) = trimmed.split_once(',')?;
+    let lat = lat_part.trim().parse::<f64>().ok()?;
+    let mut tail = rest.trim().split_whitespace();
+    let lon_part = tail.next()?;
+    let radius_part = tail.next();
+    if tail.next().is_some() {
         return None;
     }
-    let mut coords = coord_part.split(',');
-    let lat = coords.next()?.trim().parse::<f64>().ok()?;
-    let lon = coords.next()?.trim().parse::<f64>().ok()?;
-    if coords.next().is_some() {
+    let lon = lon_part.trim().parse::<f64>().ok()?;
+    if !lat.is_finite() || !lon.is_finite() {
         return None;
     }
     let mut map = Map::new();
@@ -735,6 +766,9 @@ fn parse_cap_circle(value: &str) -> Option<Value> {
     map.insert("longitude".to_string(), json!(lon));
     if let Some(r_str) = radius_part {
         let r = r_str.trim().parse::<f64>().ok()?;
+        if !r.is_finite() {
+            return None;
+        }
         map.insert("radiusKm".to_string(), json!(r));
     }
     Some(Value::Object(map))

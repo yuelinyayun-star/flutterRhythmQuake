@@ -8,6 +8,7 @@ Type=simple
 User=rhythmquake
 Group=rhythmquake
 WorkingDirectory=/opt/rhythmquake/rhythmquake-gateway
+# Optional: set RQ_ADMIN_TOKEN in /etc/rhythmquake/kma-pews-relay.env; if omitted, a random token is generated on startup and logged to journald
 EnvironmentFile=-/etc/rhythmquake/kma-pews-relay.env
 Environment=KMA_ANOMALY_DIRECTORY=/var/lib/rhythmquake-kma-anomalies/outbox
 Environment=KMA_ANOMALY_MAX_PENDING_BYTES=67108864
@@ -21,6 +22,8 @@ ExecStart=/opt/rhythmquake/rhythmquake-gateway/rhythmquake_gateway
 Restart=always
 RestartSec=2
 TimeoutStopSec=15
+MemoryHigh=256M
+MemoryMax=512M
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true

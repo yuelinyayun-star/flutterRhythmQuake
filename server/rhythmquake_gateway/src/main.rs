@@ -6,28 +6,33 @@ pub mod state;
 
 use axum::{
     extract::{
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
         ConnectInfo, Query, State,
     },
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, options, post},
     Json, Router,
 };
 use chrono::{Duration as ChronoDuration, TimeZone, Utc};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 use crate::kma::{decode_header, decode_raw_levels, decode_stations, fan_compatible_mmi, reject_html_response};
-use crate::proxy_monitor::ProxyNodeConfig;
+use crate::proxy_monitor::{validate_custom_probe_url, ProxyNodeConfig};
 use crate::state::{ClientInfo, GatewayState, RuntimeConfig};
 
 const INTERKNOT_HTML: &str = include_str!("interknot_ui.html");
+const MAX_INTERKNOT_WS_CLIENTS: usize = 64;
+static INTERKNOT_WS_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Deserialize, Default)]
 struct TokenQuery {
@@ -45,6 +50,48 @@ fn json_resp(status: StatusCode, payload: Value) -> Response {
         serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string()),
     )
         .into_response()
+}
+
+fn admin_json_resp(status: StatusCode, payload: Value) -> Response {
+    (
+        status,
+        [
+            ("Content-Type", "application/json; charset=utf-8"),
+            ("Cache-Control", "no-store"),
+        ],
+        serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string()),
+    )
+        .into_response()
+}
+
+async fn handle_cors_preflight() -> Response {
+    (
+        StatusCode::NO_CONTENT,
+        [
+            ("Access-Control-Allow-Origin", "*"),
+            ("Access-Control-Allow-Methods", "GET, OPTIONS"),
+            ("Access-Control-Allow-Headers", "Authorization, Content-Type"),
+            ("Access-Control-Max-Age", "600"),
+        ],
+        "",
+    )
+        .into_response()
+}
+
+async fn send_ws_timeout(socket: &mut WebSocket, msg: Message, secs: u64) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(secs), socket.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
+async fn close_ws_with_code(socket: &mut WebSocket, code: u16, reason: &'static str) {
+    let frame = CloseFrame {
+        code,
+        reason: Cow::Borrowed(reason),
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(2), socket.send(Message::Close(Some(frame)))).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), socket.close()).await;
 }
 
 fn check_client_auth(
@@ -72,7 +119,7 @@ fn check_admin_auth(
     if state.is_admin_authorized(query.token.as_deref(), auth_hdr) {
         Ok(())
     } else {
-        Err(json_resp(
+        Err(admin_json_resp(
             StatusCode::UNAUTHORIZED,
             json!({ "error": "invalid_admin_token" }),
         ))
@@ -206,12 +253,13 @@ async fn handle_kma_station_ws(
 async fn kma_station_session(mut socket: WebSocket, state: Arc<GatewayState>, remote: String) {
     let max_clients = state.config.read().unwrap().max_clients;
     if state.channel_client_count("kma-station") >= max_clients {
-        let _ = socket
-            .send(Message::Text(
-                r#"{"type":"error","message":"连接数超限"}"#.to_string(),
-            ))
-            .await;
-        let _ = socket.close().await;
+        let _ = send_ws_timeout(
+            &mut socket,
+            Message::Text(r#"{"type":"error","message":"连接数超限"}"#.to_string()),
+            2,
+        )
+        .await;
+        close_ws_with_code(&mut socket, 1013, "server capacity reached").await;
         return;
     }
 
@@ -220,7 +268,7 @@ async fn kma_station_session(mut socket: WebSocket, state: Arc<GatewayState>, re
 
     // Send initial sequence: heartbeat -> initial_stations -> initial
     let hb = serde_json::to_string(&state.kma_heartbeat_message()).unwrap_or_default();
-    if socket.send(Message::Text(hb)).await.is_err() {
+    if !send_ws_timeout(&mut socket, Message::Text(hb), 5).await {
         state.unregister_client(client_id);
         return;
     }
@@ -230,7 +278,7 @@ async fn kma_station_session(mut socket: WebSocket, state: Arc<GatewayState>, re
     if has_stations {
         let st_msg =
             serde_json::to_string(&state.kma_station_message("initial_stations")).unwrap_or_default();
-        if socket.send(Message::Text(st_msg)).await.is_err() {
+        if !send_ws_timeout(&mut socket, Message::Text(st_msg), 5).await {
             state.unregister_client(client_id);
             return;
         }
@@ -241,7 +289,7 @@ async fn kma_station_session(mut socket: WebSocket, state: Arc<GatewayState>, re
     if has_data {
         let data_msg =
             serde_json::to_string(&state.kma_data_message("initial")).unwrap_or_default();
-        if socket.send(Message::Text(data_msg)).await.is_err() {
+        if !send_ws_timeout(&mut socket, Message::Text(data_msg), 5).await {
             state.unregister_client(client_id);
             return;
         }
@@ -257,7 +305,8 @@ async fn kma_station_session(mut socket: WebSocket, state: Arc<GatewayState>, re
             bcast = rx.recv() => {
                 match bcast {
                     Ok(text) => {
-                        if tokio::time::timeout(std::time::Duration::from_secs(5), socket.send(Message::Text(text))).await.is_err() {
+                        if !send_ws_timeout(&mut socket, Message::Text(text), 5).await {
+                            close_ws_with_code(&mut socket, 1013, "slow client").await;
                             break;
                         }
                         state.increment_client_messages(client_id);
@@ -272,7 +321,9 @@ async fn kma_station_session(mut socket: WebSocket, state: Arc<GatewayState>, re
                     Message::Text(t) => t,
                     Message::Binary(b) => String::from_utf8_lossy(&b).to_string(),
                     Message::Ping(p) => {
-                        let _ = socket.send(Message::Pong(p)).await;
+                        if !send_ws_timeout(&mut socket, Message::Pong(p), 5).await {
+                            break;
+                        }
                         continue;
                     }
                     Message::Close(_) => break,
@@ -294,7 +345,7 @@ async fn kma_station_session(mut socket: WebSocket, state: Arc<GatewayState>, re
                         "timestamp": state.kma_clock_timestamp_ms(),
                     });
                     if let Ok(s) = serde_json::to_string(&pong) {
-                        if socket.send(Message::Text(s)).await.is_err() { break; }
+                        if !send_ws_timeout(&mut socket, Message::Text(s), 5).await { break; }
                         state.increment_client_messages(client_id);
                     }
                 } else if is_query {
@@ -304,7 +355,7 @@ async fn kma_station_session(mut socket: WebSocket, state: Arc<GatewayState>, re
                         "data": latest,
                     });
                     if let Ok(s) = serde_json::to_string(&qresp) {
-                        if socket.send(Message::Text(s)).await.is_err() { break; }
+                        if !send_ws_timeout(&mut socket, Message::Text(s), 5).await { break; }
                         state.increment_client_messages(client_id);
                     }
                 }
@@ -333,60 +384,94 @@ async fn handle_kma_eew_ws(
 async fn kma_eew_session(mut socket: WebSocket, state: Arc<GatewayState>, remote: String) {
     let max_clients = state.config.read().unwrap().max_clients;
     if state.channel_client_count("kma-eew") >= max_clients {
-        let _ = socket.close().await;
+        close_ws_with_code(&mut socket, 1013, "server capacity reached").await;
         return;
     }
 
     let (client_id, mut kill_rx) = state.register_client("kma-eew", remote);
-    let (out_tx, mut out_rx) = mpsc::channel::<String>(8);
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(8);
     let mut bcast_rx = state.kma_eew_tx.subscribe();
 
-    let _ = out_tx.try_send(serde_json::to_string(&state.kma_heartbeat_message()).unwrap_or_default());
+    let _ = out_tx.try_send(Message::Text(
+        serde_json::to_string(&state.kma_heartbeat_message()).unwrap_or_default(),
+    ));
     if let Some(mut snap) = state.kma.read().unwrap().latest_pews_event.clone() {
         snap["isSnapshot"] = json!(true);
         if let Ok(s) = serde_json::to_string(&snap) {
-            let _ = out_tx.try_send(s);
+            let _ = out_tx.try_send(Message::Text(s));
         }
     }
 
-    loop {
-        tokio::select! {
-            _ = kill_rx.recv() => {
-                let _ = socket.close().await;
+    let (mut ws_sink, mut ws_stream) = socket.split();
+    let state_for_sender = Arc::clone(&state);
+    let mut sender_task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            let is_close = matches!(msg, Message::Close(_));
+            if tokio::time::timeout(Duration::from_secs(2), ws_sink.send(msg))
+                .await
+                .is_err()
+            {
+                let frame = CloseFrame {
+                    code: 1013,
+                    reason: Cow::Borrowed("slow client"),
+                };
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(1),
+                    ws_sink.send(Message::Close(Some(frame))),
+                )
+                .await;
                 break;
             }
-            Some(payload) = out_rx.recv() => {
-                if tokio::time::timeout(std::time::Duration::from_secs(2), socket.send(Message::Text(payload))).await.is_err() {
-                    break;
-                }
-                state.increment_client_messages(client_id);
+            if is_close {
+                break;
+            }
+            state_for_sender.increment_client_messages(client_id);
+        }
+        let _ = ws_sink.close().await;
+    });
+
+    loop {
+        tokio::select! {
+            _ = &mut sender_task => {
+                break;
+            }
+            _ = kill_rx.recv() => {
+                let _ = out_tx.try_send(Message::Close(None));
+                break;
             }
             bcast = bcast_rx.recv() => {
                 match bcast {
                     Ok(text) => {
-                        if out_tx.try_send(text).is_err() {
+                        if out_tx.try_send(Message::Text(text)).is_err() {
                             break; // Slow client queue full
                         }
                     }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(_) => break,
                 }
             }
-            incoming = socket.next() => {
+            incoming = ws_stream.next() => {
                 let Some(Ok(msg)) = incoming else { break; };
                 let text = match msg {
                     Message::Text(t) => t,
                     Message::Binary(b) => String::from_utf8_lossy(&b).to_string(),
                     Message::Ping(p) => {
-                        let _ = socket.send(Message::Pong(p)).await;
+                        if out_tx.try_send(Message::Pong(p)).is_err() {
+                            break;
+                        }
                         continue;
                     }
                     Message::Close(_) => break,
                     _ => continue,
                 };
                 let trimmed = text.trim();
-                let is_ping = trimmed.eq_ignore_ascii_case("ping") || serde_json::from_str::<Value>(trimmed).ok().and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|s| s == "ping")).unwrap_or(false);
+                let is_ping = trimmed.eq_ignore_ascii_case("ping")
+                    || serde_json::from_str::<Value>(trimmed)
+                        .ok()
+                        .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|s| s == "ping"))
+                        .unwrap_or(false);
                 if is_ping {
-                    if out_tx.try_send(r#"{"type":"pong"}"#.to_string()).is_err() {
+                    if out_tx.try_send(Message::Text(r#"{"type":"pong"}"#.to_string())).is_err() {
                         break;
                     }
                 }
@@ -394,6 +479,8 @@ async fn kma_eew_session(mut socket: WebSocket, state: Arc<GatewayState>, remote
         }
     }
 
+    drop(out_tx);
+    sender_task.abort();
     state.unregister_client(client_id);
 }
 
@@ -415,12 +502,13 @@ async fn handle_sasmex_ws(
 async fn sasmex_session(mut socket: WebSocket, state: Arc<GatewayState>, remote: String) {
     let max_clients = state.config.read().unwrap().max_clients;
     if state.channel_client_count("sasmex-eew") >= max_clients {
-        let _ = socket
-            .send(Message::Text(
-                r#"{"type":"error","message":"连接数超限"}"#.to_string(),
-            ))
-            .await;
-        let _ = socket.close().await;
+        let _ = send_ws_timeout(
+            &mut socket,
+            Message::Text(r#"{"type":"error","message":"连接数超限"}"#.to_string()),
+            2,
+        )
+        .await;
+        close_ws_with_code(&mut socket, 1013, "server capacity reached").await;
         return;
     }
 
@@ -428,7 +516,7 @@ async fn sasmex_session(mut socket: WebSocket, state: Arc<GatewayState>, remote:
     let mut rx = state.sasmex_tx.subscribe();
 
     let hb = serde_json::to_string(&state.sasmex_heartbeat_message("heartbeat")).unwrap_or_default();
-    if socket.send(Message::Text(hb)).await.is_err() {
+    if !send_ws_timeout(&mut socket, Message::Text(hb), 5).await {
         state.unregister_client(client_id);
         return;
     }
@@ -442,7 +530,7 @@ async fn sasmex_session(mut socket: WebSocket, state: Arc<GatewayState>, remote:
             "Data": snap_ev,
         });
         if let Ok(s) = serde_json::to_string(&snap_msg) {
-            if socket.send(Message::Text(s)).await.is_err() {
+            if !send_ws_timeout(&mut socket, Message::Text(s), 5).await {
                 state.unregister_client(client_id);
                 return;
             }
@@ -459,7 +547,8 @@ async fn sasmex_session(mut socket: WebSocket, state: Arc<GatewayState>, remote:
             bcast = rx.recv() => {
                 match bcast {
                     Ok(text) => {
-                        if tokio::time::timeout(std::time::Duration::from_secs(5), socket.send(Message::Text(text))).await.is_err() {
+                        if !send_ws_timeout(&mut socket, Message::Text(text), 5).await {
+                            close_ws_with_code(&mut socket, 1013, "slow client").await;
                             break;
                         }
                         state.increment_client_messages(client_id);
@@ -474,7 +563,9 @@ async fn sasmex_session(mut socket: WebSocket, state: Arc<GatewayState>, remote:
                     Message::Text(t) => t,
                     Message::Binary(b) => String::from_utf8_lossy(&b).to_string(),
                     Message::Ping(p) => {
-                        let _ = socket.send(Message::Pong(p)).await;
+                        if !send_ws_timeout(&mut socket, Message::Pong(p), 5).await {
+                            break;
+                        }
                         continue;
                     }
                     Message::Close(_) => break,
@@ -493,7 +584,7 @@ async fn sasmex_session(mut socket: WebSocket, state: Arc<GatewayState>, remote:
                 if is_ping {
                     let pong = state.sasmex_heartbeat_message("pong");
                     if let Ok(s) = serde_json::to_string(&pong) {
-                        if socket.send(Message::Text(s)).await.is_err() { break; }
+                        if !send_ws_timeout(&mut socket, Message::Text(s), 5).await { break; }
                         state.increment_client_messages(client_id);
                     }
                 } else if is_query {
@@ -504,7 +595,7 @@ async fn sasmex_session(mut socket: WebSocket, state: Arc<GatewayState>, remote:
                         "Data": ev,
                     });
                     if let Ok(s) = serde_json::to_string(&qresp) {
-                        if socket.send(Message::Text(s)).await.is_err() { break; }
+                        if !send_ws_timeout(&mut socket, Message::Text(s), 5).await { break; }
                         state.increment_client_messages(client_id);
                     }
                 }
@@ -531,14 +622,46 @@ async fn handle_interknot_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<GatewayState>>,
 ) -> Response {
-    ws.on_upgrade(move |mut socket| async move {
-        let mut rx = state.interknot_tx.subscribe();
-        while let Ok(msg) = rx.recv().await {
-            if socket.send(Message::Text(msg)).await.is_err() {
-                break;
+    let current = INTERKNOT_WS_COUNT.fetch_add(1, Ordering::Relaxed);
+    if current >= MAX_INTERKNOT_WS_CLIENTS {
+        INTERKNOT_WS_COUNT.fetch_sub(1, Ordering::Relaxed);
+        return admin_json_resp(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({ "error": "interknot_ws_capacity_reached" }),
+        );
+    }
+    ws.max_message_size(16 * 1024)
+        .on_upgrade(move |mut socket| async move {
+            let mut rx = state.interknot_tx.subscribe();
+            loop {
+                tokio::select! {
+                    bcast = rx.recv() => {
+                        match bcast {
+                            Ok(msg) => {
+                                if !send_ws_timeout(&mut socket, Message::Text(msg), 5).await {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    incoming = socket.next() => {
+                        let Some(Ok(msg)) = incoming else { break; };
+                        match msg {
+                            Message::Ping(p) => {
+                                if !send_ws_timeout(&mut socket, Message::Pong(p), 5).await {
+                                    break;
+                                }
+                            }
+                            Message::Close(_) => break,
+                            _ => {}
+                        }
+                    }
+                }
             }
-        }
-    })
+            INTERKNOT_WS_COUNT.fetch_sub(1, Ordering::Relaxed);
+        })
 }
 
 async fn handle_interknot_status(
@@ -600,6 +723,12 @@ async fn handle_interknot_status(
         .unwrap()
         .iter()
         .cloned()
+        .map(|mut post| {
+            if !is_admin {
+                post.payload = Value::Null;
+            }
+            post
+        })
         .collect();
 
     let mut recent_archives = state.anomaly_archive.recent_summaries();
@@ -614,7 +743,7 @@ async fn handle_interknot_status(
         Value::Null
     };
 
-    json_resp(
+    admin_json_resp(
         StatusCode::OK,
         json!({
             "startedAtUtc": state.started_at.to_rfc3339(),
@@ -627,7 +756,7 @@ async fn handle_interknot_status(
             "sidesisIo": io_stat,
             "sasnoFirestore": fs_stat,
             "compareArchive": state.compare_archive.status(),
-            "proxyMatrix": state.proxy_monitor.summary_json(),
+            "proxyMatrix": state.proxy_monitor.summary_json(is_admin),
             "totalClients": client_list.len(),
             "channelCounts": channel_counts,
             "clients": if is_admin { json!(client_list) } else { json!([]) },
@@ -714,7 +843,7 @@ async fn handle_admin_config(
         "新的数据源与轮询策略已立即生效，无需重启服务进程。",
         json!({ "updatedAt": Utc::now().to_rfc3339() }),
     );
-    json_resp(StatusCode::OK, json!({ "status": "ok" }))
+    admin_json_resp(StatusCode::OK, json!({ "status": "ok" }))
 }
 
 async fn handle_admin_resync_clock(
@@ -734,9 +863,9 @@ async fn handle_admin_resync_clock(
                 "已从韩国气象厅官方 HTTP 响应头重新锚定单调时钟。",
                 json!({ "status": "synced" }),
             );
-            json_resp(StatusCode::OK, json!({ "status": "ok" }))
+            admin_json_resp(StatusCode::OK, json!({ "status": "ok" }))
         }
-        Err(err) => json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
+        Err(err) => admin_json_resp(StatusCode::BAD_GATEWAY, json!({ "error": err })),
     }
 }
 
@@ -749,7 +878,7 @@ async fn handle_admin_probe_now(
         return resp;
     }
     state.proxy_monitor.probe_all_once().await;
-    json_resp(StatusCode::OK, json!({ "status": "ok" }))
+    admin_json_resp(StatusCode::OK, json!({ "status": "ok" }))
 }
 
 #[derive(Deserialize)]
@@ -768,7 +897,10 @@ async fn handle_admin_proxy_toggle(
         return resp;
     }
     let ok = state.proxy_monitor.set_node_enabled(&body.id, body.enabled);
-    json_resp(StatusCode::OK, json!({ "status": if ok { "ok" } else { "not_found" } }))
+    admin_json_resp(
+        StatusCode::OK,
+        json!({ "status": if ok { "ok" } else { "not_found" } }),
+    )
 }
 
 async fn handle_admin_proxy_add(
@@ -780,7 +912,30 @@ async fn handle_admin_proxy_add(
     if let Err(resp) = check_admin_auth(&state, &query, &headers) {
         return resp;
     }
-    state.proxy_monitor.upsert_custom_node(body.clone());
+    if body.id.trim().is_empty()
+        || body.id.len() > 64
+        || !body
+            .id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return admin_json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "invalid node id (allowed: 1..64 ASCII alphanumeric, -, _, .)" }),
+        );
+    }
+    if body.name.trim().is_empty() || body.name.len() > 128 {
+        return admin_json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "invalid node name" }),
+        );
+    }
+    if let Err(err) = validate_custom_probe_url(&body.probe_url) {
+        return admin_json_resp(StatusCode::BAD_REQUEST, json!({ "error": err }));
+    }
+    if let Err(err) = state.proxy_monitor.upsert_custom_node(body.clone()) {
+        return admin_json_resp(StatusCode::BAD_REQUEST, json!({ "error": err }));
+    }
     state.push_commission(
         "ADMIN",
         "INFO",
@@ -792,7 +947,7 @@ async fn handle_admin_proxy_add(
     tokio::spawn(async move {
         monitor.probe_all_once().await;
     });
-    json_resp(StatusCode::OK, json!({ "status": "ok" }))
+    admin_json_resp(StatusCode::OK, json!({ "status": "ok" }))
 }
 
 #[derive(Deserialize)]
@@ -810,7 +965,7 @@ async fn handle_admin_kick_client(
         return resp;
     }
     let kicked = state.kick_client(body.id);
-    json_resp(StatusCode::OK, json!({ "status": "ok", "kicked": kicked }))
+    admin_json_resp(StatusCode::OK, json!({ "status": "ok", "kicked": kicked }))
 }
 
 #[derive(Deserialize)]
@@ -837,7 +992,7 @@ async fn handle_admin_test_commission(
             .unwrap_or_else(|| "绳网各节点通讯正常。".to_string()),
         json!({ "manual": true, "timestamp": Utc::now().to_rfc3339() }),
     );
-    json_resp(StatusCode::OK, json!({ "status": "ok" }))
+    admin_json_resp(StatusCode::OK, json!({ "status": "ok" }))
 }
 
 // ============================================================================
@@ -846,15 +1001,41 @@ async fn handle_admin_test_commission(
 
 pub fn build_router(state: Arc<GatewayState>) -> Router {
     Router::new()
-        .route("/", get(handle_root))
-        .route("/health", get(handle_health))
-        .route("/snapshot", get(handle_snapshot))
-        .route("/sasmex/health", get(handle_sasmex_health))
-        .route("/sasmex/snapshot", get(handle_sasmex_snapshot))
+        .route("/", get(handle_root).options(handle_cors_preflight))
+        .route("/health", get(handle_health).options(handle_cors_preflight))
+        .route("/health/", get(handle_health).options(handle_cors_preflight))
+        .route(
+            "/snapshot",
+            get(handle_snapshot).options(handle_cors_preflight),
+        )
+        .route(
+            "/snapshot/",
+            get(handle_snapshot).options(handle_cors_preflight),
+        )
+        .route(
+            "/sasmex/health",
+            get(handle_sasmex_health).options(handle_cors_preflight),
+        )
+        .route(
+            "/sasmex/health/",
+            get(handle_sasmex_health).options(handle_cors_preflight),
+        )
+        .route(
+            "/sasmex/snapshot",
+            get(handle_sasmex_snapshot).options(handle_cors_preflight),
+        )
+        .route(
+            "/sasmex/snapshot/",
+            get(handle_sasmex_snapshot).options(handle_cors_preflight),
+        )
         .route("/kma-station", get(handle_kma_station_ws))
+        .route("/kma-station/", get(handle_kma_station_ws))
         .route("/ws", get(handle_kma_station_ws))
+        .route("/ws/", get(handle_kma_station_ws))
         .route("/kma-eew", get(handle_kma_eew_ws))
+        .route("/kma-eew/", get(handle_kma_eew_ws))
         .route("/sasmex-eew", get(handle_sasmex_ws))
+        .route("/sasmex-eew/", get(handle_sasmex_ws))
         .route("/interknot", get(handle_interknot_ui))
         .route("/interknot/", get(handle_interknot_ui))
         .route("/interknot/ws", get(handle_interknot_ws))
@@ -884,6 +1065,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
             "/interknot/api/admin/test-commission",
             post(handle_admin_test_commission),
         )
+        .fallback(options(handle_cors_preflight))
         .with_state(state)
 }
 
@@ -953,7 +1135,7 @@ async fn main() {
         .init();
 
     let args: Vec<String> = std::env::args().collect();
-    let cfg = RuntimeConfig::from_env();
+    let mut cfg = RuntimeConfig::from_env();
 
     if args.iter().any(|a| a == "--check-once") {
         match run_check_once(cfg).await {
@@ -963,6 +1145,22 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+    }
+
+    if cfg.admin_token.is_empty() {
+        let generated = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        tracing::warn!(
+            "RQ_ADMIN_TOKEN is not set; generated ephemeral admin token for this run: {}",
+            generated
+        );
+        tracing::info!(
+            "Set RQ_ADMIN_TOKEN in /etc/rhythmquake/kma-pews-relay.env to use a fixed admin token"
+        );
+        cfg.admin_token = generated;
     }
 
     let bind_addr = format!("{}:{}", cfg.host, cfg.port);
@@ -1228,5 +1426,109 @@ mod tests {
         let pong: Value =
             serde_json::from_str(&ws.next().await.unwrap().unwrap().into_text().unwrap()).unwrap();
         assert_eq!(pong["type"], "pong");
+
+        // 5. CORS OPTIONS preflight returns 204
+        let opt_resp = client
+            .request(reqwest::Method::OPTIONS, format!("http://{}/health", addr))
+            .header("Access-Control-Request-Method", "GET")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(opt_resp.status().as_u16(), 204);
+
+        // 6. Anonymous /interknot/api/status redacts probe_url & commission payload
+        let anon_status: Value = client
+            .get(format!("http://{}/interknot/api/status", addr))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(anon_status["isAdmin"], false);
+        assert_eq!(
+            anon_status["proxyMatrix"]["nodes"][0]["config"]["probe_url"],
+            "***REDACTED***"
+        );
+        assert!(anon_status["commissionFeed"][0]["payload"].is_null());
+
+        // 7. Admin proxy-add blocks loopback/private SSRF URLs
+        let ssrf_resp = client
+            .post(format!("http://{}/interknot/api/admin/proxy-add", addr))
+            .header("Authorization", "Bearer test-admin-secret")
+            .json(&json!({
+                "id": "bad-local",
+                "name": "Local Probe",
+                "route": "/api/bad",
+                "upstream_url": "http://127.0.0.1:1900",
+                "probe_url": "http://127.0.0.1:1900/webdav",
+                "category": "TEST",
+                "enabled": true,
+                "method": "GET"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ssrf_resp.status().as_u16(), 400);
+    }
+
+    #[test]
+    fn regression_fixes_zip_auth_and_parsers() {
+        // 1. Empty admin_token must deny admin auth
+        let mut cfg = RuntimeConfig::from_env();
+        cfg.admin_token = "".to_string();
+        let state = GatewayState::new(cfg);
+        assert!(!state.is_admin_authorized(None, None));
+        assert!(!state.is_admin_authorized(Some(""), Some("Bearer ")));
+
+        // 2. ZIP DOS date must be valid (non-zero month and day)
+        let zip_bytes = crate::archive::build_zip_bytes(&[("report.json", br#"{"ok":true}"#)]).unwrap();
+        let dos_date = u16::from_le_bytes([zip_bytes[12], zip_bytes[13]]);
+        let month = (dos_date >> 5) & 0x0F;
+        let day = dos_date & 0x1F;
+        assert!((1..=12).contains(&month));
+        assert!((1..=31).contains(&day));
+
+        // 3. SASNO null alias fallback & string float unix timestamp
+        let doc = json!({
+            "SASNOEVENTDATA": null,
+            "sasnoeventdata": {
+                "unix": "1791259786.0",
+                "epicenter": null,
+                "epicentro": { "latitude": null, "lat": 16.5, "longitude": null, "lng": -98.2 },
+                "region": "Guerrero",
+                "intensity": null,
+                "intensidad": "Leve"
+            }
+        });
+        let parsed = parse_sasno_event(&doc).unwrap();
+        assert_eq!(parsed["epochMs"], 1791259786000i64);
+        assert_eq!(parsed["lat"], 16.5);
+        assert_eq!(parsed["lng"], -98.2);
+        assert_eq!(parsed["intensidad"], "Leve");
+
+        // 4. Reject out-of-range unix timestamp
+        let bad_doc = json!({ "unix": 1e30 });
+        assert!(parse_sasno_event(&bad_doc).is_err());
+
+        // 5. Sidesis naive ISO timestamp with fractional seconds
+        let frame = r#"42["new_message",{"identifier":"CAP-MS","updated":"2026-10-07T14:00:00.250"}]"#;
+        let (name, payload) = parse_socket_io_frame(frame).unwrap();
+        let ev = parse_sidesis_message(&name, &payload).unwrap();
+        assert_eq!(ev["epochMs"], 1791381600250i64);
+
+        // 6. CAP circle with spaces around comma
+        let cap_xml = r#"<alert><info><area><circle>18.27, -101.89 70.0</circle></area></info></alert>"#;
+        let cap = parse_cap_xml(cap_xml).unwrap();
+        assert_eq!(cap["areas"][0]["circles"][0]["data"]["latitude"], 18.27);
+        assert_eq!(cap["areas"][0]["circles"][0]["data"]["longitude"], -101.89);
+        assert_eq!(cap["areas"][0]["circles"][0]["data"]["radiusKm"], 70.0);
+
+        // 7. SSRF probe URL validation
+        assert!(validate_custom_probe_url("https://www.jma.go.jp/bosai/").is_ok());
+        assert!(validate_custom_probe_url("http://127.0.0.1:8787/health").is_err());
+        assert!(validate_custom_probe_url("http://169.254.169.254/latest/meta-data/").is_err());
+        assert!(validate_custom_probe_url("http://localhost:8080/").is_err());
+        assert!(validate_custom_probe_url("file:///etc/passwd").is_err());
     }
 }

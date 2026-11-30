@@ -78,17 +78,12 @@ impl RuntimeConfig {
             .unwrap_or_default()
             .trim()
             .to_string();
+        // Admin token must be configured explicitly via RQ_ADMIN_TOKEN; never fall back to a
+        // hardcoded secret or reuse the client access token.
         let admin_token = std::env::var("RQ_ADMIN_TOKEN")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                if !access_token.is_empty() {
-                    access_token.clone()
-                } else {
-                    "interknot-rhythm-2026".to_string()
-                }
-            });
+            .unwrap_or_default()
+            .trim()
+            .to_string();
 
         Self {
             host: env_str("KMA_RELAY_HOST", "0.0.0.0"),
@@ -212,6 +207,7 @@ pub struct KmaRuntimeState {
     pub pews_event_key: Option<(u8, Vec<u8>)>,
     pub pews_detail_key: Option<(String, u8)>,
     pub pews_detail_original: Option<String>,
+    pub pews_detail_abort: Option<tokio::task::AbortHandle>,
     pub station_input: Option<(String, Fetched)>,
     pub station_attempt: Option<(String, Fetched)>,
 }
@@ -599,17 +595,32 @@ impl GatewayState {
         self.clients.lock().unwrap().len()
     }
 
+    fn constant_time_eq(a: &str, b: &str) -> bool {
+        let a_bytes = a.as_bytes();
+        let b_bytes = b.as_bytes();
+        if a_bytes.len() != b_bytes.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&x, &y) in a_bytes.iter().zip(b_bytes.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
+
     pub fn is_authorized(&self, query_token: Option<&str>, auth_header: Option<&str>) -> bool {
         let token = self.config.read().unwrap().access_token.clone();
         if token.is_empty() {
             return true;
         }
-        if query_token == Some(token.as_str()) {
-            return true;
+        if let Some(qt) = query_token {
+            if Self::constant_time_eq(qt, &token) {
+                return true;
+            }
         }
         if let Some(h) = auth_header {
             if let Some(bearer) = h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")) {
-                if bearer.trim() == token {
+                if Self::constant_time_eq(bearer.trim(), &token) {
                     return true;
                 }
             }
@@ -620,14 +631,16 @@ impl GatewayState {
     pub fn is_admin_authorized(&self, query_token: Option<&str>, auth_header: Option<&str>) -> bool {
         let admin = self.config.read().unwrap().admin_token.clone();
         if admin.is_empty() {
-            return true;
+            return false;
         }
-        if query_token == Some(admin.as_str()) {
-            return true;
+        if let Some(qt) = query_token {
+            if Self::constant_time_eq(qt, &admin) {
+                return true;
+            }
         }
         if let Some(h) = auth_header {
             if let Some(bearer) = h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")) {
-                if bearer.trim() == admin {
+                if Self::constant_time_eq(bearer.trim(), &admin) {
                     return true;
                 }
             }
@@ -721,40 +734,67 @@ impl GatewayState {
     }
 
     pub fn health_payload(&self) -> (Value, bool) {
-        let cfg = self.config.read().unwrap();
-        let kma = self.kma.read().unwrap();
-
-        let age = kma
-            .latest_received_instant
-            .map(|inst| inst.elapsed().as_secs_f64());
-        let healthy = kma.clock.is_synced()
-            && !kma.stations.is_empty()
-            && age.map(|a| a <= cfg.stale_after_seconds).unwrap_or(false);
-
-        let age_rounded = age.map(|a| (a * 1000.0).round() / 1000.0);
-        let rtt_ms =
-            ((kma.clock.last_round_trip_seconds.unwrap_or(0.0) * 1000.0) * 10.0).round() / 10.0;
+        let (stale_after_seconds, sasmex_stale_after_seconds) = {
+            let cfg = self.config.read().unwrap();
+            (cfg.stale_after_seconds, cfg.sasmex_stale_after_seconds)
+        };
+        let (
+            healthy,
+            clock_synced,
+            last_clock_sync_utc,
+            rtt_ms,
+            last_frame_utc,
+            age_rounded,
+            station_count,
+            consecutive_failures,
+            last_official_status,
+            accepted_frames,
+        ) = {
+            let kma = self.kma.read().unwrap();
+            let age = kma
+                .latest_received_instant
+                .map(|inst| inst.elapsed().as_secs_f64());
+            let healthy = kma.clock.is_synced()
+                && !kma.stations.is_empty()
+                && age.map(|a| a <= stale_after_seconds).unwrap_or(false);
+            let age_rounded = age.map(|a| (a * 1000.0).round() / 1000.0);
+            let rtt_ms =
+                ((kma.clock.last_round_trip_seconds.unwrap_or(0.0) * 1000.0) * 10.0).round()
+                    / 10.0;
+            (
+                healthy,
+                kma.clock.is_synced(),
+                kma.clock.last_sync_utc.map(|d| d.to_rfc3339()),
+                rtt_ms,
+                kma.latest_frame_utc.map(|d| d.to_rfc3339()),
+                age_rounded,
+                kma.stations.len(),
+                kma.consecutive_failures,
+                kma.last_official_status,
+                kma.accepted_frames,
+            )
+        };
 
         let cap_health = self
             .sasmex_cap
             .read()
             .unwrap()
-            .health(cfg.sasmex_stale_after_seconds);
+            .health(sasmex_stale_after_seconds);
         let sasno_health = self.sasmex_realtime_health();
 
         let payload = json!({
             "status": if healthy { "ok" } else { "degraded" },
             "timeSource": "KMA-ST",
-            "clockSynced": kma.clock.is_synced(),
-            "lastClockSyncUtc": kma.clock.last_sync_utc.map(|d| d.to_rfc3339()),
+            "clockSynced": clock_synced,
+            "lastClockSyncUtc": last_clock_sync_utc,
             "clockRoundTripMs": rtt_ms,
-            "lastFrameUtc": kma.latest_frame_utc.map(|d| d.to_rfc3339()),
+            "lastFrameUtc": last_frame_utc,
             "lastFrameAgeSeconds": age_rounded,
-            "stationCount": kma.stations.len(),
+            "stationCount": station_count,
             "clientCount": self.channel_client_count("kma-station"),
-            "consecutiveFailures": kma.consecutive_failures,
-            "lastOfficialHttpStatus": kma.last_official_status,
-            "acceptedFrames": kma.accepted_frames,
+            "consecutiveFailures": consecutive_failures,
+            "lastOfficialHttpStatus": last_official_status,
+            "acceptedFrames": accepted_frames,
             "anomalyArchive": self.anomaly_archive.status(),
             "sasmexArchive": self.sasmex_archive.status(),
             "sasmexCap": cap_health,
@@ -765,20 +805,30 @@ impl GatewayState {
 
     pub fn snapshot_payload(&self) -> Value {
         let (health, _) = self.health_payload();
-        let kma = self.kma.read().unwrap();
-        let stations: Vec<Value> = kma.stations.iter().map(|s| s.to_json()).collect();
+        let (stations, latest_data, latest_md5, latest_raw_mmi, latest_timestamp_utc, latest_phase, latest_event_id) = {
+            let kma = self.kma.read().unwrap();
+            (
+                kma.stations.iter().map(|s| s.to_json()).collect::<Vec<Value>>(),
+                kma.latest_data.clone(),
+                kma.latest_md5.clone(),
+                kma.latest_raw_mmi.clone(),
+                kma.latest_timestamp_utc.clone(),
+                kma.latest_phase,
+                kma.latest_event_id.clone(),
+            )
+        };
         let cap_snap = self.sasmex_cap.read().unwrap().snapshot();
         let sasno_snap = self.sasmex_realtime_snapshot();
         json!({
             "health": health,
             "stations": stations,
-            "Data": kma.latest_data,
-            "md5": kma.latest_md5,
+            "Data": latest_data,
+            "md5": latest_md5,
             "diagnostics": {
-                "rawMmi": kma.latest_raw_mmi,
-                "timestampUtc": kma.latest_timestamp_utc,
-                "phase": kma.latest_phase,
-                "eventId": kma.latest_event_id,
+                "rawMmi": latest_raw_mmi,
+                "timestampUtc": latest_timestamp_utc,
+                "phase": latest_phase,
+                "eventId": latest_event_id,
                 "timeSource": "KMA-ST",
             },
             "sasmexCap": cap_snap,
@@ -787,12 +837,19 @@ impl GatewayState {
     }
 
     pub fn sasmex_health_payload(&self) -> (Value, bool) {
-        let cfg = self.config.read().unwrap();
+        let (sasmex_stale_after_seconds, primary_endpoint, primary_transport) = {
+            let cfg = self.config.read().unwrap();
+            (
+                cfg.sasmex_stale_after_seconds,
+                cfg.primary_endpoint(),
+                cfg.sasno_primary_source.clone(),
+            )
+        };
         let cap_health = self
             .sasmex_cap
             .read()
             .unwrap()
-            .health(cfg.sasmex_stale_after_seconds);
+            .health(sasmex_stale_after_seconds);
         let realtime_health = self.sasmex_realtime_health();
         let healthy = realtime_health
             .get("healthy")
@@ -803,11 +860,8 @@ impl GatewayState {
             .as_object()
             .cloned()
             .unwrap_or_default();
-        health_obj.insert("primarySource".to_string(), json!(cfg.primary_endpoint()));
-        health_obj.insert(
-            "primaryTransport".to_string(),
-            json!(cfg.sasno_primary_source),
-        );
+        health_obj.insert("primarySource".to_string(), json!(primary_endpoint));
+        health_obj.insert("primaryTransport".to_string(), json!(primary_transport));
         health_obj.insert("sasmexCap".to_string(), cap_health);
         health_obj.insert("sasnoRealtime".to_string(), realtime_health);
 
@@ -815,12 +869,17 @@ impl GatewayState {
     }
 
     pub fn sasmex_snapshot_payload(&self) -> Value {
-        let cfg = self.config.read().unwrap();
+        let (primary_endpoint, primary_transport) = {
+            let cfg = self.config.read().unwrap();
+            (cfg.primary_endpoint(), cfg.sasno_primary_source.clone())
+        };
+        let sasno_snap = self.sasmex_realtime_snapshot();
+        let cap_snap = self.sasmex_cap.read().unwrap().snapshot();
         json!({
-            "primarySource": cfg.primary_endpoint(),
-            "primaryTransport": cfg.sasno_primary_source,
-            "sasnoRealtime": self.sasmex_realtime_snapshot(),
-            "sasmexCap": self.sasmex_cap.read().unwrap().snapshot(),
+            "primarySource": primary_endpoint,
+            "primaryTransport": primary_transport,
+            "sasnoRealtime": sasno_snap,
+            "sasmexCap": cap_snap,
         })
     }
 
@@ -1068,6 +1127,9 @@ impl GatewayState {
                     payload["detailOriginalBase64"] = json!(detail_b64);
                 }
             } else {
+                if let Some(handle) = kma.pews_detail_abort.take() {
+                    handle.abort();
+                }
                 kma.pews_detail_key = Some(detail_key.clone());
                 kma.pews_detail_original = None;
                 should_fetch_detail = true;
@@ -1102,11 +1164,18 @@ impl GatewayState {
 
         if should_fetch_detail {
             let state_clone = Arc::clone(self);
-            tokio::spawn(async move {
+            let expected_key = detail_key.clone();
+            let join = tokio::spawn(async move {
                 state_clone
                     .fetch_pews_detail(detail_key.0, detail_key.1)
                     .await;
             });
+            let mut kma = self.kma.write().unwrap();
+            if kma.pews_detail_key.as_ref() == Some(&expected_key) {
+                kma.pews_detail_abort = Some(join.abort_handle());
+            } else {
+                join.abort();
+            }
         }
     }
 
@@ -1303,6 +1372,7 @@ impl GatewayState {
         let state = Arc::clone(self);
         tokio::spawn(async move {
             let mut last_attempted_utc: Option<DateTime<Utc>> = None;
+            let mut last_resync_attempt: Option<Instant> = None;
             loop {
                 let (enabled, target_lag, lag_retry) = {
                     let cfg = state.config.read().unwrap();
@@ -1395,9 +1465,15 @@ impl GatewayState {
                         kma.consecutive_failures += 1;
                         kma.consecutive_failures
                     };
-                    if failures >= 3 {
+                    let resync_due = last_resync_attempt
+                        .map(|t| t.elapsed() >= Duration::from_secs(30))
+                        .unwrap_or(true);
+                    if failures >= 3 && resync_due {
+                        last_resync_attempt = Some(Instant::now());
                         let _ = state.kma_synchronize_clock().await;
                     }
+                } else {
+                    last_resync_attempt = None;
                 }
 
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1731,6 +1807,7 @@ impl GatewayState {
                     }
                 }
 
+                let in_backoff = state.sasno_fs.read().unwrap().consecutive_failures > 0;
                 {
                     let mut fs = state.sasno_fs.write().unwrap();
                     fs.retry_delay_seconds = delay;
@@ -1741,9 +1818,14 @@ impl GatewayState {
 
                 state.write_compare_status_file();
 
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs_f64(delay)) => {}
-                    _ = state.config_notify.notified() => {}
+                if in_backoff {
+                    // Honor 429 / error backoff even when unrelated config fields change
+                    tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+                } else {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs_f64(delay)) => {}
+                        _ = state.config_notify.notified() => {}
+                    }
                 }
             }
         });
@@ -1780,9 +1862,24 @@ impl GatewayState {
                             let mut io = state.sidesis_io.write().unwrap();
                             io.connected = false;
                         }
-                        while let Ok(Some(msg_res)) =
-                            tokio::time::timeout(Duration::from_secs(65), ws_stream.next()).await
-                        {
+                        loop {
+                            let next_msg = tokio::select! {
+                                _ = state.config_notify.notified() => {
+                                    let should_stop = {
+                                        let cfg = state.config.read().unwrap();
+                                        !cfg.sasmex_enabled && !cfg.dual_monitor_enabled
+                                    };
+                                    if should_stop {
+                                        let _ = ws_stream.close(None).await;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                res = tokio::time::timeout(Duration::from_secs(65), ws_stream.next()) => res,
+                            };
+                            let Ok(Some(msg_res)) = next_msg else {
+                                break;
+                            };
                             let Ok(msg) = msg_res else {
                                 break;
                             };
@@ -2086,6 +2183,13 @@ impl GatewayState {
                                     }
                                 }
                             }
+                            while cap.known_alert_summaries.len() > 512 {
+                                if let Some(oldest_key) = cap.known_alert_summaries.keys().next().cloned() {
+                                    cap.known_alert_summaries.remove(&oldest_key);
+                                } else {
+                                    break;
+                                }
+                            }
                             changed
                         }
                     };
@@ -2172,6 +2276,13 @@ impl GatewayState {
                 false
             } else {
                 st.event_fingerprints.insert(event_id.clone(), fp.clone());
+                while st.event_fingerprints.len() > 512 {
+                    if let Some(oldest_key) = st.event_fingerprints.keys().next().cloned() {
+                        st.event_fingerprints.remove(&oldest_key);
+                    } else {
+                        break;
+                    }
+                }
                 st.recent_fingerprints.push_back(fp.clone());
                 while st.recent_fingerprints.len() > 256 {
                     st.recent_fingerprints.pop_front();
@@ -2242,33 +2353,27 @@ impl GatewayState {
     }
 
     pub fn write_compare_status_file(&self) {
-        let cmp_dir = self.config.read().unwrap().sasmex_compare_directory.clone();
+        let (cmp_dir, sidesis_url, firestore_url, primary_source) = {
+            let cfg = self.config.read().unwrap();
+            (
+                cfg.sasmex_compare_directory.clone(),
+                cfg.sidesis_url.clone(),
+                cfg.firestore_document_url(),
+                cfg.sasno_primary_source.clone(),
+            )
+        };
         let Some(dir) = cmp_dir else {
             return;
         };
-        let io = self.sidesis_io.read().unwrap();
-        let fs = self.sasno_fs.read().unwrap();
         let now = Utc::now();
 
-        let io_age = io
-            .last_frame_at
-            .map(|d| ((now - d).num_milliseconds().max(0) as f64) / 1000.0);
-        let fs_age = fs
-            .last_poll_at
-            .map(|d| ((now - d).num_milliseconds().max(0) as f64) / 1000.0);
-
-        let status = json!({
-            "schemaVersion": 1,
-            "role": "comparison-only",
-            "appTransport": "relay-ws",
-            "appPrimarySource": "sasno-firestore",
-            "publishesToApp": false,
-            "firestorePublishedToApp": false,
-            "archivePolicy": "earthquake-content-only",
-            "startedAtUtc": self.started_at.to_rfc3339(),
-            "recordedAtUtc": now.to_rfc3339(),
-            "socketIo": {
-                "endpoint": socket_url_with_engine_query(&self.config.read().unwrap().sidesis_url),
+        let io_json = {
+            let io = self.sidesis_io.read().unwrap();
+            let io_age = io
+                .last_frame_at
+                .map(|d| ((now - d).num_milliseconds().max(0) as f64) / 1000.0);
+            json!({
+                "endpoint": socket_url_with_engine_query(&sidesis_url),
                 "connected": io.connected,
                 "attempts": io.attempts,
                 "frames": io.frames,
@@ -2283,9 +2388,16 @@ impl GatewayState {
                 "lastError": io.last_error,
                 "lastSuccessAgeSeconds": io_age.map(|a| (a * 1000.0).round() / 1000.0),
                 "healthy": io.connected && io_age.map(|a| a < 90.0).unwrap_or(false),
-            },
-            "firestore": {
-                "endpoint": self.config.read().unwrap().firestore_document_url(),
+            })
+        };
+
+        let fs_json = {
+            let fs = self.sasno_fs.read().unwrap();
+            let fs_age = fs
+                .last_poll_at
+                .map(|d| ((now - d).num_milliseconds().max(0) as f64) / 1000.0);
+            json!({
+                "endpoint": firestore_url,
                 "connected": fs.last_error.is_none() && fs.last_http_status == Some(200),
                 "successfulPolls": fs.accepted_updates + fs.duplicate_contents + if fs.baseline_initialized { 1 } else { 0 },
                 "changes": fs.accepted_updates,
@@ -2300,10 +2412,37 @@ impl GatewayState {
                 "nextAttemptAtUtc": fs.next_attempt_at,
                 "lastSuccessAgeSeconds": fs_age.map(|a| (a * 1000.0).round() / 1000.0),
                 "healthy": fs.last_error.is_none() && fs_age.map(|a| a < 90.0).unwrap_or(false),
-            },
+            })
+        };
+
+        let app_primary_label = if primary_source == "firestore" {
+            "sasno-firestore"
+        } else {
+            "sidesis-socket-io"
+        };
+
+        let status = json!({
+            "schemaVersion": 1,
+            "role": "comparison-only",
+            "appTransport": "relay-ws",
+            "appPrimarySource": app_primary_label,
+            "publishesToApp": false,
+            "firestorePublishedToApp": false,
+            "archivePolicy": "earthquake-content-only",
+            "startedAtUtc": self.started_at.to_rfc3339(),
+            "recordedAtUtc": now.to_rfc3339(),
+            "socketIo": io_json,
+            "firestore": fs_json,
             "archive": self.compare_archive.status(),
         });
 
-        let _ = atomic_write_json(&dir.join("connection-status.json"), &status);
+        let target = dir.join("connection-status.json");
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = atomic_write_json(&target, &status);
+            });
+        } else {
+            let _ = atomic_write_json(&target, &status);
+        }
     }
 }

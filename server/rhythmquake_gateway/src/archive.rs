@@ -1,3 +1,4 @@
+use chrono::{Datelike, Timelike, Utc};
 use flate2::write::DeflateEncoder;
 use flate2::Compression;
 use serde_json::{json, Value};
@@ -6,8 +7,11 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -25,13 +29,28 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    {
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("archive");
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{}.{}.{}.tmp", file_name, std::process::id(), seq);
+    let tmp = path.with_file_name(tmp_name);
+    let write_res = (|| -> std::io::Result<()> {
         let mut file = fs::File::create(&tmp)?;
         file.write_all(data)?;
         file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    fs::rename(&tmp, path)
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub fn atomic_write_json(path: &Path, value: &Value) -> std::io::Result<()> {
@@ -40,31 +59,67 @@ pub fn atomic_write_json(path: &Path, value: &Value) -> std::io::Result<()> {
     atomic_write_bytes(path, &bytes)
 }
 
+fn current_dos_datetime_utc() -> (u16, u16) {
+    let now = Utc::now();
+    let year = now.year();
+    if year < 1980 || year > 2107 {
+        // Minimum valid MS-DOS date: 1980-01-01 00:00:00
+        return (0u16, 0x0021u16);
+    }
+    let dos_time = (((now.hour() as u16) & 0x1F) << 11)
+        | (((now.minute() as u16) & 0x3F) << 5)
+        | (((now.second() as u16 / 2) & 0x1F));
+    let dos_date = ((((year - 1980) as u16) & 0x7F) << 9)
+        | (((now.month() as u16) & 0x0F) << 5)
+        | ((now.day() as u16) & 0x1F);
+    (dos_time, dos_date)
+}
+
 /// Write a standard ZIP file using Deflate compression (level 3) without external C dependencies.
 pub fn build_zip_bytes(entries: &[(&str, &[u8])]) -> std::io::Result<Vec<u8>> {
+    let count = u16::try_from(entries.len()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "too many ZIP entries")
+    })?;
+    let (dos_time, dos_date) = current_dos_datetime_utc();
+
     let mut buf = Vec::new();
     let mut central_dir = Vec::new();
 
     for &(name, data) in entries {
         let name_bytes = name.as_bytes();
+        let name_len = u16::try_from(name_bytes.len()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "ZIP entry name too long")
+        })?;
+        let uncomp_len = u32::try_from(data.len()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "ZIP entry exceeds 4GiB")
+        })?;
+
         let crc = crc32fast::hash(data);
         let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(3));
         encoder.write_all(data)?;
         let compressed = encoder.finish()?;
+        let comp_len = u32::try_from(compressed.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "compressed ZIP entry exceeds 4GiB",
+            )
+        })?;
 
-        let local_header_offset = buf.len() as u32;
+        let local_header_offset = u32::try_from(buf.len()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "ZIP archive exceeds 4GiB")
+        })?;
 
         // Local file header
         buf.extend_from_slice(&0x04034b50u32.to_le_bytes());
         buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
         buf.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
         buf.extend_from_slice(&8u16.to_le_bytes()); // method: deflate
-        buf.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        buf.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        buf.extend_from_slice(&dos_time.to_le_bytes()); // mod time
+        buf.extend_from_slice(&dos_date.to_le_bytes()); // mod date
         buf.extend_from_slice(&crc.to_le_bytes());
-        buf.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&comp_len.to_le_bytes());
+        buf.extend_from_slice(&uncomp_len.to_le_bytes());
+        buf.extend_from_slice(&name_len.to_le_bytes());
         buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
         buf.extend_from_slice(name_bytes);
         buf.extend_from_slice(&compressed);
@@ -75,12 +130,12 @@ pub fn build_zip_bytes(entries: &[(&str, &[u8])]) -> std::io::Result<Vec<u8>> {
         central_dir.extend_from_slice(&20u16.to_le_bytes()); // version needed
         central_dir.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
         central_dir.extend_from_slice(&8u16.to_le_bytes()); // method: deflate
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        central_dir.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        central_dir.extend_from_slice(&dos_time.to_le_bytes()); // mod time
+        central_dir.extend_from_slice(&dos_date.to_le_bytes()); // mod date
         central_dir.extend_from_slice(&crc.to_le_bytes());
-        central_dir.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
-        central_dir.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        central_dir.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central_dir.extend_from_slice(&comp_len.to_le_bytes());
+        central_dir.extend_from_slice(&uncomp_len.to_le_bytes());
+        central_dir.extend_from_slice(&name_len.to_le_bytes());
         central_dir.extend_from_slice(&0u16.to_le_bytes()); // extra len
         central_dir.extend_from_slice(&0u16.to_le_bytes()); // comment len
         central_dir.extend_from_slice(&0u16.to_le_bytes()); // disk number
@@ -90,9 +145,12 @@ pub fn build_zip_bytes(entries: &[(&str, &[u8])]) -> std::io::Result<Vec<u8>> {
         central_dir.extend_from_slice(name_bytes);
     }
 
-    let cd_offset = buf.len() as u32;
-    let cd_size = central_dir.len() as u32;
-    let count = entries.len() as u16;
+    let cd_offset = u32::try_from(buf.len()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "ZIP central dir offset exceeds 4GiB")
+    })?;
+    let cd_size = u32::try_from(central_dir.len()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "ZIP central dir exceeds 4GiB")
+    })?;
 
     buf.extend_from_slice(&central_dir);
 

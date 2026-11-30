@@ -844,8 +844,8 @@
         <div class="zzz-panel-body">
           <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:flex-end;">
             <div class="form-field" style="flex:1; min-width:260px;">
-              <label>ADMIN BEARER TOKEN (RQ_ADMIN_TOKEN / KMA_RELAY_TOKEN)</label>
-              <input type="password" id="admin-token-input" class="zzz-input" placeholder="输入管理密钥 (默认 interknot-rhythm-2026)..." />
+              <label>ADMIN BEARER TOKEN (RQ_ADMIN_TOKEN)</label>
+              <input type="password" id="admin-token-input" class="zzz-input" placeholder="输入管理员密钥 (RQ_ADMIN_TOKEN 或启动日志自动生成的随机密钥)..." />
             </div>
             <button class="zzz-btn" onclick="saveAdminToken()">锁定密钥并加载配置</button>
             <button class="zzz-btn cyan" onclick="sendTestCommission()">发送测试绳网广播</button>
@@ -999,7 +999,7 @@
   <div class="toast-banner" id="toast-banner">OPERATION COMPLETE</div>
 
   <script>
-    let adminToken = localStorage.getItem('rq_interknot_admin_token') || 'interknot-rhythm-2026';
+    let adminToken = localStorage.getItem('rq_interknot_admin_token') || '';
     document.getElementById('admin-token-input').value = adminToken;
     let configInitialized = false;
 
@@ -1040,7 +1040,9 @@
       return String(str ?? '')
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     function renderCommissionCard(post) {
@@ -1203,8 +1205,8 @@
               <div style="margin-top:4px;">成功率: ${n.total_success}/${n.total_checks} | 错误: ${escapeHtml(n.last_error || 'None')}</div>
             </div>
             <div style="display:flex; gap:8px; margin-top:6px;">
-              <button class="zzz-btn ghost" style="padding:4px 10px; font-size:11px;"
-                onclick="toggleProxyNode('${escapeHtml(cfg.id)}', ${!cfg.enabled})">
+              <button class="zzz-btn ghost js-proxy-toggle" style="padding:4px 10px; font-size:11px;"
+                data-node-id="${escapeHtml(cfg.id)}" data-next-enabled="${!cfg.enabled}">
                 ${cfg.enabled ? '暂停探测' : '启用探测'}
               </button>
             </div>
@@ -1344,6 +1346,16 @@
       ws.onmessage = () => { refreshAll(); };
       ws.onclose = () => { setTimeout(connectInterKnotStream, 4000); };
     }
+
+    document.getElementById('proxy-matrix-grid').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('.js-proxy-toggle');
+      if (!btn) return;
+      const nodeId = btn.dataset.nodeId;
+      const nextEnabled = btn.dataset.nextEnabled === 'true';
+      if (nodeId) {
+        toggleProxyNode(nodeId, nextEnabled);
+      }
+    });
 
     refreshAll();
     setInterval(refreshAll, 2500);
