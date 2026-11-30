@@ -607,7 +607,7 @@ async fn sasmex_session(mut socket: WebSocket, state: Arc<GatewayState>, remote:
 }
 
 // ============================================================================
-// Inter-Knot (绝区零绳网) Status & Admin Panel Handlers
+// Status & Admin Panel Handlers
 // ============================================================================
 
 async fn handle_interknot_ui() -> impl IntoResponse {
@@ -839,7 +839,7 @@ async fn handle_admin_config(
     state.push_commission(
         "ADMIN",
         "INFO",
-        "【法厄同主控】运行参数已动态热更新",
+        "[管理台] 运行参数已动态热更新",
         "新的数据源与轮询策略已立即生效，无需重启服务进程。",
         json!({ "updatedAt": Utc::now().to_rfc3339() }),
     );
@@ -859,7 +859,7 @@ async fn handle_admin_resync_clock(
             state.push_commission(
                 "ADMIN",
                 "INFO",
-                "【法厄同主控】KMA-ST 远端时钟已强制重校",
+                "[管理台] KMA-ST 远端时钟已强制重校",
                 "已从韩国气象厅官方 HTTP 响应头重新锚定单调时钟。",
                 json!({ "status": "synced" }),
             );
@@ -984,7 +984,7 @@ async fn handle_admin_test_commission(
         return resp;
     }
     state.push_commission(
-        "FAIRY",
+        "SYSTEM",
         "INFO",
         body.title
             .unwrap_or_else(|| "[巡检] 系统巡检信号".to_string()),
@@ -1038,6 +1038,9 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/sasmex-eew/", get(handle_sasmex_ws))
         .route("/interknot", get(handle_interknot_ui))
         .route("/interknot/", get(handle_interknot_ui))
+        .route("/interknot/admin", get(handle_interknot_ui))
+        .route("/status", get(handle_interknot_ui))
+        .route("/admin", get(handle_interknot_ui))
         .route("/interknot/ws", get(handle_interknot_ws))
         .route("/interknot/api/status", get(handle_interknot_status))
         .route("/interknot/api/admin/config", post(handle_admin_config))

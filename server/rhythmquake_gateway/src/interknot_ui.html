@@ -3,33 +3,31 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>RHYTHMQUAKE // PROXY NETWORK</title>
+  <title>RHYTHMQUAKE // API STATUS &amp; CONSOLE</title>
   <style>
     :root {
-      --bg-dark: #07080a;
-      --card-bg: #1e2025;
-      --card-inner: #15171b;
-      --card-border: #2c3038;
+      --bg-dark: #090a0c;
+      --card-bg: #1e2024;
+      --card-inner: #141619;
       --pill-track: #0b0c0e;
-      --pill-border: #3a3e47;
-      --zzz-lime: #b8d800;
+      --pill-border: #3d414b;
+      --zzz-lime: #b7d700;
       --zzz-lime-bright: #d9f800;
-      --zzz-blue-top: #269eff;
-      --zzz-blue-bot: #0068d6;
-      --zzz-orange-top: #ff5925;
-      --zzz-orange-bot: #c82506;
+      --zzz-blue-top: #2b9fff;
+      --zzz-blue-bot: #0066cc;
+      --zzz-orange-top: #ff5520;
+      --zzz-orange-bot: #c82200;
       --zzz-green: #38e54d;
       --zzz-red: #ff3b5c;
-      --text-white: #f4f5f7;
-      --text-gray: #9aa0ac;
-      --text-muted: #686e7a;
+      --text-white: #f2f4f7;
+      --text-gray: #9a9fa8;
+      --text-muted: #666b75;
     }
 
     * {
       box-sizing: border-box;
       margin: 0;
       padding: 0;
-      user-select: none;
     }
 
     body {
@@ -41,25 +39,26 @@
       position: relative;
     }
 
-    /* Giant angled watermark background like "PROXY NETWORK" in the game screenshot */
+    /* Authentic dark diagonal watermark background ("PROXY NETWORK") */
     .bg-watermark {
       position: fixed;
-      inset: -20%;
+      inset: -25%;
       pointer-events: none;
       z-index: 0;
       display: flex;
       flex-direction: column;
       justify-content: center;
-      gap: 30px;
-      transform: rotate(-11deg);
+      gap: 24px;
+      transform: rotate(-12deg);
       opacity: 0.045;
       font-weight: 900;
       font-style: italic;
-      font-size: 130px;
-      line-height: 0.88;
+      font-size: 136px;
+      line-height: 0.86;
       letter-spacing: -4px;
       color: #ffffff;
       white-space: nowrap;
+      user-select: none;
     }
 
     .app-shell {
@@ -67,11 +66,11 @@
       z-index: 1;
       max-width: 1480px;
       margin: 0 auto;
-      padding: 18px 28px 64px;
+      padding: 20px 32px 64px;
     }
 
     /* =========================================================================
-       TOP HEADER BAR (Matches Screenshot 2 top bar)
+       TOP HEADER BAR (100% Capsule / Pill Geometry from Authentic Screenshot)
        ========================================================================= */
     .top-bar {
       display: flex;
@@ -79,53 +78,27 @@
       justify-content: space-between;
       flex-wrap: wrap;
       gap: 18px;
-      margin-bottom: 14px;
+      margin-bottom: 12px;
     }
 
     .top-left {
       display: flex;
       align-items: center;
-      gap: 14px;
+      gap: 16px;
       flex-wrap: wrap;
     }
 
-    /* Image 1: Yellow-green horizontal striped tag with top-right chamfer */
-    .brand-tag {
-      background: repeating-linear-gradient(
-        180deg,
-        #d8f700 0px,
-        #d8f700 3px,
-        #b5d200 3px,
-        #b5d200 4px
-      );
-      color: #090a0c;
-      font-weight: 900;
-      font-style: italic;
-      font-size: 21px;
-      letter-spacing: 1px;
-      padding: 8px 22px 8px 16px;
-      clip-path: polygon(0 0, calc(100% - 13px) 0, 100% 13px, 100% 100%, 0 100%);
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      box-shadow: 0 4px 16px rgba(216, 247, 0, 0.2);
-      cursor: pointer;
-    }
-
-    .brand-tag .slashes {
-      font-weight: 900;
-      letter-spacing: -2px;
-      margin-right: 4px;
-    }
-
-    /* Red/Orange rounded pill button from top-left of Screenshot 2 */
-    .back-pill-btn {
-      width: 58px;
-      height: 40px;
+    /* Top-left Red/Orange oval capsule button with thick dark inner ring */
+    .return-pill-btn {
+      width: 62px;
+      height: 42px;
       border-radius: 999px;
-      background: linear-gradient(180deg, #ff4b1f 0%, #c12200 100%);
-      border: 3px solid #000;
-      box-shadow: inset 0 2px 3px rgba(255, 255, 255, 0.35), 0 3px 10px rgba(0, 0, 0, 0.7);
+      background: linear-gradient(180deg, #e8380d 0%, #b52000 100%);
+      border: 3px solid #08090b;
+      box-shadow:
+        0 0 0 2px #8f2209,
+        inset 0 2px 4px rgba(255, 160, 120, 0.35),
+        0 4px 12px rgba(0, 0, 0, 0.75);
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -133,81 +106,76 @@
       transition: transform 0.12s ease, filter 0.12s ease;
     }
 
-    .back-pill-btn:hover {
-      transform: scale(1.05);
+    .return-pill-btn:hover {
+      transform: scale(1.04);
       filter: brightness(1.1);
     }
 
-    .back-pill-btn svg {
+    .return-pill-btn svg {
       width: 24px;
       height: 24px;
-      fill: #111;
+      fill: #0d0e11;
     }
 
-    /* User Profile Pill (Avatar + Name + Blue XP Bar + Level Number) */
-    .profile-pill {
+    /* Top-left Dark Capsule Status Pill (Circular Avatar + Name + Blue Progress Bar + Number/LEVEL) */
+    .status-capsule {
       display: flex;
       align-items: center;
       gap: 12px;
-      background: #14161a;
-      border: 2px solid #2b2e37;
+      background: #17191d;
+      border: 2px solid #282b32;
       border-radius: 999px;
-      padding: 5px 20px 5px 7px;
-      box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.7), 0 4px 12px rgba(0, 0, 0, 0.5);
+      padding: 4px 22px 4px 6px;
+      box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.75), 0 4px 14px rgba(0, 0, 0, 0.6);
     }
 
-    .profile-avatar {
-      width: 42px;
-      height: 42px;
+    .capsule-avatar {
+      width: 44px;
+      height: 44px;
       border-radius: 50%;
-      background: radial-gradient(circle at 30% 30%, #ffd84d, #ff5500 70%, #2a0d00);
-      border: 2px solid #fff;
+      background: radial-gradient(circle at 35% 30%, #ffe066, #ff6b00 68%, #2e1100);
+      border: 2px solid #2b2e36;
       display: flex;
       align-items: center;
       justify-content: center;
       font-weight: 900;
-      font-size: 16px;
+      font-size: 14px;
       color: #111;
-      box-shadow: 0 0 8px rgba(255, 136, 0, 0.5);
-      position: relative;
-      overflow: hidden;
+      flex-shrink: 0;
     }
 
-    .profile-info {
+    .capsule-mid {
       display: flex;
       flex-direction: column;
       gap: 4px;
-      min-width: 128px;
+      min-width: 146px;
     }
 
-    .profile-name {
+    .capsule-title {
       font-size: 14px;
       font-weight: 800;
-      color: #fff;
+      color: #ffffff;
       letter-spacing: 0.3px;
-      display: flex;
-      align-items: center;
-      gap: 6px;
     }
 
-    .xp-track {
+    .blue-bar-track {
       position: relative;
-      height: 13px;
-      background: #090a0d;
+      height: 14px;
+      background: #0b0c0f;
       border-radius: 999px;
       overflow: hidden;
-      border: 1px solid #262a34;
+      border: 1px solid #232730;
     }
 
-    .xp-fill {
+    .blue-bar-fill {
       height: 100%;
-      width: 92%;
-      background: linear-gradient(90deg, #0077ff 0%, #00d4ff 100%);
+      width: 90%;
+      background: linear-gradient(90deg, #0077ff 0%, #19b5ff 100%);
       border-radius: 999px;
       transition: width 0.3s ease;
     }
 
-    .xp-text {
+    .blue-bar-text {
       position: absolute;
       inset: 0;
       display: flex;
@@ -216,44 +184,42 @@
       font-size: 10px;
       font-weight: 900;
       font-family: "Consolas", monospace;
-      color: #fff;
-      text-shadow: 0 1px 2px #000;
+      color: #ffffff;
+      text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
     }
 
-    .profile-level {
+    .capsule-right {
       display: flex;
       flex-direction: column;
       align-items: center;
       line-height: 1;
-      padding-left: 6px;
-      border-left: 1px solid #2b2f3a;
+      padding-left: 8px;
     }
 
-    .profile-level .num {
-      font-size: 22px;
+    .capsule-right .num {
+      font-size: 23px;
       font-weight: 900;
-      color: #fff;
-      font-style: italic;
+      color: #ffffff;
     }
 
-    .profile-level .lbl {
+    .capsule-right .lbl {
       font-size: 8px;
       font-weight: 800;
-      color: var(--text-gray);
-      letter-spacing: 0.5px;
+      color: #7c828d;
+      letter-spacing: 0.6px;
       margin-top: 2px;
     }
 
-    /* Main Switcher Pill (Right side of Top Bar, like 推送 / 日程) */
+    /* Top-right Main Pill Switcher (Solid Lime Pill Active State + Grey Rim Track) */
     .main-switcher {
       display: flex;
       align-items: center;
       background: var(--pill-track);
       border: 3px solid var(--pill-border);
       border-radius: 999px;
-      padding: 3px;
+      padding: 2px;
       position: relative;
-      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.7);
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.75);
     }
 
     .main-tab {
@@ -264,70 +230,62 @@
       font-size: 18px;
       font-weight: 900;
       font-style: italic;
-      padding: 8px 54px;
+      padding: 9px 64px;
       border-radius: 999px;
       cursor: pointer;
-      transition: all 0.16s ease;
+      transition: background 0.15s ease, color 0.15s ease;
       letter-spacing: 1px;
     }
 
     .main-tab.active {
-      background: repeating-linear-gradient(
-        180deg,
-        #cce800 0px,
-        #cce800 3px,
-        #b0ca00 3px,
-        #b0ca00 4px
-      );
+      background: var(--zzz-lime);
       color: #0b0c0e;
-      box-shadow: 0 0 16px rgba(204, 232, 0, 0.35);
     }
 
-    /* Comic NEW! Badge */
-    .new-badge {
+    /* Comic NEW! Sticker on Top-Left of Pills and Top-Right of Cards */
+    .new-sticker {
       position: absolute;
-      top: -9px;
-      left: 14px;
-      background: #000;
+      top: -8px;
+      left: 16px;
+      background: #08090b;
       color: var(--zzz-lime-bright);
       font-size: 11px;
       font-weight: 900;
       font-style: italic;
-      padding: 1px 5px;
+      padding: 0px 5px;
       border-radius: 4px;
-      border: 1.5px solid var(--zzz-lime-bright);
-      letter-spacing: 0.5px;
-      transform: rotate(-4deg);
+      letter-spacing: 0.4px;
       pointer-events: none;
-      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.8);
+      text-shadow: 0 1px 0 #000;
+      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.85);
     }
 
-    /* Sub-Filter Pill Bar (Right-aligned below main switcher, like 全部 / Fairy精选 / 求助信息) */
+    /* Second Row Sub-Filter Pill Bar (Aligned under Main Switcher) */
     .sub-bar-row {
       display: flex;
       justify-content: space-between;
       align-items: center;
       flex-wrap: wrap;
       gap: 12px;
-      margin-bottom: 22px;
+      margin-bottom: 20px;
     }
 
-    .status-strip {
+    .telemetry-pills {
       display: flex;
       align-items: center;
-      gap: 14px;
+      gap: 10px;
       flex-wrap: wrap;
       font-size: 12px;
       font-weight: 800;
       color: var(--text-gray);
     }
 
-    .status-pill {
+    .mini-status-pill {
       display: inline-flex;
       align-items: center;
       gap: 7px;
-      background: #14161b;
-      border: 1.5px solid #2b2f3a;
+      background: #14161a;
+      border: 1.5px solid #282c34;
       border-radius: 999px;
       padding: 5px 14px;
     }
@@ -349,9 +307,10 @@
       display: inline-flex;
       align-items: center;
       background: var(--pill-track);
-      border: 2px solid var(--pill-border);
+      border: 2.5px solid var(--pill-border);
       border-radius: 999px;
       padding: 2px;
+      flex-wrap: wrap;
     }
 
     .sub-tab {
@@ -362,20 +321,27 @@
       font-size: 14px;
       font-weight: 900;
       font-style: italic;
-      padding: 6px 28px;
+      padding: 6px 32px;
       border-radius: 999px;
       cursor: pointer;
-      transition: all 0.15s ease;
+      transition: background 0.15s ease, color 0.15s ease;
     }
 
     .sub-tab.active {
       background: var(--zzz-lime);
-      color: #090a0c;
+      color: #0b0c0e;
     }
 
     /* =========================================================================
-       4-COLUMN WATERFALL MASONRY CARDS (Matches Screenshot 2 Cards)
+       4-COLUMN ROUNDED CARD WATERFALL GRID (Matches Authentic Screenshot)
        ========================================================================= */
+    .view-panel {
+      display: none;
+    }
+    .view-panel.active {
+      display: block;
+    }
+
     .masonry-grid {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -402,84 +368,94 @@
     .post-card {
       position: relative;
       background: var(--card-bg);
-      border: 3px solid #000;
-      border-radius: 20px;
-      overflow: hidden;
-      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-      transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+      border: 3px solid #090a0c;
+      border-radius: 18px;
+      overflow: visible;
+      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.78);
+      transition: transform 0.15s ease, box-shadow 0.15s ease;
       cursor: pointer;
     }
 
     .post-card:hover {
       transform: translateY(-4px);
-      border-color: var(--zzz-lime-bright);
-      box-shadow: 0 14px 32px rgba(0, 0, 0, 0.85), 0 0 0 2px rgba(217, 248, 0, 0.35);
+      box-shadow: 0 14px 30px rgba(0, 0, 0, 0.9), 0 0 0 2px var(--zzz-lime);
     }
 
-    .post-card .card-new {
+    .card-inner-clip {
+      border-radius: 15px;
+      overflow: hidden;
+      background: var(--card-bg);
+    }
+
+    /* Top-right NEW! sticker overlapping card corner */
+    .card-new-sticker {
       position: absolute;
-      top: 8px;
-      right: 12px;
-      z-index: 5;
-      background: rgba(0, 0, 0, 0.82);
+      top: -8px;
+      right: 10px;
+      z-index: 6;
+      background: #08090b;
       color: var(--zzz-lime-bright);
-      font-size: 12px;
+      font-size: 13px;
       font-weight: 900;
       font-style: italic;
       padding: 1px 7px;
-      border-radius: 5px;
-      border: 1.5px solid var(--zzz-lime-bright);
+      border-radius: 4px;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.85);
+      pointer-events: none;
     }
 
-    /* Card Cover Graphic Area */
+    /* Card Cover Graphic Area (Varying heights like the screenshot) */
     .card-cover {
       position: relative;
       width: 100%;
-      min-height: 155px;
-      padding: 16px;
+      min-height: 156px;
+      padding: 14px;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
       overflow: hidden;
-      border-bottom: 2px solid #121317;
     }
 
     .card-cover.tall {
-      min-height: 215px;
+      min-height: 225px;
+    }
+
+    .card-cover.medium {
+      min-height: 190px;
     }
 
     .card-cover.theme-kma {
       background:
-        radial-gradient(circle at 75% 30%, rgba(0, 212, 255, 0.32), transparent 60%),
-        linear-gradient(135deg, #0b192c 0%, #112d4e 55%, #0a111a 100%);
+        radial-gradient(circle at 75% 28%, rgba(0, 195, 255, 0.38), transparent 62%),
+        linear-gradient(145deg, #102542 0%, #17375e 52%, #0d131c 100%);
     }
 
     .card-cover.theme-sasmex {
       background:
-        radial-gradient(circle at 25% 35%, rgba(255, 115, 0, 0.38), transparent 60%),
-        linear-gradient(135deg, #2b1208 0%, #4a1c0d 55%, #120907 100%);
+        radial-gradient(circle at 28% 32%, rgba(255, 165, 0, 0.36), rgba(0, 230, 180, 0.18) 55%, transparent 72%),
+        linear-gradient(145deg, #142824 0%, #1a332e 55%, #101518 100%);
     }
 
-    .card-cover.theme-fairy {
+    .card-cover.theme-core {
       background:
-        radial-gradient(circle at 50% 25%, rgba(166, 77, 255, 0.42), rgba(0, 240, 255, 0.2) 55%, transparent 75%),
-        linear-gradient(160deg, #1b1136 0%, #132542 60%, #0d1017 100%);
+        radial-gradient(circle at 50% 25%, rgba(130, 100, 255, 0.45), rgba(40, 200, 255, 0.22) 58%, transparent 78%),
+        linear-gradient(160deg, #1d183b 0%, #152744 60%, #10131a 100%);
     }
 
     .card-cover.theme-matrix {
       background:
-        radial-gradient(circle at 70% 40%, rgba(184, 216, 0, 0.3), transparent 60%),
-        linear-gradient(140deg, #131c0d 0%, #1c2b12 55%, #0e1116 100%);
+        radial-gradient(circle at 70% 35%, rgba(56, 229, 77, 0.28), transparent 60%),
+        linear-gradient(140deg, #132421 0%, #18302c 55%, #101419 100%);
     }
 
     .card-cover.theme-alert {
       background:
-        radial-gradient(circle at 50% 40%, rgba(255, 42, 85, 0.45), transparent 65%),
-        linear-gradient(135deg, #3a0814 0%, #1e070d 100%);
+        radial-gradient(circle at 50% 38%, rgba(255, 65, 108, 0.45), transparent 65%),
+        linear-gradient(135deg, #3b101c 0%, #1d0c12 100%);
     }
 
-    /* Glossy Blue Pill Tag in Top-Left of Cover (like 🔵 Fairy精选 / 委托) */
-    .cover-badge {
+    /* Glossy Blue Pill Tag in Top-Left of Cover */
+    .cover-pill-tag {
       align-self: flex-start;
       display: inline-flex;
       align-items: center;
@@ -488,77 +464,73 @@
       border-radius: 999px;
       background: linear-gradient(180deg, var(--zzz-blue-top) 0%, var(--zzz-blue-bot) 100%);
       border: 1.5px solid rgba(255, 255, 255, 0.45);
-      box-shadow: 0 3px 8px rgba(0, 0, 0, 0.55), inset 0 1px 1px rgba(255, 255, 255, 0.45);
-      color: #fff;
+      box-shadow: 0 3px 8px rgba(0, 0, 0, 0.5), inset 0 1px 1px rgba(255, 255, 255, 0.5);
+      color: #ffffff;
       font-size: 12px;
       font-weight: 900;
-      letter-spacing: 0.4px;
+      letter-spacing: 0.3px;
       z-index: 2;
     }
 
-    .cover-badge.orange {
+    .cover-pill-tag.orange {
       background: linear-gradient(180deg, #ff7b29 0%, #d43800 100%);
     }
 
-    .cover-badge.green {
+    .cover-pill-tag.green {
       background: linear-gradient(180deg, #2fd65b 0%, #0b8f2f 100%);
     }
 
-    .cover-badge.purple {
-      background: linear-gradient(180deg, #9d4edd 0%, #5a189a 100%);
-    }
-
-    /* Visual Telemetry Display Inside Cover */
-    .cover-visual {
-      margin: 14px 0 22px;
+    /* Telemetry Graphic Display Inside Cover */
+    .cover-graphic-info {
+      margin: 16px 0 24px;
       display: flex;
       align-items: flex-end;
       justify-content: space-between;
-      gap: 12px;
+      gap: 10px;
       z-index: 2;
     }
 
-    .cover-big-metric {
-      font-size: 34px;
+    .cover-metric-val {
+      font-size: 32px;
       font-weight: 900;
       font-family: "Consolas", "JetBrains Mono", monospace;
-      color: #fff;
+      color: #ffffff;
       line-height: 1;
-      text-shadow: 0 4px 14px rgba(0, 0, 0, 0.7);
+      text-shadow: 0 4px 12px rgba(0, 0, 0, 0.75);
     }
 
-    .cover-big-metric small {
-      font-size: 13px;
+    .cover-metric-val small {
+      font-size: 12px;
       font-weight: 800;
       color: rgba(255, 255, 255, 0.75);
       margin-left: 4px;
     }
 
-    .cover-mini-tags {
+    .cover-sub-chips {
       display: flex;
       flex-direction: column;
       align-items: flex-end;
       gap: 4px;
       font-family: "Consolas", monospace;
       font-size: 11px;
-      color: rgba(255, 255, 255, 0.85);
+      color: rgba(255, 255, 255, 0.9);
     }
 
-    .cover-mini-tags span {
-      background: rgba(0, 0, 0, 0.48);
+    .cover-sub-chips span {
+      background: rgba(0, 0, 0, 0.5);
       padding: 2px 8px;
       border-radius: 6px;
       border: 1px solid rgba(255, 255, 255, 0.14);
     }
 
-    /* Card Body with Overlapping Avatar + Author + [!] Title + Description */
+    /* Card Bottom Section: Overlapping Circular Avatar + Publisher Name + [!] Title + Summary */
     .card-body {
       padding: 0 16px 16px;
       position: relative;
       background: var(--card-bg);
     }
 
-    .author-row {
+    .publisher-row {
       display: flex;
       align-items: flex-end;
       gap: 10px;
@@ -568,70 +540,70 @@
       z-index: 3;
     }
 
-    .author-avatar {
-      width: 44px;
-      height: 44px;
+    .publisher-avatar {
+      width: 46px;
+      height: 46px;
       border-radius: 50%;
-      border: 2.5px solid #0e0f12;
+      border: 3px solid #121316;
       background: #2c313c;
       display: flex;
       align-items: center;
       justify-content: center;
       font-weight: 900;
-      font-size: 14px;
-      color: #fff;
-      box-shadow: 0 3px 8px rgba(0, 0, 0, 0.6);
+      font-size: 13px;
+      color: #ffffff;
+      box-shadow: 0 3px 8px rgba(0, 0, 0, 0.65);
       flex-shrink: 0;
     }
 
-    .author-avatar.av-fairy {
-      background: linear-gradient(135deg, #00e1ff, #0051ff);
-      color: #050811;
+    .publisher-avatar.av-core {
+      background: linear-gradient(135deg, #ff7eb3, #ff758c);
+      color: #14050a;
     }
-    .author-avatar.av-kma {
+    .publisher-avatar.av-kma {
       background: linear-gradient(135deg, #4facfe, #00f2fe);
       color: #05121c;
     }
-    .author-avatar.av-sasmex {
-      background: linear-gradient(135deg, #ff8008, #ffc837);
+    .publisher-avatar.av-sasmex {
+      background: linear-gradient(135deg, #f6d365, #fda085);
       color: #1c0c02;
     }
-    .author-avatar.av-proxy {
-      background: linear-gradient(135deg, #b8d800, #56ab2f);
-      color: #0c1404;
+    .publisher-avatar.av-proxy {
+      background: linear-gradient(135deg, #a8ff78, #78ffd6);
+      color: #081812;
     }
 
-    .author-name {
+    .publisher-name {
       font-size: 12px;
       font-weight: 800;
-      color: var(--text-gray);
+      color: #8c919b;
       padding-bottom: 3px;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
 
-    .post-title {
+    .card-title {
       font-size: 15px;
       font-weight: 900;
-      line-height: 1.38;
+      line-height: 1.4;
       color: var(--text-white);
-      margin-bottom: 7px;
+      margin-bottom: 6px;
       display: flex;
       align-items: flex-start;
       gap: 6px;
     }
 
-    .post-title.highlight-blue {
-      color: #32a8ff;
+    .card-title.blue-text {
+      color: #2da2ff;
     }
 
-    .post-title.highlight-orange {
+    .card-title.orange-text {
       color: #ff7b3a;
     }
 
-    /* Blue square [!] icon from Screenshot 2 */
-    .bang-icon {
+    /* Authentic Blue Rounded Square [!] Icon */
+    .bang-box {
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -639,71 +611,166 @@
       height: 18px;
       border-radius: 4px;
       background: #2498ff;
-      color: #0b0c10;
+      color: #101216;
       font-weight: 900;
       font-size: 13px;
       font-style: normal;
       flex-shrink: 0;
-      margin-top: 1px;
+      margin-top: 2px;
     }
 
-    .bang-icon.orange { background: #ff6a2b; }
-    .bang-icon.lime { background: var(--zzz-lime-bright); }
+    .bang-box.orange {
+      background: #ff6a2b;
+    }
 
-    .post-desc {
+    .card-summary {
       font-size: 13px;
-      color: var(--text-gray);
-      line-height: 1.5;
+      color: #969ba6;
+      line-height: 1.48;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
     }
 
-    /* Expandable Telemetry Detail drawer inside card */
-    .post-detail {
-      margin-top: 12px;
-      padding-top: 10px;
-      border-top: 1px dashed #323642;
-      font-family: "Consolas", "JetBrains Mono", monospace;
-      font-size: 11px;
-      color: #c5ccd9;
-      display: none;
+    /* =========================================================================
+       CARD DETAIL MODAL POPUP (Rounded Split Window)
+       ========================================================================= */
+    .modal-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 6, 8, 0.82);
+      backdrop-filter: blur(8px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 2000;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.16s ease;
     }
 
-    .post-card.expanded .post-detail {
-      display: block;
+    .modal-overlay.active {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .modal-window {
+      width: min(100%, 880px);
+      background: var(--card-bg);
+      border: 3px solid #000;
+      border-radius: 22px;
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.9), 0 0 0 2px var(--zzz-lime);
+      overflow: hidden;
+      transform: scale(0.96);
+      transition: transform 0.16s ease;
+    }
+
+    .modal-overlay.active .modal-window {
+      transform: scale(1);
+    }
+
+    .modal-header {
+      background: #14161a;
+      padding: 14px 22px;
+      border-bottom: 2px solid #282c36;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .modal-body {
+      padding: 22px;
+      display: grid;
+      grid-template-columns: 1fr 1.2fr;
+      gap: 20px;
+      max-height: 75vh;
+      overflow-y: auto;
+    }
+
+    @media (max-width: 720px) {
+      .modal-body { grid-template-columns: 1fr; }
+    }
+
+    .modal-kv-box {
+      background: #14161a;
+      border: 1.5px solid #282c36;
+      border-radius: 14px;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
     }
 
     .detail-kv {
       display: flex;
       justify-content: space-between;
-      padding: 3px 0;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.04);
-      gap: 8px;
+      padding: 5px 0;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+      font-size: 12px;
+      font-family: "Consolas", monospace;
+      gap: 10px;
     }
 
     .detail-kv span:first-child {
-      color: var(--text-muted);
+      color: var(--text-gray);
     }
 
     .detail-json {
-      margin-top: 8px;
-      background: #0c0d10;
-      border: 1px solid #262932;
-      border-radius: 8px;
-      padding: 8px;
+      background: #0b0c0f;
+      border: 1.5px solid #252932;
+      border-radius: 14px;
+      padding: 14px;
+      font-family: "Consolas", "JetBrains Mono", monospace;
+      font-size: 12px;
       color: var(--zzz-lime-bright);
-      max-height: 180px;
       overflow: auto;
+      max-height: 360px;
       white-space: pre-wrap;
       word-break: break-all;
     }
 
     /* =========================================================================
-       SCHEDULE / ADMIN MANAGEMENT VIEW (Second Main Pill Tab)
+       SEPARATED ADMIN VIEW (Login Gate vs Authenticated Console)
        ========================================================================= */
-    .view-panel {
-      display: none;
+    .login-gate-wrapper {
+      max-width: 500px;
+      margin: 54px auto;
     }
-    .view-panel.active {
-      display: block;
+
+    .dialog-card {
+      background: var(--card-bg);
+      border: 3px solid #090a0c;
+      border-radius: 20px;
+      overflow: hidden;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.78);
+      margin-bottom: 22px;
+    }
+
+    .dialog-head {
+      background: #14161a;
+      padding: 14px 20px;
+      border-bottom: 2px solid #282c35;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .dialog-title {
+      font-size: 16px;
+      font-weight: 900;
+      font-style: italic;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .dialog-body {
+      padding: 22px;
     }
 
     .admin-grid {
@@ -714,38 +781,6 @@
 
     @media (max-width: 640px) {
       .admin-grid { grid-template-columns: 1fr; }
-    }
-
-    .zzz-dialog-card {
-      background: var(--card-bg);
-      border: 3px solid #000;
-      border-radius: 22px;
-      overflow: hidden;
-      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.75);
-      margin-bottom: 22px;
-    }
-
-    .zzz-dialog-head {
-      background: #14161a;
-      padding: 14px 20px;
-      border-bottom: 2px solid #282c35;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-    }
-
-    .zzz-dialog-title {
-      font-size: 16px;
-      font-weight: 900;
-      font-style: italic;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-    }
-
-    .zzz-dialog-body {
-      padding: 20px;
     }
 
     .form-grid {
@@ -771,7 +806,7 @@
       color: var(--text-white);
       border: 2px solid #2e323d;
       border-radius: 12px;
-      padding: 9px 14px;
+      padding: 10px 14px;
       font-size: 13px;
       font-family: "Consolas", monospace;
       outline: none;
@@ -779,21 +814,15 @@
     }
 
     .pill-input:focus, .pill-select:focus {
-      border-color: var(--zzz-lime-bright);
+      border-color: var(--zzz-lime);
     }
 
     .pill-btn {
-      background: repeating-linear-gradient(
-        180deg,
-        #d8f700 0px,
-        #d8f700 3px,
-        #b8d400 3px,
-        #b8d400 4px
-      );
+      background: var(--zzz-lime);
       color: #090a0c;
-      border: 2px solid #000;
+      border: 2px solid #090a0c;
       border-radius: 999px;
-      padding: 9px 22px;
+      padding: 9px 24px;
       font-weight: 900;
       font-style: italic;
       font-size: 13px;
@@ -840,7 +869,7 @@
       font-size: 11px;
     }
 
-    /* Bottom-right UID & Signal bars from Screenshot 2 */
+    /* Bottom-right UID & Signal bars matching screenshot */
     .uid-footer {
       position: fixed;
       right: 18px;
@@ -879,8 +908,8 @@
       position: fixed;
       bottom: 44px;
       right: 24px;
-      z-index: 1000;
-      background: var(--zzz-lime-bright);
+      z-index: 3000;
+      background: var(--zzz-lime);
       color: #090a0c;
       border: 3px solid #000;
       border-radius: 999px;
@@ -894,100 +923,91 @@
   </style>
 </head>
 <body>
-  <!-- Giant angled background watermark matching the game UI -->
   <div class="bg-watermark">
     <div>PROXY NETWORK // RHYTHMQUAKE</div>
-    <div>INTER-KNOT // SEISMIC RELAY</div>
-    <div>PROXY NETWORK // FAIRY SYSTEM</div>
+    <div>PROXY NETWORK // SEISMIC RELAY</div>
+    <div>PROXY NETWORK // TELEMETRY HUB</div>
   </div>
 
   <div class="app-shell">
-    <!-- TOP BAR (Matches Screenshot 1 & 2) -->
+    <!-- TOP BAR -->
     <header class="top-bar">
       <div class="top-left">
-        <!-- Red/Orange pill button -->
-        <button class="back-pill-btn" title="立即刷新网关状态" onclick="refreshAll()">
+        <!-- Top-left Red/Orange oval capsule button -->
+        <button class="return-pill-btn" title="刷新实时状态" onclick="refreshAll()">
           <svg viewBox="0 0 24 24">
             <path d="M12 5V2L7 6l5 4V7c3.31 0 6 2.69 6 6 0 2.97-2.16 5.43-5 5.91v2.02c3.95-.49 7-3.85 7-7.93 0-4.42-3.58-8-8-8zm-6 8c0-1.65.67-3.15 1.76-4.24L6.34 7.34C4.9 8.79 4 10.79 4 13c0 4.08 3.05 7.44 7 7.93v-2.02c-2.84-.48-5-2.94-5-5.91z"/>
           </svg>
         </button>
 
-        <!-- Image 1: Yellow-green horizontal striped chamfered tag (without writing those two characters) -->
-        <div class="brand-tag" onclick="switchMainView('feed')">
-          <span class="slashes">//</span>
-          <span>RHYTHMQUAKE</span>
-        </div>
-
-        <!-- User Profile Pill with Avatar, Name, Blue Progress Bar, and Level -->
-        <div class="profile-pill">
-          <div class="profile-avatar">RQ</div>
-          <div class="profile-info">
-            <div class="profile-name">
-              <span>悦琳雅韵</span>
-            </div>
-            <div class="xp-track">
-              <div class="xp-fill" id="xp-bar-fill"></div>
-              <div class="xp-text" id="xp-bar-text">0 / 265</div>
+        <!-- Dark Status Capsule (Avatar + Name + Blue Progress Bar + Level/Nodes) -->
+        <div class="status-capsule">
+          <div class="capsule-avatar">RQ</div>
+          <div class="capsule-mid">
+            <div class="capsule-title">RhythmQuake</div>
+            <div class="blue-bar-track">
+              <div class="blue-bar-fill" id="xp-bar-fill"></div>
+              <div class="blue-bar-text" id="xp-bar-text">0 / 265</div>
             </div>
           </div>
-          <div class="profile-level">
-            <span class="num" id="level-num">60</span>
-            <span class="lbl">LEVEL</span>
+          <div class="capsule-right">
+            <span class="num" id="level-num">11</span>
+            <span class="lbl">NODES</span>
           </div>
         </div>
       </div>
 
-      <!-- Main Top-Right Capsule Switcher: 推送 / 日程(主控) -->
+      <!-- Top-Right Main Pill Switcher: Public Feed vs Authenticated Console -->
       <div class="main-switcher">
         <button class="main-tab active" id="main-tab-feed" onclick="switchMainView('feed')">
-          <span class="new-badge">NEW!</span>
+          <span class="new-sticker">NEW!</span>
           <span>推送</span>
         </button>
         <button class="main-tab" id="main-tab-admin" onclick="switchMainView('admin')">
-          <span class="new-badge" id="admin-new-badge" style="display:none;">AUTH</span>
-          <span>主控日程</span>
+          <span class="new-sticker" id="admin-new-badge">AUTH</span>
+          <span>管理台</span>
         </button>
       </div>
     </header>
 
-    <!-- SUB-HEADER FILTER PILLS (Matches 全部 / Fairy精选 / 求助信息) -->
-    <div class="sub-bar-row" id="sub-filter-row">
-      <div class="status-strip">
-        <div class="status-pill">
-          <span class="dot" id="core-health-dot"></span>
-          <span id="core-health-label">正在同步节点状态...</span>
-        </div>
-        <div class="status-pill">
-          <span>WS 终端: <strong id="top-ws-count" style="color:#fff;">0</strong></span>
-        </div>
-        <div class="status-pill">
-          <span>运行时长: <strong id="top-uptime" style="color:#fff;">--</strong></span>
-        </div>
-      </div>
-
-      <div class="sub-switcher">
-        <button class="sub-tab active" data-filter="all" onclick="setFilter('all', this)">
-          <span class="new-badge">NEW!</span>
-          <span>全部</span>
-        </button>
-        <button class="sub-tab" data-filter="fairy" onclick="setFilter('fairy', this)">
-          <span>Fairy精选</span>
-        </button>
-        <button class="sub-tab" data-filter="proxy" onclick="setFilter('proxy', this)">
-          <span>代理源矩阵</span>
-        </button>
-        <button class="sub-tab" data-filter="alert" onclick="setFilter('alert', this)">
-          <span class="new-badge" id="badge-alert-new" style="display:none;">NEW!</span>
-          <span>求助与归档</span>
-        </button>
-      </div>
-    </div>
-
     <!-- =====================================================================
-         VIEW 1: 4-COLUMN WATERFALL FEED (推送)
+         VIEW 1: PUBLIC STATUS WATERFALL (NO LOGIN REQUIRED)
          ===================================================================== -->
     <section id="view-feed" class="view-panel active">
-      <div class="masonry-grid" id="masonry-container">
+      <div class="sub-bar-row">
+        <div class="telemetry-pills">
+          <div class="mini-status-pill">
+            <span class="dot" id="core-health-dot"></span>
+            <span id="core-health-label">正在同步节点状态...</span>
+          </div>
+          <div class="mini-status-pill">
+            <span>WS 终端: <strong id="top-ws-count" style="color:#fff;">0</strong></span>
+          </div>
+          <div class="mini-status-pill">
+            <span>运行: <strong id="top-uptime" style="color:#fff;">--</strong></span>
+          </div>
+        </div>
+
+        <div class="sub-switcher">
+          <button class="sub-tab active" data-filter="all" onclick="setFilter('all', this)">
+            <span class="new-sticker">NEW!</span>
+            <span>全部</span>
+          </button>
+          <button class="sub-tab" data-filter="core" onclick="setFilter('core', this)">
+            <span>核心精选</span>
+          </button>
+          <button class="sub-tab" data-filter="proxy" onclick="setFilter('proxy', this)">
+            <span>数据源矩阵</span>
+          </button>
+          <button class="sub-tab" data-filter="alert" onclick="setFilter('alert', this)">
+            <span class="new-sticker" id="badge-alert-new" style="display:none;">NEW!</span>
+            <span>播报与归档</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- 4-Column Rounded Card Waterfall -->
+      <div class="masonry-grid">
         <div class="masonry-col" id="mcol-0"></div>
         <div class="masonry-col" id="mcol-1"></div>
         <div class="masonry-col" id="mcol-2"></div>
@@ -996,193 +1016,268 @@
     </section>
 
     <!-- =====================================================================
-         VIEW 2: ADMIN & SCHEDULE CONSOLE (主控日程)
+         VIEW 2: AUTHENTICATED ADMIN CONSOLE (SEPARATED BY LOGIN GATE)
          ===================================================================== -->
     <section id="view-admin" class="view-panel">
-      <!-- Auth Bar -->
-      <div class="zzz-dialog-card">
-        <div class="zzz-dialog-head">
-          <div class="zzz-dialog-title">
-            <span class="cover-badge">◉ Fairy 权限认证</span>
-            <span>管理员密钥验证 (RQ_ADMIN_TOKEN)</span>
-          </div>
-          <span class="cover-badge green" id="admin-lock-badge">未解锁</span>
-        </div>
-        <div class="zzz-dialog-body">
-          <div style="display:flex; gap:12px; flex-wrap:wrap; align-items:flex-end;">
-            <div class="field" style="flex:1; min-width:260px;">
-              <label>ADMIN BEARER TOKEN (粘贴服务器生成的随机密码)</label>
-              <input type="password" id="admin-token-input" class="pill-input" placeholder="输入 ik-... 管理密码" />
-            </div>
-            <button class="pill-btn" onclick="saveAdminToken()">验证并解锁主控台</button>
-            <button class="pill-btn blue" onclick="triggerManualProbe()">立即全量探测上游</button>
-            <button class="pill-btn orange" onclick="sendTestCommission()">发布巡检推送帖</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="admin-grid">
-        <!-- Hot Runtime Config -->
-        <div class="zzz-dialog-card">
-          <div class="zzz-dialog-head">
-            <div class="zzz-dialog-title">
-              <span class="cover-badge">实时中继热调优</span>
-              <span>零停机切换数据源与轮询参数</span>
+      <!-- 2A. Login Gate (Shown when NOT logged in) -->
+      <div id="admin-login-gate" class="login-gate-wrapper">
+        <div class="dialog-card">
+          <div class="dialog-head">
+            <div class="dialog-title">
+              <span class="cover-pill-tag orange">权限验证</span>
+              <span>网关管理台登录</span>
             </div>
           </div>
-          <div class="zzz-dialog-body">
-            <div class="form-grid">
-              <div class="field">
-                <label>KMA PEWS 实时采集</label>
-                <select id="cfg-kma-enabled" class="pill-select">
-                  <option value="true">开启 (ENABLED)</option>
-                  <option value="false">暂停 (PAUSED)</option>
-                </select>
-              </div>
-              <div class="field">
-                <label>SASMEX 实时预警采集</label>
-                <select id="cfg-sasmex-enabled" class="pill-select">
-                  <option value="true">开启 (ENABLED)</option>
-                  <option value="false">暂停 (PAUSED)</option>
-                </select>
-              </div>
-              <div class="field">
-                <label>SASMEX APP 主数据源</label>
-                <select id="cfg-sasmex-primary" class="pill-select">
-                  <option value="firestore">SASNO Firestore (主源)</option>
-                  <option value="socket-io">Sidesis Socket.IO (网页源)</option>
-                </select>
-              </div>
-              <div class="field">
-                <label>SASMEX 双连接对照归档</label>
-                <select id="cfg-dual-enabled" class="pill-select">
-                  <option value="true">开启对照归档</option>
-                  <option value="false">关闭对照归档</option>
-                </select>
-              </div>
-              <div class="field">
-                <label>Firestore 轮询周期 (秒)</label>
-                <input type="number" step="0.5" id="cfg-sasno-poll" class="pill-input" value="5" />
-              </div>
-              <div class="field">
-                <label>KMA 目标延迟秒数 (LAG)</label>
-                <input type="number" id="cfg-kma-lag" class="pill-input" value="1" />
-              </div>
-              <div class="field">
-                <label>KMA 健康过期阈值 (秒)</label>
-                <input type="number" step="0.5" id="cfg-kma-stale" class="pill-input" value="5" />
-              </div>
-              <div class="field">
-                <label>WS 心跳广播周期 (秒)</label>
-                <input type="number" id="cfg-heartbeat" class="pill-input" value="25" />
-              </div>
-              <div class="field">
-                <label>最大客户端连接数</label>
-                <input type="number" id="cfg-max-clients" class="pill-input" value="500" />
-              </div>
-              <div class="field">
-                <label>客户端接入 Token (留空免鉴权)</label>
-                <input type="text" id="cfg-access-token" class="pill-input" placeholder="可选 KMA_RELAY_TOKEN" />
-              </div>
+          <div class="dialog-body">
+            <p style="font-size:13px; color:var(--text-gray); line-height:1.6; margin-bottom:18px;">
+              「推送」状态面板无需登录即可公开浏览；进入「管理台」修改轮询参数、切换主备数据源、注册新节点或管理客户端连接需要验证管理员密钥。
+            </p>
+            <div class="field" style="margin-bottom:16px;">
+              <label>管理员密钥 (RQ_ADMIN_TOKEN)</label>
+              <input
+                type="password"
+                id="admin-token-input"
+                class="pill-input"
+                placeholder="请输入 ik-... 管理员密钥"
+                onkeydown="if(event.key==='Enter') loginAdmin()"
+              />
             </div>
-            <div style="margin-top:18px; display:flex; gap:12px; flex-wrap:wrap;">
-              <button class="pill-btn" onclick="applyRuntimeConfig()">保存并热更新配置</button>
-              <button class="pill-btn orange" onclick="forceResyncClock()">强制重校 KMA-ST 时钟</button>
+            <div id="login-error-msg" style="color:var(--zzz-red); font-size:12px; font-weight:800; margin-bottom:12px; display:none;">
+              密钥无效或未授权，请检查后重试。
             </div>
-          </div>
-        </div>
-
-        <!-- Register Custom Source -->
-        <div class="zzz-dialog-card">
-          <div class="zzz-dialog-head">
-            <div class="zzz-dialog-title">
-              <span class="cover-badge orange">扩展新震源</span>
-              <span>动态注册新上游监测节点</span>
-            </div>
-          </div>
-          <div class="zzz-dialog-body">
-            <div class="form-grid">
-              <div class="field">
-                <label>节点 ID</label>
-                <input type="text" id="new-node-id" class="pill-input" placeholder="如: cwa-eew" />
-              </div>
-              <div class="field">
-                <label>显示名称</label>
-                <input type="text" id="new-node-name" class="pill-input" placeholder="如: CWA 实时地震速报" />
-              </div>
-              <div class="field">
-                <label>网关路由</label>
-                <input type="text" id="new-node-route" class="pill-input" placeholder="如: /api/cwa/*" />
-              </div>
-              <div class="field">
-                <label>分类标签</label>
-                <input type="text" id="new-node-cat" class="pill-input" value="SEISMIC / CUSTOM" />
-              </div>
-              <div class="field">
-                <label>上游基准 URL</label>
-                <input type="text" id="new-node-upstream" class="pill-input" placeholder="https://..." />
-              </div>
-              <div class="field">
-                <label>健康探测 URL (仅限公网 HTTPS)</label>
-                <input type="text" id="new-node-probe" class="pill-input" placeholder="https://..." />
-              </div>
-            </div>
-            <div style="margin-top:18px;">
-              <button class="pill-btn blue" onclick="addCustomProxyNode()">添加至监测瀑布流</button>
+            <div style="display:flex; justify-content:flex-end; gap:12px;">
+              <button class="pill-btn dark" onclick="switchMainView('feed')">返回公开状态</button>
+              <button class="pill-btn" onclick="loginAdmin()">解锁管理台</button>
             </div>
           </div>
         </div>
       </div>
 
-      <!-- Active WebSocket Clients -->
-      <div class="zzz-dialog-card">
-        <div class="zzz-dialog-head">
-          <div class="zzz-dialog-title">
-            <span class="cover-badge green">在线终端管理</span>
-            <span>活跃 WebSocket 客户端连接列表</span>
+      <!-- 2B. Unlocked Admin Console (Shown ONLY after login) -->
+      <div id="admin-console-content" style="display:none;">
+        <div class="dialog-card">
+          <div class="dialog-head">
+            <div class="dialog-title">
+              <span class="cover-pill-tag green">已登录</span>
+              <span>网关管理会话已激活</span>
+            </div>
+            <div style="display:flex; gap:10px; flex-wrap:wrap;">
+              <button class="pill-btn blue" onclick="triggerManualProbe()">立即全量探测上游</button>
+              <button class="pill-btn orange" onclick="sendTestCommission()">发布测试推送卡</button>
+              <button class="pill-btn dark" onclick="logoutAdmin()">退出登录</button>
+            </div>
           </div>
-          <button class="pill-btn dark" onclick="refreshAll()">刷新</button>
         </div>
-        <div class="zzz-dialog-body" style="overflow-x:auto;">
-          <table class="client-table">
-            <thead>
-              <tr>
-                <th>ID</th>
-                <th>频道 (CHANNEL)</th>
-                <th>客户端 IP</th>
-                <th>接入时间 (UTC)</th>
-                <th>已发帧数</th>
-                <th>操作</th>
-              </tr>
-            </thead>
-            <tbody id="clients-table-body">
-              <tr><td colspan="6" style="color:var(--text-gray);">请先在上方输入管理员密钥解锁客户端列表</td></tr>
-            </tbody>
-          </table>
+
+        <div class="admin-grid">
+          <!-- Hot Runtime Config -->
+          <div class="dialog-card">
+            <div class="dialog-head">
+              <div class="dialog-title">
+                <span class="cover-pill-tag">实时参数调优</span>
+                <span>零停机热切换数据源与轮询策略</span>
+              </div>
+            </div>
+            <div class="dialog-body">
+              <div class="form-grid">
+                <div class="field">
+                  <label>KMA PEWS 实时采集</label>
+                  <select id="cfg-kma-enabled" class="pill-select">
+                    <option value="true">开启 (ENABLED)</option>
+                    <option value="false">暂停 (PAUSED)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>SASMEX 实时预警采集</label>
+                  <select id="cfg-sasmex-enabled" class="pill-select">
+                    <option value="true">开启 (ENABLED)</option>
+                    <option value="false">暂停 (PAUSED)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>SASMEX APP 主数据源</label>
+                  <select id="cfg-sasmex-primary" class="pill-select">
+                    <option value="firestore">SASNO Firestore (主源)</option>
+                    <option value="socket-io">Sidesis Socket.IO (网页源)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>SASMEX 双连接对照归档</label>
+                  <select id="cfg-dual-enabled" class="pill-select">
+                    <option value="true">开启对照归档</option>
+                    <option value="false">关闭对照归档</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Firestore 轮询周期 (秒)</label>
+                  <input type="number" step="0.5" id="cfg-sasno-poll" class="pill-input" value="5" />
+                </div>
+                <div class="field">
+                  <label>KMA 目标延迟秒数 (LAG)</label>
+                  <input type="number" id="cfg-kma-lag" class="pill-input" value="1" />
+                </div>
+                <div class="field">
+                  <label>KMA 健康过期阈值 (秒)</label>
+                  <input type="number" step="0.5" id="cfg-kma-stale" class="pill-input" value="5" />
+                </div>
+                <div class="field">
+                  <label>WS 心跳广播周期 (秒)</label>
+                  <input type="number" id="cfg-heartbeat" class="pill-input" value="25" />
+                </div>
+                <div class="field">
+                  <label>最大客户端连接数</label>
+                  <input type="number" id="cfg-max-clients" class="pill-input" value="500" />
+                </div>
+                <div class="field">
+                  <label>客户端接入 Token (留空免鉴权)</label>
+                  <input type="text" id="cfg-access-token" class="pill-input" placeholder="可选 KMA_RELAY_TOKEN" />
+                </div>
+              </div>
+              <div style="margin-top:18px; display:flex; gap:12px; flex-wrap:wrap;">
+                <button class="pill-btn" onclick="applyRuntimeConfig()">保存并热更新配置</button>
+                <button class="pill-btn orange" onclick="forceResyncClock()">强制重校 KMA-ST 时钟</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Register Custom Source -->
+          <div class="dialog-card">
+            <div class="dialog-head">
+              <div class="dialog-title">
+                <span class="cover-pill-tag orange">扩展新数据源</span>
+                <span>动态注册新上游监测节点</span>
+              </div>
+            </div>
+            <div class="dialog-body">
+              <div class="form-grid">
+                <div class="field">
+                  <label>节点 ID</label>
+                  <input type="text" id="new-node-id" class="pill-input" placeholder="如: cwa-eew" />
+                </div>
+                <div class="field">
+                  <label>显示名称</label>
+                  <input type="text" id="new-node-name" class="pill-input" placeholder="如: CWA 实时地震速报" />
+                </div>
+                <div class="field">
+                  <label>网关路由</label>
+                  <input type="text" id="new-node-route" class="pill-input" placeholder="如: /api/cwa/*" />
+                </div>
+                <div class="field">
+                  <label>分类标签</label>
+                  <input type="text" id="new-node-cat" class="pill-input" value="SEISMIC / CUSTOM" />
+                </div>
+                <div class="field">
+                  <label>上游基准 URL</label>
+                  <input type="text" id="new-node-upstream" class="pill-input" placeholder="https://..." />
+                </div>
+                <div class="field">
+                  <label>健康探测 URL (仅限公网 HTTPS)</label>
+                  <input type="text" id="new-node-probe" class="pill-input" placeholder="https://..." />
+                </div>
+              </div>
+              <div style="margin-top:18px;">
+                <button class="pill-btn blue" onclick="addCustomProxyNode()">添加至监测瀑布流</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Upstream Proxy Node Switch List -->
+        <div class="dialog-card">
+          <div class="dialog-head">
+            <div class="dialog-title">
+              <span class="cover-pill-tag">代理节点探针控制</span>
+              <span>启停各反向代理数据源的定时健康探测</span>
+            </div>
+          </div>
+          <div class="dialog-body" style="overflow-x:auto;">
+            <table class="client-table">
+              <thead>
+                <tr>
+                  <th>节点 ID</th>
+                  <th>名称</th>
+                  <th>路由</th>
+                  <th>当前状态</th>
+                  <th>延迟</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="admin-proxy-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Active WebSocket Clients -->
+        <div class="dialog-card">
+          <div class="dialog-head">
+            <div class="dialog-title">
+              <span class="cover-pill-tag green">在线终端管理</span>
+              <span>活跃 WebSocket 客户端连接列表</span>
+            </div>
+            <button class="pill-btn dark" onclick="refreshAll()">刷新列表</button>
+          </div>
+          <div class="dialog-body" style="overflow-x:auto;">
+            <table class="client-table">
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>订阅频道 (CHANNEL)</th>
+                  <th>客户端 IP</th>
+                  <th>接入时间 (UTC)</th>
+                  <th>已发帧数</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="clients-table-body"></tbody>
+            </table>
+          </div>
         </div>
       </div>
     </section>
   </div>
 
-  <!-- Bottom Right UID Footer matching Screenshot 2 -->
+  <!-- Split-Pane Card Detail Modal -->
+  <div class="modal-overlay" id="card-modal" onclick="if(event.target===this) closeCardModal()">
+    <div class="modal-window">
+      <div class="modal-header">
+        <div class="dialog-title">
+          <span class="cover-pill-tag" id="modal-badge">详情</span>
+          <span id="modal-title">节点遥测详情</span>
+        </div>
+        <button class="pill-btn dark" style="padding:5px 16px;" onclick="closeCardModal()">关闭 ×</button>
+      </div>
+      <div class="modal-body">
+        <div>
+          <p id="modal-desc" style="font-size:13px; color:var(--text-gray); line-height:1.6; margin-bottom:14px;"></p>
+          <div class="modal-kv-box" id="modal-kvs"></div>
+        </div>
+        <div>
+          <div style="font-size:11px; font-weight:800; color:var(--text-gray); margin-bottom:6px;">RAW TELEMETRY PAYLOAD (JSON)</div>
+          <pre class="detail-json" id="modal-json"></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bottom Right UID Footer -->
   <div class="uid-footer">
-    <span>UID: <strong id="footer-uid" style="color:#fff;">RQ-64902078</strong></span>
+    <span>UID: <strong style="color:#fff;">64902078</strong></span>
     <span class="signal-bars"><i></i><i></i><i></i></span>
   </div>
 
   <div class="toast" id="toast-box">操作已完成</div>
 
   <script>
-    let adminToken = localStorage.getItem('rq_interknot_admin_token') || '';
+    let adminToken = localStorage.getItem('rq_gateway_admin_token') || '';
     document.getElementById('admin-token-input').value = adminToken;
     let currentFilter = 'all';
     let lastStatusData = null;
+    let currentCardsMap = {};
     let configInitialized = false;
-    let expandedCardIds = new Set();
 
     function showToast(msg) {
       const el = document.getElementById('toast-box');
-      el.textContent = '// ' + msg;
+      el.textContent = msg;
       el.style.display = 'block';
       setTimeout(() => { el.style.display = 'none'; }, 3000);
     }
@@ -1211,7 +1306,6 @@
       document.getElementById('view-admin').classList.toggle('active', view === 'admin');
       document.getElementById('main-tab-feed').classList.toggle('active', view === 'feed');
       document.getElementById('main-tab-admin').classList.toggle('active', view === 'admin');
-      document.getElementById('sub-filter-row').style.display = view === 'feed' ? 'flex' : 'none';
     }
 
     function setFilter(filter, btn) {
@@ -1221,22 +1315,52 @@
       if (lastStatusData) renderWaterfall(lastStatusData);
     }
 
-    function toggleCardExpand(cardId, el) {
-      if (expandedCardIds.has(cardId)) {
-        expandedCardIds.delete(cardId);
-        el.classList.remove('expanded');
+    function openCardModal(cardId) {
+      const card = currentCardsMap[cardId];
+      if (!card) return;
+      document.getElementById('modal-badge').textContent = card.badgeText;
+      document.getElementById('modal-badge').className = 'cover-pill-tag ' + (card.badgeClass || '');
+      document.getElementById('modal-title').textContent = card.title;
+      document.getElementById('modal-desc').textContent = card.desc;
+      document.getElementById('modal-kvs').innerHTML = (card.kvs || []).map(([k, v]) => `
+        <div class="detail-kv">
+          <span>${escapeHtml(k)}</span>
+          <span>${escapeHtml(v)}</span>
+        </div>
+      `).join('');
+      document.getElementById('modal-json').textContent = JSON.stringify(card.json || {}, null, 2);
+      document.getElementById('card-modal').classList.add('active');
+    }
+
+    function closeCardModal() {
+      document.getElementById('card-modal').classList.remove('active');
+    }
+
+    async function loginAdmin() {
+      const candidate = document.getElementById('admin-token-input').value.trim();
+      if (!candidate) {
+        document.getElementById('login-error-msg').style.display = 'block';
+        return;
+      }
+      adminToken = candidate;
+      configInitialized = false;
+      await refreshAll();
+      if (lastStatusData && lastStatusData.isAdmin) {
+        localStorage.setItem('rq_gateway_admin_token', adminToken);
+        document.getElementById('login-error-msg').style.display = 'none';
+        showToast('管理员认证成功，已解锁管理台');
       } else {
-        expandedCardIds.add(cardId);
-        el.classList.add('expanded');
+        document.getElementById('login-error-msg').style.display = 'block';
       }
     }
 
-    function saveAdminToken() {
-      adminToken = document.getElementById('admin-token-input').value.trim();
-      localStorage.setItem('rq_interknot_admin_token', adminToken);
+    function logoutAdmin() {
+      adminToken = '';
+      localStorage.removeItem('rq_gateway_admin_token');
+      document.getElementById('admin-token-input').value = '';
       configInitialized = false;
       refreshAll();
-      showToast('管理员密钥已更新');
+      showToast('已退出管理登录');
     }
 
     async function refreshAll() {
@@ -1269,26 +1393,15 @@
       document.getElementById('top-ws-count').textContent = data.totalClients ?? 0;
       document.getElementById('top-uptime').textContent = formatUptime(data.uptimeSeconds ?? 0);
 
-      // Update Top-Left Profile XP bar with accepted frames & station health
       const accepted = kma.acceptedFrames ?? 0;
       const stCount = kma.stationCount ?? 265;
       const pct = Math.min(100, Math.max(15, Math.round(((proxy.healthy ?? 1) / Math.max(1, proxy.enabled ?? 1)) * 100)));
       document.getElementById('xp-bar-fill').style.width = pct + '%';
-      document.getElementById('xp-bar-text').textContent = `${accepted} 帧 / ${stCount} 站`;
-      document.getElementById('level-num').textContent = Math.min(60, 40 + (proxy.healthy ?? 0));
+      document.getElementById('xp-bar-text').textContent = `${accepted} / ${stCount}`;
+      document.getElementById('level-num').textContent = proxy.healthy ?? 0;
 
-      const lockBadge = document.getElementById('admin-lock-badge');
       const topAuthBadge = document.getElementById('admin-new-badge');
-      if (data.isAdmin) {
-        lockBadge.textContent = '已解锁主控权限';
-        lockBadge.className = 'cover-badge green';
-        topAuthBadge.style.display = 'inline-block';
-        topAuthBadge.textContent = 'ADMIN';
-      } else {
-        lockBadge.textContent = '只读观察模式';
-        lockBadge.className = 'cover-badge orange';
-        topAuthBadge.style.display = 'none';
-      }
+      topAuthBadge.textContent = data.isAdmin ? 'OPEN' : 'AUTH';
     }
 
     function buildCards(data) {
@@ -1303,13 +1416,13 @@
       const feed = data.commissionFeed || [];
       const archives = data.recentArchives || [];
 
-      // 1. Fairy Featured Card: KMA PEWS Engine
+      // 1. Core Card: KMA PEWS Engine
       cards.push({
         id: 'core-kma',
-        category: 'fairy',
+        category: 'core',
         isNew: kma.status === 'ok',
-        coverTheme: 'theme-kma tall',
-        badgeText: '◉ Fairy精选',
+        coverTheme: 'theme-kma',
+        badgeText: '◉ 核心精选',
         badgeClass: '',
         bigMetric: `${(kma.acceptedFrames ?? 0).toLocaleString()}<small>FRAMES</small>`,
         miniTags: [
@@ -1317,13 +1430,13 @@
           `帧龄: ${kma.lastFrameAgeSeconds ?? '--'} s`,
           `${kma.stationCount ?? 0} 测站在线`
         ],
-        avatarClass: 'av-fairy',
+        avatarClass: 'av-core',
         avatarText: 'KMA',
-        author: '韩国气象厅 PEWS 实时中继',
+        author: 'KMA_PEWS_中继节点',
         bangClass: '',
-        titleClass: 'highlight-blue',
-        title: `[核心] KMA 二进制测站与速报流 (${(kma.status || 'init').toUpperCase()})`,
-        desc: `当前锚定 KMA-ST 官方时钟，最新帧 Phase ${data.kmaDiagnostics?.phase ?? '--'} / 事件 #${data.kmaDiagnostics?.eventId ?? '--'}，在线订阅终端 ${counts['kma-station'] ?? 0} 个。`,
+        titleClass: '',
+        title: `[核心] 韩国气象厅 PEWS 二进制实时流 (${(kma.status || 'init').toUpperCase()})`,
+        desc: `锚定 KMA-ST 官方时钟，最新帧 Phase ${data.kmaDiagnostics?.phase ?? '--'} / 事件 #${data.kmaDiagnostics?.eventId ?? '--'}，在线订阅终端 ${counts['kma-station'] ?? 0} 个。`,
         kvs: [
           ['时间基准', kma.clockSynced ? 'KMA-ST 已同步' : '未同步'],
           ['最新帧 UTC', kma.lastFrameUtc || '--'],
@@ -1334,13 +1447,13 @@
         json: kma
       });
 
-      // 2. Fairy Featured Card: SASMEX / SASNO Dual Engine
+      // 2. Core Card: SASMEX / SASNO Dual Engine
       cards.push({
         id: 'core-sasmex',
-        category: 'fairy',
+        category: 'core',
         isNew: true,
-        coverTheme: 'theme-sasmex',
-        badgeText: '◉ Fairy精选',
+        coverTheme: 'theme-sasmex medium',
+        badgeText: '实时监控',
         badgeClass: '',
         bigMetric: `${(sasmex.primaryTransport || 'FIRESTORE').toUpperCase()}`,
         miniTags: [
@@ -1350,10 +1463,10 @@
         ],
         avatarClass: 'av-sasmex',
         avatarText: 'MX',
-        author: 'SASMEX 墨西哥地震预警中心',
-        bangClass: 'orange',
-        titleClass: 'highlight-orange',
-        title: `[双源] SASNO Firestore & Sidesis 实时监测`,
+        author: 'SASMEX_双源监测器',
+        bangClass: '',
+        titleClass: 'blue-text',
+        title: `[双源] 墨西哥 SASMEX 实时预警与对照监测`,
         desc: `单轮询合并架构已消除 429 冲突。Firestore 去重 ${fs.duplicateContents ?? 0} 次；Socket.IO 累计接收 ${io.frames ?? 0} 帧（业务帧 ${io.business_frames ?? 0}）。`,
         kvs: [
           ['当前 APP 主源', sasmex.primaryTransport || 'firestore'],
@@ -1365,26 +1478,26 @@
         json: { sasmexHealth: sasmex, sidesisIo: io }
       });
 
-      // 3. Fairy Featured Card: WebSocket Multiplexer & Memory Perf
+      // 3. Core Card: WebSocket Multiplexer
       cards.push({
         id: 'core-ws-perf',
-        category: 'fairy',
-        isNew: false,
-        coverTheme: 'theme-fairy',
-        badgeText: '◉ Fairy精选',
-        badgeClass: 'purple',
+        category: 'core',
+        isNew: true,
+        coverTheme: 'theme-core tall',
+        badgeText: '◉ 核心精选',
+        badgeClass: '',
         bigMetric: `${data.totalClients ?? 0}<small>CLIENTS</small>`,
         miniTags: [
           `KMA: ${counts['kma-station'] ?? 0}`,
           `EEW: ${counts['kma-eew'] ?? 0}`,
           `SASMEX: ${counts['sasmex-eew'] ?? 0}`
         ],
-        avatarClass: 'av-fairy',
-        avatarText: 'RS',
-        author: 'Fairy 高并发广播内核_三号机',
-        bangClass: 'lime',
-        titleClass: '',
-        title: `[网关] Tokio 零阻塞广播与背压隔离矩阵`,
+        avatarClass: 'av-kma',
+        avatarText: 'WS',
+        author: 'Tokio_高并发广播网关',
+        bangClass: '',
+        titleClass: 'blue-text',
+        title: `[网关] 零阻塞广播与慢连接背压隔离！`,
         desc: `单帧 JSON 仅序列化一次，每客户端独立异步发送超时保护，彻底根除慢连接引发的 1011 Keepalive 超时断线。`,
         kvs: [
           ['网关启动时间', data.startedAtUtc || '--'],
@@ -1396,14 +1509,15 @@
         json: counts
       });
 
-      // 4. Live Commission Posts from Gateway
-      feed.forEach(post => {
+      // 4. Live Broadcast Posts
+      feed.forEach((post, idx) => {
         const isAlert = post.level === 'ALERT' || post.level === 'ERROR' || post.level === 'WARN';
+        const heightClass = idx % 3 === 0 ? 'tall' : (idx % 2 === 0 ? 'medium' : '');
         cards.push({
           id: 'post-' + post.id,
-          category: isAlert ? 'alert' : 'fairy',
+          category: isAlert ? 'alert' : 'core',
           isNew: post.id > (feed[0]?.id - 3),
-          coverTheme: isAlert ? 'theme-alert' : 'theme-fairy',
+          coverTheme: (isAlert ? 'theme-alert ' : 'theme-core ') + heightClass,
           badgeText: isAlert ? '紧急情报' : '实时播报',
           badgeClass: isAlert ? 'orange' : '',
           bigMetric: `#${post.id}<small>${post.level}</small>`,
@@ -1413,32 +1527,33 @@
           ],
           avatarClass: isAlert ? 'av-sasmex' : 'av-kma',
           avatarText: (post.channel || 'RQ').slice(0, 3),
-          author: `情报节点_${post.channel}`,
+          author: `节点_${post.channel}`,
           bangClass: isAlert ? 'orange' : '',
-          titleClass: isAlert ? 'highlight-orange' : 'highlight-blue',
+          titleClass: isAlert ? 'orange-text' : 'blue-text',
           title: post.title,
           desc: post.summary,
           kvs: [
-            ['情报编号', '#' + post.id],
+            ['记录编号', '#' + post.id],
             ['来源频道', post.channel],
-            ['等级', post.level],
+            ['级别', post.level],
             ['时间戳', post.timestamp_utc]
           ],
           json: post.payload
         });
       });
 
-      // 5. Upstream Proxy Nodes (11 Nginx reverse-proxied data sources)
+      // 5. Upstream Proxy Nodes
       (proxy.nodes || []).forEach((n, idx) => {
         const cfg = n.config || {};
         const ok = cfg.enabled && n.healthy;
+        const heightClass = idx % 4 === 3 ? 'tall' : (idx % 4 === 2 ? 'medium' : '');
         cards.push({
           id: 'proxy-' + cfg.id,
           category: 'proxy',
           isNew: !ok && cfg.enabled,
-          coverTheme: !cfg.enabled ? 'theme-fairy' : (ok ? 'theme-matrix' : 'theme-alert'),
-          badgeText: cfg.category || '代理节点',
-          badgeClass: !cfg.enabled ? 'purple' : (ok ? 'green' : 'orange'),
+          coverTheme: (!cfg.enabled ? 'theme-core ' : (ok ? 'theme-matrix ' : 'theme-alert ')) + heightClass,
+          badgeText: '数据源节点',
+          badgeClass: !cfg.enabled ? '' : (ok ? '' : 'orange'),
           bigMetric: `${n.last_latency_ms ?? '--'}<small>ms</small>`,
           miniTags: [
             !cfg.enabled ? 'PAUSED' : (ok ? `HTTP ${n.last_status_code || 200}` : 'FAULT'),
@@ -1447,12 +1562,12 @@
           avatarClass: 'av-proxy',
           avatarText: String(idx + 1).padStart(2, '0'),
           author: cfg.route || '/api/*',
-          bangClass: ok ? 'lime' : 'orange',
-          titleClass: ok ? '' : 'highlight-orange',
+          bangClass: ok ? '' : 'orange',
+          titleClass: ok ? 'blue-text' : 'orange-text',
           title: `[数据源] ${cfg.name}`,
           desc: ok
             ? `反代链路响应正常 (${n.last_latency_ms ?? '--'} ms)，上游地址 ${cfg.upstream_url}`
-            : `探测状态: ${n.last_error || (cfg.enabled ? '等待探测' : '已手动暂停')}`,
+            : `探测状态: ${n.last_error || (cfg.enabled ? '等待探测' : '已暂停探测')}`,
           kvs: [
             ['节点 ID', cfg.id],
             ['反代路由', cfg.route],
@@ -1480,10 +1595,10 @@
           ],
           avatarClass: 'av-sasmex',
           avatarText: 'ZIP',
-          author: 'Telegram 云盘归档队列',
+          author: '归档队列_Outbox',
           bangClass: 'orange',
-          titleClass: 'highlight-orange',
-          title: `[证据包] ${a.fileName}`,
+          titleClass: 'orange-text',
+          title: `[归档包] ${a.fileName}`,
           desc: `SHA-256: ${(a.sha256 || '').slice(0, 24)}... 已原子写入本地 outbox 等待校验上传。`,
           kvs: [
             ['文件名', a.fileName],
@@ -1499,9 +1614,11 @@
 
     function renderWaterfall(data) {
       const allCards = buildCards(data);
+      currentCardsMap = {};
+      allCards.forEach(c => { currentCardsMap[c.id] = c; });
+
       const alertCount = allCards.filter(c => c.category === 'alert').length;
-      const alertBadge = document.getElementById('badge-alert-new');
-      alertBadge.style.display = alertCount > 0 ? 'inline-block' : 'none';
+      document.getElementById('badge-alert-new').style.display = alertCount > 0 ? 'inline-block' : 'none';
 
       const filtered = allCards.filter(c => {
         if (currentFilter === 'all') return true;
@@ -1518,38 +1635,29 @@
 
       filtered.forEach((card, i) => {
         const colIdx = i % 4;
-        const isExpanded = expandedCardIds.has(card.id);
         const miniTagsHtml = (card.miniTags || []).map(t => `<span>${escapeHtml(t)}</span>`).join('');
-        const kvsHtml = (card.kvs || []).map(([k, v]) => `
-          <div class="detail-kv">
-            <span>${escapeHtml(k)}</span>
-            <span>${escapeHtml(v)}</span>
-          </div>
-        `).join('');
 
         colHtml[colIdx] += `
-          <article class="post-card ${isExpanded ? 'expanded' : ''}" onclick="toggleCardExpand('${escapeHtml(card.id)}', this)">
-            ${card.isNew ? '<span class="card-new">NEW!</span>' : ''}
-            <div class="card-cover ${escapeHtml(card.coverTheme)}">
-              <span class="cover-badge ${escapeHtml(card.badgeClass)}">${escapeHtml(card.badgeText)}</span>
-              <div class="cover-visual">
-                <div class="cover-big-metric">${card.bigMetric}</div>
-                <div class="cover-mini-tags">${miniTagsHtml}</div>
+          <article class="post-card" onclick="openCardModal('${escapeHtml(card.id)}')">
+            ${card.isNew ? '<span class="card-new-sticker">NEW!</span>' : ''}
+            <div class="card-inner-clip">
+              <div class="card-cover ${escapeHtml(card.coverTheme)}">
+                <span class="cover-pill-tag ${escapeHtml(card.badgeClass)}">${escapeHtml(card.badgeText)}</span>
+                <div class="cover-graphic-info">
+                  <div class="cover-metric-val">${card.bigMetric}</div>
+                  <div class="cover-sub-chips">${miniTagsHtml}</div>
+                </div>
               </div>
-            </div>
-            <div class="card-body">
-              <div class="author-row">
-                <div class="author-avatar ${escapeHtml(card.avatarClass)}">${escapeHtml(card.avatarText)}</div>
-                <div class="author-name">${escapeHtml(card.author)}</div>
-              </div>
-              <h3 class="post-title ${escapeHtml(card.titleClass)}">
-                <i class="bang-icon ${escapeHtml(card.bangClass)}">!</i>
-                <span>${escapeHtml(card.title)}</span>
-              </h3>
-              <p class="post-desc">${escapeHtml(card.desc)}</p>
-              <div class="post-detail">
-                ${kvsHtml}
-                <pre class="detail-json">${escapeHtml(JSON.stringify(card.json || {}, null, 2))}</pre>
+              <div class="card-body">
+                <div class="publisher-row">
+                  <div class="publisher-avatar ${escapeHtml(card.avatarClass)}">${escapeHtml(card.avatarText)}</div>
+                  <div class="publisher-name">${escapeHtml(card.author)}</div>
+                </div>
+                <h3 class="card-title ${escapeHtml(card.titleClass)}">
+                  <i class="bang-box ${escapeHtml(card.bangClass)}">!</i>
+                  <span>${escapeHtml(card.title)}</span>
+                </h3>
+                <p class="card-summary">${escapeHtml(card.desc)}</p>
               </div>
             </div>
           </article>
@@ -1562,23 +1670,54 @@
     }
 
     function updateAdminView(data) {
+      const loginGate = document.getElementById('admin-login-gate');
+      const consoleBox = document.getElementById('admin-console-content');
+
+      if (!data.isAdmin) {
+        loginGate.style.display = 'block';
+        consoleBox.style.display = 'none';
+        return;
+      }
+
+      loginGate.style.display = 'none';
+      consoleBox.style.display = 'block';
+
+      const nodes = data.proxyMatrix?.nodes || [];
+      document.getElementById('admin-proxy-table-body').innerHTML = nodes.map(n => {
+        const cfg = n.config || {};
+        const ok = cfg.enabled && n.healthy;
+        return `
+          <tr>
+            <td>${escapeHtml(cfg.id)}</td>
+            <td>${escapeHtml(cfg.name)}</td>
+            <td>${escapeHtml(cfg.route)}</td>
+            <td><span class="cover-pill-tag ${!cfg.enabled ? '' : (ok ? 'green' : 'orange')}">${!cfg.enabled ? 'PAUSED' : (ok ? 'HEALTHY' : 'FAULT')}</span></td>
+            <td>${n.last_latency_ms ?? '--'} ms</td>
+            <td>
+              <button class="pill-btn ${cfg.enabled ? 'dark' : ''}" style="padding:4px 14px; font-size:11px;"
+                onclick="toggleProxyNode('${escapeHtml(cfg.id)}', ${!cfg.enabled})">
+                ${cfg.enabled ? '暂停探测' : '启用探测'}
+              </button>
+            </td>
+          </tr>
+        `;
+      }).join('');
+
       const clients = data.clients || [];
       const tbody = document.getElementById('clients-table-body');
-      if (!data.isAdmin) {
-        tbody.innerHTML = '<tr><td colspan="6" style="color:var(--text-gray);">请先在上方输入管理员密钥并点击「验证并解锁主控台」</td></tr>';
-      } else if (clients.length === 0) {
+      if (clients.length === 0) {
         tbody.innerHTML = '<tr><td colspan="6" style="color:var(--text-gray);">当前暂无活跃的 WebSocket 客户端连接</td></tr>';
       } else {
         tbody.innerHTML = clients.map(c => `
           <tr>
             <td>#${c.id}</td>
-            <td><span class="cover-badge">${escapeHtml(c.channel)}</span></td>
+            <td><span class="cover-pill-tag">${escapeHtml(c.channel)}</span></td>
             <td>${escapeHtml(c.remote_addr)}</td>
             <td>${escapeHtml(c.connected_at_utc)}</td>
             <td>${c.messages_sent}</td>
             <td>
               <button class="pill-btn orange" style="padding:4px 14px; font-size:11px;" onclick="kickClient(${c.id})">
-                断开
+                断开连接
               </button>
             </td>
           </tr>
@@ -1649,6 +1788,12 @@
       showToast('全部上游节点探测已完成');
     }
 
+    async function toggleProxyNode(id, enabled) {
+      await adminPost('/interknot/api/admin/proxy-toggle', { id, enabled });
+      await refreshAll();
+      showToast(`节点 ${id} 已${enabled ? '启用' : '暂停'}`);
+    }
+
     async function addCustomProxyNode() {
       const id = document.getElementById('new-node-id').value.trim();
       const name = document.getElementById('new-node-name').value.trim();
@@ -1664,7 +1809,7 @@
         id, name, route: route || '/api/' + id, upstream_url, probe_url, category: category || 'CUSTOM', enabled: true, method: 'HEAD'
       });
       await refreshAll();
-      showToast('新数据源已加入监测瀑布流');
+      showToast('新数据源已加入监测矩阵');
     }
 
     async function kickClient(id) {
@@ -1675,12 +1820,12 @@
 
     async function sendTestCommission() {
       await adminPost('/interknot/api/admin/test-commission', {
-        title: '[巡检] Fairy 全链路通信广播正常',
-        summary: '主控台触发了一次实时推送卡片巡检，所有订阅通道工作正常。'
+        title: '[巡检] 网关全链路广播正常',
+        summary: '管理台触发了一次实时状态巡检，所有订阅通道工作正常。'
       });
       await refreshAll();
       switchMainView('feed');
-      showToast('测试推送卡已发布');
+      showToast('测试播报卡已发布');
     }
 
     function connectLiveStream() {
@@ -1688,6 +1833,10 @@
       const ws = new WebSocket(`${proto}//${location.host}/interknot/ws`);
       ws.onmessage = () => { refreshAll(); };
       ws.onclose = () => { setTimeout(connectLiveStream, 4000); };
+    }
+
+    if (location.pathname.endsWith('/admin') || location.hash === '#admin') {
+      switchMainView('admin');
     }
 
     refreshAll();
