@@ -1,6 +1,6 @@
 # RhythmQuake Rust 网关 (`rhythmquake_gateway`) 跨设备开发与部署全流程指南
 
-本指南适用于在任何新开发设备（Windows / macOS / Linux）上从 GitHub 拉取代码、本地开发预览、运行测试、推送仓库，以及通过 SSH 连接到生产服务器 (`64.90.20.78`) 拉取编译与部署上线的完整标准化流程。
+本指南适用于在任何新开发设备（Windows / macOS / Linux）上从 GitHub 拉取代码、本地开发预览、运行测试、推送仓库，以及通过 SSH 连接到生产服务器（`<YOUR_SERVER_IP>`）拉取编译与部署上线的完整标准化流程。
 
 ---
 
@@ -89,14 +89,14 @@ git push origin main
 
 ---
 
-## 四、 生产服务器 (`64.90.20.78`) 拉取、编译与部署流程
+## 四、 生产服务器（`<YOUR_SERVER_IP>`）拉取、编译与部署流程
 
 > **重要规范**：严禁从外部直接散传编译好的二进制覆盖服务器；统一在服务器端从 Git 仓库 `git pull` 拉取最新代码，并在服务器本地执行 `cargo test --release && cargo build --release` 编译后重启服务。
 
 ### 1. 服务器目录与服务架构速查
 | 项目 | 服务器路径 / 名称 | 说明 |
 | :--- | :--- | :--- |
-| **服务器地址** | `root@64.90.20.78` (端口 `22`) | 生产 Ubuntu 24.04 服务器 |
+| **服务器地址** | `root@<YOUR_SERVER_IP>` (端口 `<SSH_PORT>`) | 生产 Ubuntu 24.04 服务器（实际 IP 与凭据在部署时由用户提供，切勿提交到仓库） |
 | **Git 稀疏仓库目录** | `/opt/rhythmquake/repo` | 已配置 sparse-checkout 关联 GitHub `main` 分支 |
 | **生产运行目录** | `/opt/rhythmquake/rhythmquake-gateway` | 存放编译好的生产二进制 `rhythmquake_gateway` |
 | **环境变量与密钥配置** | `/etc/rhythmquake/kma-pews-relay.env` | 存放 `KMA_RELAY_HOST`、`KMA_RELAY_PORT`、`RQ_ADMIN_TOKEN` |
@@ -108,7 +108,7 @@ git push origin main
 ### 2. 登录服务器执行一键更新与部署
 通过 SSH 登录服务器：
 ```bash
-ssh root@64.90.20.78 -p 22
+ssh root@<YOUR_SERVER_IP> -p <SSH_PORT>
 ```
 
 在服务器上依次执行以下标准化更新脚本（如仓库为私有，将 `<GITHUB_PAT>` 替换为您的 GitHub Personal Access Token）：
