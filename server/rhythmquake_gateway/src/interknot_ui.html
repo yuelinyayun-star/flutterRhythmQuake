@@ -993,15 +993,18 @@
             <span class="new-sticker">NEW!</span>
             <span>全部</span>
           </button>
-          <button class="sub-tab" data-filter="core" onclick="setFilter('core', this)">
-            <span>核心精选</span>
+          <button class="sub-tab" data-filter="overview" onclick="setFilter('overview', this)">
+            <span>综合数据</span>
           </button>
-          <button class="sub-tab" data-filter="proxy" onclick="setFilter('proxy', this)">
-            <span>数据源矩阵</span>
+          <button class="sub-tab" data-filter="api" onclick="setFilter('api', this)">
+            <span>API 网关</span>
           </button>
-          <button class="sub-tab" data-filter="alert" onclick="setFilter('alert', this)">
+          <button class="sub-tab" data-filter="source" onclick="setFilter('source', this)">
+            <span>数据源</span>
+          </button>
+          <button class="sub-tab" data-filter="feed" onclick="setFilter('feed', this)">
             <span class="new-sticker" id="badge-alert-new" style="display:none;">NEW!</span>
-            <span>播报与归档</span>
+            <span>最新动态</span>
           </button>
         </div>
       </div>
@@ -1412,79 +1415,106 @@
       const io = data.sidesisIo || {};
       const cap = kma.sasmexCap || {};
       const proxy = data.proxyMatrix || {};
+      const nodes = proxy.nodes || [];
       const counts = data.channelCounts || {};
       const feed = data.commissionFeed || [];
       const archives = data.recentArchives || [];
 
-      // 1. Core Card: KMA PEWS Engine
+      const healthyCount = proxy.healthy ?? 0;
+      const enabledCount = proxy.enabled ?? 0;
+      const totalSavedArchives =
+        (kma.anomalyArchive?.savedSinceStart ?? 0) +
+        (kma.sasmexArchive?.savedSinceStart ?? 0) +
+        (data.compareArchive?.savedSinceStart ?? 0);
+      const totalQueuedArchives =
+        (kma.anomalyArchive?.queued ?? 0) +
+        (kma.sasmexArchive?.queued ?? 0) +
+        (data.compareArchive?.queued ?? 0);
+
+      // =====================================================================
+      // SECTION 1: 综合数据 (Overview & Aggregate Metrics - First 4 Cards)
+      // =====================================================================
       cards.push({
-        id: 'core-kma',
-        category: 'core',
-        isNew: kma.status === 'ok',
-        coverTheme: 'theme-kma',
-        badgeText: '◉ 核心精选',
+        id: 'overview-system',
+        category: 'overview',
+        isNew: true,
+        coverTheme: 'theme-core',
+        badgeText: '◉ 综合数据',
+        badgeClass: '',
+        bigMetric: `${healthyCount}/${enabledCount}<small>HEALTHY</small>`,
+        miniTags: [
+          `运行: ${formatUptime(data.uptimeSeconds ?? 0)}`,
+          `KMA: ${(kma.status || 'init').toUpperCase()}`,
+          `SASMEX: ${(sasmex.status || 'init').toUpperCase()}`
+        ],
+        avatarClass: 'av-core',
+        avatarText: 'ALL',
+        author: '网关全局健康总览',
+        bangClass: '',
+        titleClass: 'blue-text',
+        title: `[综合] 核心中继与全网探针运行总览`,
+        desc: `网关已连续运行 ${formatUptime(data.uptimeSeconds ?? 0)}，${healthyCount}/${enabledCount} 个上游节点响应正常，KMA ${kma.stationCount ?? 0} 个测站实时在线。`,
+        kvs: [
+          ['网关启动时间', data.startedAtUtc || '--'],
+          ['连续运行时长', formatUptime(data.uptimeSeconds ?? 0)],
+          ['KMA 引擎状态', kma.status || '--'],
+          ['SASMEX 引擎状态', sasmex.status || '--'],
+          ['反代探针健康率', `${healthyCount} / ${enabledCount} (总计 ${proxy.total ?? 0})`]
+        ],
+        json: {
+          startedAtUtc: data.startedAtUtc,
+          uptimeSeconds: data.uptimeSeconds,
+          kmaStatus: kma.status,
+          sasmexStatus: sasmex.status,
+          proxyHealthy: healthyCount,
+          proxyEnabled: enabledCount
+        }
+      });
+
+      cards.push({
+        id: 'overview-throughput',
+        category: 'overview',
+        isNew: true,
+        coverTheme: 'theme-kma medium',
+        badgeText: '◉ 综合数据',
         badgeClass: '',
         bigMetric: `${(kma.acceptedFrames ?? 0).toLocaleString()}<small>FRAMES</small>`,
         miniTags: [
-          `ST RTT: ${kma.clockRoundTripMs ?? '--'} ms`,
-          `帧龄: ${kma.lastFrameAgeSeconds ?? '--'} s`,
-          `${kma.stationCount ?? 0} 测站在线`
+          `KMA RTT: ${kma.clockRoundTripMs ?? '--'} ms`,
+          `FS 更新: ${fs.acceptedUpdates ?? 0}`,
+          `IO 帧数: ${io.frames ?? 0}`
         ],
-        avatarClass: 'av-core',
-        avatarText: 'KMA',
-        author: 'KMA_PEWS_中继节点',
-        bangClass: '',
-        titleClass: '',
-        title: `[核心] 韩国气象厅 PEWS 二进制实时流 (${(kma.status || 'init').toUpperCase()})`,
-        desc: `锚定 KMA-ST 官方时钟，最新帧 Phase ${data.kmaDiagnostics?.phase ?? '--'} / 事件 #${data.kmaDiagnostics?.eventId ?? '--'}，在线订阅终端 ${counts['kma-station'] ?? 0} 个。`,
-        kvs: [
-          ['时间基准', kma.clockSynced ? 'KMA-ST 已同步' : '未同步'],
-          ['最新帧 UTC', kma.lastFrameUtc || '--'],
-          ['官方 HTTP 状态', String(kma.lastOfficialHttpStatus ?? '--')],
-          ['帧 MD5', data.kmaMd5 || '--'],
-          ['异常归档累计', `${kma.anomalyArchive?.savedSinceStart ?? 0} 份 (失败 ${kma.anomalyArchive?.failedSinceStart ?? 0})`]
-        ],
-        json: kma
-      });
-
-      // 2. Core Card: SASMEX / SASNO Dual Engine
-      cards.push({
-        id: 'core-sasmex',
-        category: 'core',
-        isNew: true,
-        coverTheme: 'theme-sasmex medium',
-        badgeText: '实时监控',
-        badgeClass: '',
-        bigMetric: `${(sasmex.primaryTransport || 'FIRESTORE').toUpperCase()}`,
-        miniTags: [
-          `FS HTTP: ${fs.httpStatus ?? '--'}`,
-          `轮询龄: ${fs.lastPollAgeSeconds ?? '--'} s`,
-          `IO: ${io.connected ? 'ONLINE' : 'WAIT'}`
-        ],
-        avatarClass: 'av-sasmex',
-        avatarText: 'MX',
-        author: 'SASMEX_双源监测器',
+        avatarClass: 'av-kma',
+        avatarText: 'FPS',
+        author: '实时吞吐与时钟基准统计',
         bangClass: '',
         titleClass: 'blue-text',
-        title: `[双源] 墨西哥 SASMEX 实时预警与对照监测`,
-        desc: `单轮询合并架构已消除 429 冲突。Firestore 去重 ${fs.duplicateContents ?? 0} 次；Socket.IO 累计接收 ${io.frames ?? 0} 帧（业务帧 ${io.business_frames ?? 0}）。`,
+        title: `[综合] 实时帧吞吐量与远端时钟同步统计`,
+        desc: `累计接收并校验 KMA 测站帧 ${(kma.acceptedFrames ?? 0).toLocaleString()} 帧（最新帧龄 ${kma.lastFrameAgeSeconds ?? '--'}s），Sidesis 累计接收 ${io.frames ?? 0} 帧。`,
         kvs: [
-          ['当前 APP 主源', sasmex.primaryTransport || 'firestore'],
-          ['最新观测事件 ID', fs.latestObservedEventId || cap.latestEventId || '--'],
-          ['Firestore 退避周期', `${fs.retryDelaySeconds ?? 5} s`],
-          ['CAP 正式警报索引', `${cap.alertIndexCount ?? 0} 条 (${cap.status || '--'})`],
-          ['归档包 (主源 / 对照)', `${kma.sasmexArchive?.savedSinceStart ?? 0} / ${data.compareArchive?.savedSinceStart ?? 0}`]
+          ['KMA 累计有效帧', String(kma.acceptedFrames ?? 0)],
+          ['KMA-ST 往返延迟', `${kma.clockRoundTripMs ?? '--'} ms`],
+          ['KMA 最新帧龄', `${kma.lastFrameAgeSeconds ?? '--'} s`],
+          ['Firestore 累计更新', `${fs.acceptedUpdates ?? 0} 次 (去重 ${fs.duplicateContents ?? 0})`],
+          ['Socket.IO 累计帧', `${io.frames ?? 0} 帧 (业务帧 ${io.business_frames ?? 0})`]
         ],
-        json: { sasmexHealth: sasmex, sidesisIo: io }
+        json: {
+          kmaAcceptedFrames: kma.acceptedFrames,
+          kmaClockRoundTripMs: kma.clockRoundTripMs,
+          kmaLastFrameAgeSeconds: kma.lastFrameAgeSeconds,
+          firestoreAcceptedUpdates: fs.acceptedUpdates,
+          firestoreDuplicates: fs.duplicateContents,
+          socketIoFrames: io.frames,
+          socketIoBusinessFrames: io.business_frames
+        }
       });
 
-      // 3. Core Card: WebSocket Multiplexer
       cards.push({
-        id: 'core-ws-perf',
-        category: 'core',
-        isNew: true,
+        id: 'overview-ws-clients',
+        category: 'overview',
+        isNew: (data.totalClients ?? 0) > 0,
         coverTheme: 'theme-core tall',
-        badgeText: '◉ 核心精选',
+        badgeText: '◉ 综合数据',
         badgeClass: '',
         bigMetric: `${data.totalClients ?? 0}<small>CLIENTS</small>`,
         miniTags: [
@@ -1494,70 +1524,175 @@
         ],
         avatarClass: 'av-kma',
         avatarText: 'WS',
-        author: 'Tokio_高并发广播网关',
+        author: 'Tokio_高并发广播矩阵',
         bangClass: '',
         titleClass: 'blue-text',
-        title: `[网关] 零阻塞广播与慢连接背压隔离！`,
-        desc: `单帧 JSON 仅序列化一次，每客户端独立异步发送超时保护，彻底根除慢连接引发的 1011 Keepalive 超时断线。`,
+        title: `[综合] 活跃 WebSocket 订阅终端与频道分布`,
+        desc: `当前共有 ${data.totalClients ?? 0} 个实时订阅连接在线。采用单次序列化广播与每客户端独立背压队列，零阻塞分发。`,
         kvs: [
-          ['网关启动时间', data.startedAtUtc || '--'],
-          ['连续运行时长', formatUptime(data.uptimeSeconds ?? 0)],
-          ['KMA 测站频道连接', String(counts['kma-station'] ?? 0)],
-          ['KMA 速报频道连接', String(counts['kma-eew'] ?? 0)],
-          ['SASMEX 频道连接', String(counts['sasmex-eew'] ?? 0)]
+          ['在线连接总数', String(data.totalClients ?? 0)],
+          ['/kma-station 频道', `${counts['kma-station'] ?? 0} 个客户端`],
+          ['/kma-eew 频道', `${counts['kma-eew'] ?? 0} 个客户端`],
+          ['/sasmex-eew 频道', `${counts['sasmex-eew'] ?? 0} 个客户端`]
         ],
         json: counts
       });
 
-      // 4. Live Broadcast Posts
-      feed.forEach((post, idx) => {
-        const isAlert = post.level === 'ALERT' || post.level === 'ERROR' || post.level === 'WARN';
-        const heightClass = idx % 3 === 0 ? 'tall' : (idx % 2 === 0 ? 'medium' : '');
-        cards.push({
-          id: 'post-' + post.id,
-          category: isAlert ? 'alert' : 'core',
-          isNew: post.id > (feed[0]?.id - 3),
-          coverTheme: (isAlert ? 'theme-alert ' : 'theme-core ') + heightClass,
-          badgeText: isAlert ? '紧急情报' : '实时播报',
-          badgeClass: isAlert ? 'orange' : '',
-          bigMetric: `#${post.id}<small>${post.level}</small>`,
-          miniTags: [
-            post.channel,
-            (post.timestamp_utc || '').slice(11, 19) + ' UTC'
-          ],
-          avatarClass: isAlert ? 'av-sasmex' : 'av-kma',
-          avatarText: (post.channel || 'RQ').slice(0, 3),
-          author: `节点_${post.channel}`,
-          bangClass: isAlert ? 'orange' : '',
-          titleClass: isAlert ? 'orange-text' : 'blue-text',
-          title: post.title,
-          desc: post.summary,
-          kvs: [
-            ['记录编号', '#' + post.id],
-            ['来源频道', post.channel],
-            ['级别', post.level],
-            ['时间戳', post.timestamp_utc]
-          ],
-          json: post.payload
-        });
+      cards.push({
+        id: 'overview-archive-vault',
+        category: 'overview',
+        isNew: totalSavedArchives > 0,
+        coverTheme: 'theme-sasmex',
+        badgeText: '◉ 综合数据',
+        badgeClass: '',
+        bigMetric: `${totalSavedArchives}<small>ARCHIVES</small>`,
+        miniTags: [
+          `KMA 异常: ${kma.anomalyArchive?.savedSinceStart ?? 0}`,
+          `SASMEX: ${kma.sasmexArchive?.savedSinceStart ?? 0}`,
+          `对照包: ${data.compareArchive?.savedSinceStart ?? 0}`
+        ],
+        avatarClass: 'av-sasmex',
+        avatarText: 'ZIP',
+        author: '原文证据包与归档汇总',
+        bangClass: '',
+        titleClass: 'blue-text',
+        title: `[综合] 原文 ZIP 证据归档与云盘待传状态`,
+        desc: `本次运行已生成 ${totalSavedArchives} 份 ZIP 证据归档包（当前待写入队列 ${totalQueuedArchives}），后台独立线程原子写盘。`,
+        kvs: [
+          ['KMA 异常归档累计', `${kma.anomalyArchive?.savedSinceStart ?? 0} 份 (失败 ${kma.anomalyArchive?.failedSinceStart ?? 0})`],
+          ['SASMEX 主源归档累计', `${kma.sasmexArchive?.savedSinceStart ?? 0} 份 (失败 ${kma.sasmexArchive?.failedSinceStart ?? 0})`],
+          ['SASMEX 双连接对照累计', `${data.compareArchive?.savedSinceStart ?? 0} 份 (失败 ${data.compareArchive?.failedSinceStart ?? 0})`],
+          ['当前写盘队列长度', String(totalQueuedArchives)]
+        ],
+        json: {
+          kmaAnomalyArchive: kma.anomalyArchive,
+          sasmexArchive: kma.sasmexArchive,
+          compareArchive: data.compareArchive
+        }
       });
 
-      // 5. Upstream Proxy Nodes
-      (proxy.nodes || []).forEach((n, idx) => {
+      // =====================================================================
+      // SECTION 2: API 网关服务 (Gateway API Endpoints & Auth Gateways)
+      // =====================================================================
+      cards.push({
+        id: 'api-kma-station',
+        category: 'api',
+        isNew: kma.status === 'ok',
+        coverTheme: 'theme-kma',
+        badgeText: 'API 网关',
+        badgeClass: '',
+        bigMetric: `${kma.stationCount ?? 0}<small>STATIONS</small>`,
+        miniTags: [
+          `WS: /kma-station`,
+          `HTTP: ${kma.lastOfficialHttpStatus ?? '--'}`,
+          `Phase ${data.kmaDiagnostics?.phase ?? '--'}`
+        ],
+        avatarClass: 'av-core',
+        avatarText: 'API',
+        author: 'wss://ws.yuelinrhythm.top/kma-station',
+        bangClass: '',
+        titleClass: 'blue-text',
+        title: `[API] KMA PEWS 实时测站流 & 二进制速报 (/kma-eew)`,
+        desc: `提供韩国气象厅 265 测站实时 MMI 强度流与原始二进制速报帧透传，帧 MD5: ${(data.kmaMd5 || '--').slice(0, 16)}...`,
+        kvs: [
+          ['测站 WebSocket', '/kma-station (兼容 /ws)'],
+          ['速报 WebSocket', '/kma-eew (pews_binary 原始帧)'],
+          ['健康检查与快照', '/health & /snapshot'],
+          ['当前事件编号', `#${data.kmaDiagnostics?.eventId ?? '--'} (Phase ${data.kmaDiagnostics?.phase ?? '--'})`],
+          ['最新帧 UTC 时间', kma.lastFrameUtc || '--'],
+          ['完整帧 MD5', data.kmaMd5 || '--']
+        ],
+        json: kma
+      });
+
+      cards.push({
+        id: 'api-sasmex-eew',
+        category: 'api',
+        isNew: sasmex.status === 'ok',
+        coverTheme: 'theme-sasmex medium',
+        badgeText: 'API 网关',
+        badgeClass: '',
+        bigMetric: `${(sasmex.primaryTransport || 'FIRESTORE').toUpperCase()}`,
+        miniTags: [
+          `WS: /sasmex-eew`,
+          `FS HTTP: ${fs.httpStatus ?? '--'}`,
+          `CAP: ${cap.alertIndexCount ?? 0} 条`
+        ],
+        avatarClass: 'av-sasmex',
+        avatarText: 'API',
+        author: 'wss://ws.yuelinrhythm.top/sasmex-eew',
+        bangClass: '',
+        titleClass: 'blue-text',
+        title: `[API] SASMEX 墨西哥地震预警实时通道 (/sasmex-eew)`,
+        desc: `当前主推送源为 ${sasmex.primaryTransport || 'firestore'}（轮询龄 ${fs.lastPollAgeSeconds ?? '--'}s），同时后台保持 Sidesis Socket.IO 与 CAP 双源对照。`,
+        kvs: [
+          ['预警 WebSocket', '/sasmex-eew'],
+          ['健康检查与快照', '/sasmex/health & /sasmex/snapshot'],
+          ['当前主源协议', sasmex.primaryTransport || 'firestore'],
+          ['最新观测事件 ID', fs.latestObservedEventId || cap.latestEventId || '--'],
+          ['Sidesis 连接状态', io.connected ? `已连接 (重连 ${io.attempts ?? 1} 次)` : '未连接']
+        ],
+        json: { sasmexHealth: sasmex, sidesisIo: io }
+      });
+
+      // Auth & Core API gateways from proxy nodes (e.g. Jian Auth, WAuth Gateway)
+      const apiProxyNodes = nodes.filter(n => (n.config?.category || '').includes('AUTH'));
+      const dataSourceNodes = nodes.filter(n => !(n.config?.category || '').includes('AUTH'));
+
+      apiProxyNodes.forEach((n, idx) => {
         const cfg = n.config || {};
         const ok = cfg.enabled && n.healthy;
-        const heightClass = idx % 4 === 3 ? 'tall' : (idx % 4 === 2 ? 'medium' : '');
         cards.push({
-          id: 'proxy-' + cfg.id,
-          category: 'proxy',
+          id: 'api-node-' + cfg.id,
+          category: 'api',
           isNew: !ok && cfg.enabled,
-          coverTheme: (!cfg.enabled ? 'theme-core ' : (ok ? 'theme-matrix ' : 'theme-alert ')) + heightClass,
-          badgeText: '数据源节点',
+          coverTheme: !cfg.enabled ? 'theme-core' : (ok ? 'theme-core' : 'theme-alert'),
+          badgeText: 'API 网关',
           badgeClass: !cfg.enabled ? '' : (ok ? '' : 'orange'),
           bigMetric: `${n.last_latency_ms ?? '--'}<small>ms</small>`,
           miniTags: [
+            cfg.route || '/api/*',
+            !cfg.enabled ? 'PAUSED' : (ok ? `HTTP ${n.last_status_code || 200}` : 'FAULT')
+          ],
+          avatarClass: 'av-kma',
+          avatarText: 'AUTH',
+          author: cfg.route || '/api/*',
+          bangClass: ok ? '' : 'orange',
+          titleClass: ok ? 'blue-text' : 'orange-text',
+          title: `[API] ${cfg.name}`,
+          desc: ok
+            ? `鉴权与核心 API 网关响应正常 (${n.last_latency_ms ?? '--'} ms)，上游服务 ${cfg.upstream_url}`
+            : `探测异常: ${n.last_error || (cfg.enabled ? '等待探测' : '已暂停探测')}`,
+          kvs: [
+            ['API 节点 ID', cfg.id],
+            ['网关路由', cfg.route],
+            ['上游端点', cfg.upstream_url],
+            ['最近 HTTP 状态码', String(n.last_status_code ?? '--')],
+            ['探测成功率', `${n.total_success} / ${n.total_checks}`]
+          ],
+          json: n
+        });
+      });
+
+      // =====================================================================
+      // SECTION 3: 数据源 (Upstream Seismic & Meteorological Data Sources)
+      // =====================================================================
+      dataSourceNodes.forEach((n, idx) => {
+        const cfg = n.config || {};
+        const ok = cfg.enabled && n.healthy;
+        const heightClass = idx % 3 === 1 ? 'medium' : (idx % 3 === 2 ? 'tall' : '');
+        cards.push({
+          id: 'source-' + cfg.id,
+          category: 'source',
+          isNew: !ok && cfg.enabled,
+          coverTheme: (!cfg.enabled ? 'theme-core ' : (ok ? 'theme-matrix ' : 'theme-alert ')) + heightClass,
+          badgeText: '数据源',
+          badgeClass: !cfg.enabled ? '' : (ok ? '' : 'orange'),
+          bigMetric: `${n.last_latency_ms ?? '--'}<small>ms</small>`,
+          miniTags: [
+            cfg.category || 'DATA SOURCE',
             !cfg.enabled ? 'PAUSED' : (ok ? `HTTP ${n.last_status_code || 200}` : 'FAULT'),
-            `成功率 ${n.total_success}/${n.total_checks}`
+            `成功 ${n.total_success}/${n.total_checks}`
           ],
           avatarClass: 'av-proxy',
           avatarText: String(idx + 1).padStart(2, '0'),
@@ -1566,10 +1701,11 @@
           titleClass: ok ? 'blue-text' : 'orange-text',
           title: `[数据源] ${cfg.name}`,
           desc: ok
-            ? `反代链路响应正常 (${n.last_latency_ms ?? '--'} ms)，上游地址 ${cfg.upstream_url}`
+            ? `数据源连通正常 (${n.last_latency_ms ?? '--'} ms)，上游地址 ${cfg.upstream_url}`
             : `探测状态: ${n.last_error || (cfg.enabled ? '等待探测' : '已暂停探测')}`,
           kvs: [
-            ['节点 ID', cfg.id],
+            ['数据源 ID', cfg.id],
+            ['分类', cfg.category],
             ['反代路由', cfg.route],
             ['上游地址', cfg.upstream_url],
             ['最近状态码', String(n.last_status_code ?? '--')],
@@ -1579,14 +1715,47 @@
         });
       });
 
-      // 6. Local Archive Evidence Packages
-      archives.forEach((a, idx) => {
+      // =====================================================================
+      // SECTION 4: 最新动态 (Recent Broadcast Events & Evidence Archives)
+      // =====================================================================
+      feed.slice(0, 8).forEach((post, idx) => {
+        const isAlert = post.level === 'ALERT' || post.level === 'ERROR' || post.level === 'WARN';
         cards.push({
-          id: 'arch-' + idx + '-' + a.fileName,
-          category: 'alert',
+          id: 'feed-post-' + post.id,
+          category: 'feed',
+          isNew: idx < 2,
+          coverTheme: isAlert ? 'theme-alert' : 'theme-core',
+          badgeText: isAlert ? '告警动态' : '最新动态',
+          badgeClass: isAlert ? 'orange' : '',
+          bigMetric: `#${post.id}<small>${post.level}</small>`,
+          miniTags: [
+            post.channel,
+            (post.timestamp_utc || '').slice(11, 19) + ' UTC'
+          ],
+          avatarClass: isAlert ? 'av-sasmex' : 'av-kma',
+          avatarText: (post.channel || 'RQ').slice(0, 3),
+          author: `动态_${post.channel}`,
+          bangClass: isAlert ? 'orange' : '',
+          titleClass: isAlert ? 'orange-text' : 'blue-text',
+          title: post.title,
+          desc: post.summary,
+          kvs: [
+            ['动态编号', '#' + post.id],
+            ['来源模块', post.channel],
+            ['事件级别', post.level],
+            ['发生时间', post.timestamp_utc]
+          ],
+          json: post.payload
+        });
+      });
+
+      archives.slice(0, 6).forEach((a, idx) => {
+        cards.push({
+          id: 'feed-arch-' + idx + '-' + a.fileName,
+          category: 'feed',
           isNew: idx === 0,
           coverTheme: 'theme-sasmex',
-          badgeText: '证据归档包',
+          badgeText: '归档动态',
           badgeClass: 'orange',
           bigMetric: `${(a.sizeBytes / 1024).toFixed(1)}<small>KiB</small>`,
           miniTags: [
@@ -1598,8 +1767,8 @@
           author: '归档队列_Outbox',
           bangClass: 'orange',
           titleClass: 'orange-text',
-          title: `[归档包] ${a.fileName}`,
-          desc: `SHA-256: ${(a.sha256 || '').slice(0, 24)}... 已原子写入本地 outbox 等待校验上传。`,
+          title: `[归档动态] ${a.fileName}`,
+          desc: `SHA-256: ${(a.sha256 || '').slice(0, 24)}... 已写入本地 outbox 等待校验上传。`,
           kvs: [
             ['文件名', a.fileName],
             ['字节大小', `${a.sizeBytes} Bytes`],
@@ -1617,8 +1786,8 @@
       currentCardsMap = {};
       allCards.forEach(c => { currentCardsMap[c.id] = c; });
 
-      const alertCount = allCards.filter(c => c.category === 'alert').length;
-      document.getElementById('badge-alert-new').style.display = alertCount > 0 ? 'inline-block' : 'none';
+      const feedCount = allCards.filter(c => c.category === 'feed').length;
+      document.getElementById('badge-alert-new').style.display = feedCount > 0 ? 'inline-block' : 'none';
 
       const filtered = allCards.filter(c => {
         if (currentFilter === 'all') return true;
