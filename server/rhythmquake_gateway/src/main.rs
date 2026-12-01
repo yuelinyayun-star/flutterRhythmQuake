@@ -722,6 +722,7 @@ async fn handle_interknot_status(
         .lock()
         .unwrap()
         .iter()
+        .filter(|post| is_admin || post.channel != "KMA-ANOMALY")
         .cloned()
         .map(|mut post| {
             if !is_admin {
@@ -731,9 +732,38 @@ async fn handle_interknot_status(
         })
         .collect();
 
-    let mut recent_archives = state.anomaly_archive.recent_summaries();
-    recent_archives.extend(state.sasmex_archive.recent_summaries());
-    recent_archives.extend(state.compare_archive.recent_summaries());
+    let recent_archives = if is_admin {
+        let mut list = state.anomaly_archive.recent_summaries();
+        list.extend(state.sasmex_archive.recent_summaries());
+        list.extend(state.compare_archive.recent_summaries());
+        list
+    } else {
+        Vec::new()
+    };
+
+    let public_kma_health = if is_admin {
+        kma_health
+    } else {
+        json!({
+            "status": kma_health.get("status").cloned().unwrap_or(Value::Null),
+            "clockSynced": kma_health.get("clockSynced").cloned().unwrap_or(Value::Null),
+            "clockRoundTripMs": kma_health.get("clockRoundTripMs").cloned().unwrap_or(Value::Null),
+            "lastFrameAgeSeconds": kma_health.get("lastFrameAgeSeconds").cloned().unwrap_or(Value::Null),
+            "stationCount": kma_health.get("stationCount").cloned().unwrap_or(Value::Null),
+            "acceptedFrames": kma_health.get("acceptedFrames").cloned().unwrap_or(Value::Null),
+            "lastOfficialHttpStatus": kma_health.get("lastOfficialHttpStatus").cloned().unwrap_or(Value::Null),
+        })
+    };
+
+    let public_sasmex_health = if is_admin {
+        sasmex_health
+    } else {
+        json!({
+            "status": sasmex_health.get("status").cloned().unwrap_or(Value::Null),
+            "healthy": sasmex_health.get("healthy").cloned().unwrap_or(Value::Null),
+            "lastPollAgeSeconds": sasmex_health.get("lastPollAgeSeconds").cloned().unwrap_or(Value::Null),
+        })
+    };
 
     let runtime_cfg = if is_admin {
         let mut cfg = state.config.read().unwrap().clone();
@@ -749,13 +779,13 @@ async fn handle_interknot_status(
             "startedAtUtc": state.started_at.to_rfc3339(),
             "uptimeSeconds": state.started_instant.elapsed().as_secs(),
             "isAdmin": is_admin,
-            "kmaHealth": kma_health,
-            "kmaMd5": kma_md5,
-            "kmaDiagnostics": kma_diag,
-            "sasmexHealth": sasmex_health,
-            "sidesisIo": io_stat,
-            "sasnoFirestore": fs_stat,
-            "compareArchive": state.compare_archive.status(),
+            "kmaHealth": public_kma_health,
+            "kmaMd5": if is_admin { json!(kma_md5) } else { Value::Null },
+            "kmaDiagnostics": if is_admin { kma_diag } else { Value::Null },
+            "sasmexHealth": public_sasmex_health,
+            "sidesisIo": if is_admin { io_stat } else { Value::Null },
+            "sasnoFirestore": if is_admin { fs_stat } else { Value::Null },
+            "compareArchive": if is_admin { state.compare_archive.status() } else { Value::Null },
             "proxyMatrix": state.proxy_monitor.summary_json(is_admin),
             "totalClients": client_list.len(),
             "channelCounts": channel_counts,
@@ -928,6 +958,12 @@ async fn handle_admin_proxy_add(
         return admin_json_resp(
             StatusCode::BAD_REQUEST,
             json!({ "error": "invalid node name" }),
+        );
+    }
+    if body.kind != "api" && body.kind != "relay_source" {
+        return admin_json_resp(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "invalid node kind (allowed: api, relay_source)" }),
         );
     }
     if let Err(err) = validate_custom_probe_url(&body.probe_url) {
@@ -1439,7 +1475,7 @@ mod tests {
             .unwrap();
         assert_eq!(opt_resp.status().as_u16(), 204);
 
-        // 6. Anonymous /interknot/api/status redacts probe_url & commission payload
+        // 6. Anonymous /interknot/api/status hides relay_source nodes & internal sources, only shows API nodes & redacted feed
         let anon_status: Value = client
             .get(format!("http://{}/interknot/api/status", addr))
             .send()
@@ -1449,10 +1485,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(anon_status["isAdmin"], false);
-        assert_eq!(
-            anon_status["proxyMatrix"]["nodes"][0]["config"]["probe_url"],
-            "***REDACTED***"
-        );
+        let anon_nodes = anon_status["proxyMatrix"]["nodes"].as_array().unwrap();
+        assert!(!anon_nodes.is_empty());
+        assert!(anon_nodes.iter().all(|n| n["config"]["kind"] == "api"));
+        assert_eq!(anon_nodes[0]["config"]["probe_url"], "***REDACTED***");
+        assert_eq!(anon_nodes[0]["config"]["upstream_url"], "***REDACTED***");
+        assert!(anon_status["sidesisIo"].is_null());
+        assert!(anon_status["sasnoFirestore"].is_null());
+        assert!(anon_status["proxyMatrix"]["sourceSummary"].is_null());
         assert!(anon_status["commissionFeed"][0]["payload"].is_null());
 
         // 7. Admin proxy-add blocks loopback/private SSRF URLs

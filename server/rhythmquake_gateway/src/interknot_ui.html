@@ -999,8 +999,8 @@
           <button class="sub-tab" data-filter="api" onclick="setFilter('api', this)">
             <span>API 网关</span>
           </button>
-          <button class="sub-tab" data-filter="source" onclick="setFilter('source', this)">
-            <span>数据源</span>
+          <button class="sub-tab" id="sub-tab-source" data-filter="source" style="display:none;" onclick="setFilter('source', this)">
+            <span>中转数据源</span>
           </button>
           <button class="sub-tab" data-filter="feed" onclick="setFilter('feed', this)">
             <span class="new-sticker" id="badge-alert-new" style="display:none;">NEW!</span>
@@ -1166,6 +1166,13 @@
                   <input type="text" id="new-node-route" class="pill-input" placeholder="如: /api/cwa/*" />
                 </div>
                 <div class="field">
+                  <label>节点类型 (API / 中转数据源)</label>
+                  <select id="new-node-kind" class="pill-select">
+                    <option value="relay_source">中转数据源 (仅登录后可见)</option>
+                    <option value="api">API 网关 (公开可见状态)</option>
+                  </select>
+                </div>
+                <div class="field">
                   <label>分类标签</label>
                   <input type="text" id="new-node-cat" class="pill-input" value="SEISMIC / CUSTOM" />
                 </div>
@@ -1198,6 +1205,7 @@
               <thead>
                 <tr>
                   <th>节点 ID</th>
+                  <th>类型</th>
                   <th>名称</th>
                   <th>路由</th>
                   <th>当前状态</th>
@@ -1362,7 +1370,15 @@
       localStorage.removeItem('rq_gateway_admin_token');
       document.getElementById('admin-token-input').value = '';
       configInitialized = false;
-      refreshAll();
+      document.getElementById('admin-proxy-table-body').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('.js-proxy-toggle');
+      if (!btn) return;
+      const nodeId = btn.dataset.nodeId;
+      const nextEnabled = btn.dataset.nextEnabled === 'true';
+      if (nodeId) toggleProxyNode(nodeId, nextEnabled);
+    });
+
+    refreshAll();
       showToast('已退出管理登录');
     }
 
@@ -1388,10 +1404,22 @@
       const proxy = data.proxyMatrix || {};
       const healthy = kma.status === 'ok' && sasmex.status === 'ok';
 
+      const apiSummary = proxy.apiSummary || proxy;
       document.getElementById('core-health-dot').className = 'dot' + (healthy ? '' : ' warn');
       document.getElementById('core-health-label').textContent = healthy
-        ? `核心中继运行稳定 · KMA ${kma.stationCount ?? 0} 站 · 代理源 ${proxy.healthy ?? 0}/${proxy.enabled ?? 0}`
+        ? (data.isAdmin
+            ? `核心中继运行稳定 · KMA ${kma.stationCount ?? 0} 站 · 代理源 ${proxy.healthy ?? 0}/${proxy.enabled ?? 0}`
+            : `核心 API 运行稳定 · API 网关 ${apiSummary.healthy ?? 0}/${apiSummary.enabled ?? 0} 在线`)
         : `注意：部分中继处于降级或校时中`;
+
+      const sourceTab = document.getElementById('sub-tab-source');
+      if (sourceTab) {
+        sourceTab.style.display = data.isAdmin ? 'inline-flex' : 'none';
+      }
+      if (!data.isAdmin && currentFilter === 'source') {
+        currentFilter = 'all';
+        document.querySelectorAll('.sub-tab').forEach(b => b.classList.toggle('active', b.dataset.filter === 'all'));
+      }
 
       document.getElementById('top-ws-count').textContent = data.totalClients ?? 0;
       document.getElementById('top-uptime').textContent = formatUptime(data.uptimeSeconds ?? 0);
@@ -1408,6 +1436,7 @@
     }
 
     function buildCards(data) {
+      const isAdmin = Boolean(data.isAdmin);
       const cards = [];
       const kma = data.kmaHealth || {};
       const sasmex = data.sasmexHealth || {};
@@ -1432,7 +1461,7 @@
         (data.compareArchive?.queued ?? 0);
 
       // =====================================================================
-      // SECTION 1: 综合数据 (Overview & Aggregate Metrics - First 4 Cards)
+      // SECTION 1: 综合数据 (游客仅见对外 API 与终端概览；管理员可见全量)
       // =====================================================================
       cards.push({
         id: 'overview-system',
@@ -1441,71 +1470,35 @@
         coverTheme: 'theme-core',
         badgeText: '◉ 综合数据',
         badgeClass: '',
-        bigMetric: `${healthyCount}/${enabledCount}<small>HEALTHY</small>`,
+        bigMetric: `${healthyCount}/${enabledCount}<small>${isAdmin ? 'HEALTHY' : 'API OK'}</small>`,
         miniTags: [
           `运行: ${formatUptime(data.uptimeSeconds ?? 0)}`,
-          `KMA: ${(kma.status || 'init').toUpperCase()}`,
-          `SASMEX: ${(sasmex.status || 'init').toUpperCase()}`
+          `KMA API: ${(kma.status || 'init').toUpperCase()}`,
+          `SASMEX API: ${(sasmex.status || 'init').toUpperCase()}`
         ],
         avatarClass: 'av-core',
         avatarText: 'ALL',
         author: '网关全局健康总览',
         bangClass: '',
         titleClass: 'blue-text',
-        title: `[综合] 核心中继与全网探针运行总览`,
-        desc: `网关已连续运行 ${formatUptime(data.uptimeSeconds ?? 0)}，${healthyCount}/${enabledCount} 个上游节点响应正常，KMA ${kma.stationCount ?? 0} 个测站实时在线。`,
+        title: isAdmin ? `[综合] 核心中继与全网探针运行总览` : `[综合] 对外 API 网关运行状态总览`,
+        desc: isAdmin
+          ? `网关已连续运行 ${formatUptime(data.uptimeSeconds ?? 0)}，${healthyCount}/${enabledCount} 个上游节点响应正常，KMA ${kma.stationCount ?? 0} 个测站实时在线。`
+          : `网关已连续运行 ${formatUptime(data.uptimeSeconds ?? 0)}，${healthyCount}/${enabledCount} 个公开 API 网关响应正常，实时推送通道在线。`,
         kvs: [
           ['网关启动时间', data.startedAtUtc || '--'],
           ['连续运行时长', formatUptime(data.uptimeSeconds ?? 0)],
-          ['KMA 引擎状态', kma.status || '--'],
-          ['SASMEX 引擎状态', sasmex.status || '--'],
-          ['反代探针健康率', `${healthyCount} / ${enabledCount} (总计 ${proxy.total ?? 0})`]
+          ['KMA API 状态', kma.status || '--'],
+          ['SASMEX API 状态', sasmex.status || '--'],
+          [isAdmin ? '反代探针健康率' : '公开 API 健康率', `${healthyCount} / ${enabledCount} (总计 ${proxy.total ?? 0})`]
         ],
         json: {
           startedAtUtc: data.startedAtUtc,
           uptimeSeconds: data.uptimeSeconds,
           kmaStatus: kma.status,
           sasmexStatus: sasmex.status,
-          proxyHealthy: healthyCount,
-          proxyEnabled: enabledCount
-        }
-      });
-
-      cards.push({
-        id: 'overview-throughput',
-        category: 'overview',
-        isNew: true,
-        coverTheme: 'theme-kma medium',
-        badgeText: '◉ 综合数据',
-        badgeClass: '',
-        bigMetric: `${(kma.acceptedFrames ?? 0).toLocaleString()}<small>FRAMES</small>`,
-        miniTags: [
-          `KMA RTT: ${kma.clockRoundTripMs ?? '--'} ms`,
-          `FS 更新: ${fs.acceptedUpdates ?? 0}`,
-          `IO 帧数: ${io.frames ?? 0}`
-        ],
-        avatarClass: 'av-kma',
-        avatarText: 'FPS',
-        author: '实时吞吐与时钟基准统计',
-        bangClass: '',
-        titleClass: 'blue-text',
-        title: `[综合] 实时帧吞吐量与远端时钟同步统计`,
-        desc: `累计接收并校验 KMA 测站帧 ${(kma.acceptedFrames ?? 0).toLocaleString()} 帧（最新帧龄 ${kma.lastFrameAgeSeconds ?? '--'}s），Sidesis 累计接收 ${io.frames ?? 0} 帧。`,
-        kvs: [
-          ['KMA 累计有效帧', String(kma.acceptedFrames ?? 0)],
-          ['KMA-ST 往返延迟', `${kma.clockRoundTripMs ?? '--'} ms`],
-          ['KMA 最新帧龄', `${kma.lastFrameAgeSeconds ?? '--'} s`],
-          ['Firestore 累计更新', `${fs.acceptedUpdates ?? 0} 次 (去重 ${fs.duplicateContents ?? 0})`],
-          ['Socket.IO 累计帧', `${io.frames ?? 0} 帧 (业务帧 ${io.business_frames ?? 0})`]
-        ],
-        json: {
-          kmaAcceptedFrames: kma.acceptedFrames,
-          kmaClockRoundTripMs: kma.clockRoundTripMs,
-          kmaLastFrameAgeSeconds: kma.lastFrameAgeSeconds,
-          firestoreAcceptedUpdates: fs.acceptedUpdates,
-          firestoreDuplicates: fs.duplicateContents,
-          socketIoFrames: io.frames,
-          socketIoBusinessFrames: io.business_frames
+          healthy: healthyCount,
+          enabled: enabledCount
         }
       });
 
@@ -1538,38 +1531,78 @@
         json: counts
       });
 
-      cards.push({
-        id: 'overview-archive-vault',
-        category: 'overview',
-        isNew: totalSavedArchives > 0,
-        coverTheme: 'theme-sasmex',
-        badgeText: '◉ 综合数据',
-        badgeClass: '',
-        bigMetric: `${totalSavedArchives}<small>ARCHIVES</small>`,
-        miniTags: [
-          `KMA 异常: ${kma.anomalyArchive?.savedSinceStart ?? 0}`,
-          `SASMEX: ${kma.sasmexArchive?.savedSinceStart ?? 0}`,
-          `对照包: ${data.compareArchive?.savedSinceStart ?? 0}`
-        ],
-        avatarClass: 'av-sasmex',
-        avatarText: 'ZIP',
-        author: '原文证据包与归档汇总',
-        bangClass: '',
-        titleClass: 'blue-text',
-        title: `[综合] 原文 ZIP 证据归档与云盘待传状态`,
-        desc: `本次运行已生成 ${totalSavedArchives} 份 ZIP 证据归档包（当前待写入队列 ${totalQueuedArchives}），后台独立线程原子写盘。`,
-        kvs: [
-          ['KMA 异常归档累计', `${kma.anomalyArchive?.savedSinceStart ?? 0} 份 (失败 ${kma.anomalyArchive?.failedSinceStart ?? 0})`],
-          ['SASMEX 主源归档累计', `${kma.sasmexArchive?.savedSinceStart ?? 0} 份 (失败 ${kma.sasmexArchive?.failedSinceStart ?? 0})`],
-          ['SASMEX 双连接对照累计', `${data.compareArchive?.savedSinceStart ?? 0} 份 (失败 ${data.compareArchive?.failedSinceStart ?? 0})`],
-          ['当前写盘队列长度', String(totalQueuedArchives)]
-        ],
-        json: {
-          kmaAnomalyArchive: kma.anomalyArchive,
-          sasmexArchive: kma.sasmexArchive,
-          compareArchive: data.compareArchive
-        }
-      });
+      if (isAdmin) {
+        cards.push({
+          id: 'overview-throughput',
+          category: 'overview',
+          isNew: true,
+          coverTheme: 'theme-kma medium',
+          badgeText: '◉ 综合数据',
+          badgeClass: '',
+          bigMetric: `${(kma.acceptedFrames ?? 0).toLocaleString()}<small>FRAMES</small>`,
+          miniTags: [
+            `KMA RTT: ${kma.clockRoundTripMs ?? '--'} ms`,
+            `FS 更新: ${fs.acceptedUpdates ?? 0}`,
+            `IO 帧数: ${io.frames ?? 0}`
+          ],
+          avatarClass: 'av-kma',
+          avatarText: 'FPS',
+          author: '实时吞吐与时钟基准统计',
+          bangClass: '',
+          titleClass: 'blue-text',
+          title: `[综合] 实时帧吞吐量与远端时钟同步统计`,
+          desc: `累计接收并校验 KMA 测站帧 ${(kma.acceptedFrames ?? 0).toLocaleString()} 帧（最新帧龄 ${kma.lastFrameAgeSeconds ?? '--'}s），Sidesis 累计接收 ${io.frames ?? 0} 帧。`,
+          kvs: [
+            ['KMA 累计有效帧', String(kma.acceptedFrames ?? 0)],
+            ['KMA-ST 往返延迟', `${kma.clockRoundTripMs ?? '--'} ms`],
+            ['KMA 最新帧龄', `${kma.lastFrameAgeSeconds ?? '--'} s`],
+            ['Firestore 累计更新', `${fs.acceptedUpdates ?? 0} 次 (去重 ${fs.duplicateContents ?? 0})`],
+            ['Socket.IO 累计帧', `${io.frames ?? 0} 帧 (业务帧 ${io.business_frames ?? 0})`]
+          ],
+          json: {
+            kmaAcceptedFrames: kma.acceptedFrames,
+            kmaClockRoundTripMs: kma.clockRoundTripMs,
+            kmaLastFrameAgeSeconds: kma.lastFrameAgeSeconds,
+            firestoreAcceptedUpdates: fs.acceptedUpdates,
+            firestoreDuplicates: fs.duplicateContents,
+            socketIoFrames: io.frames,
+            socketIoBusinessFrames: io.business_frames
+          }
+        });
+
+        cards.push({
+          id: 'overview-archive-vault',
+          category: 'overview',
+          isNew: totalSavedArchives > 0,
+          coverTheme: 'theme-sasmex',
+          badgeText: '◉ 综合数据',
+          badgeClass: '',
+          bigMetric: `${totalSavedArchives}<small>ARCHIVES</small>`,
+          miniTags: [
+            `KMA 异常: ${kma.anomalyArchive?.savedSinceStart ?? 0}`,
+            `SASMEX: ${kma.sasmexArchive?.savedSinceStart ?? 0}`,
+            `对照包: ${data.compareArchive?.savedSinceStart ?? 0}`
+          ],
+          avatarClass: 'av-sasmex',
+          avatarText: 'ZIP',
+          author: '原文证据包与归档汇总',
+          bangClass: '',
+          titleClass: 'blue-text',
+          title: `[综合] 原文 ZIP 证据归档与云盘待传状态`,
+          desc: `本次运行已生成 ${totalSavedArchives} 份 ZIP 证据归档包（当前待写入队列 ${totalQueuedArchives}），后台独立线程原子写盘。`,
+          kvs: [
+            ['KMA 异常归档累计', `${kma.anomalyArchive?.savedSinceStart ?? 0} 份 (失败 ${kma.anomalyArchive?.failedSinceStart ?? 0})`],
+            ['SASMEX 主源归档累计', `${kma.sasmexArchive?.savedSinceStart ?? 0} 份 (失败 ${kma.sasmexArchive?.failedSinceStart ?? 0})`],
+            ['SASMEX 双连接对照累计', `${data.compareArchive?.savedSinceStart ?? 0} 份 (失败 ${data.compareArchive?.failedSinceStart ?? 0})`],
+            ['当前写盘队列长度', String(totalQueuedArchives)]
+          ],
+          json: {
+            kmaAnomalyArchive: kma.anomalyArchive,
+            sasmexArchive: kma.sasmexArchive,
+            compareArchive: data.compareArchive
+          }
+        });
+      }
 
       // =====================================================================
       // SECTION 2: API 网关服务 (Gateway API Endpoints & Auth Gateways)
@@ -1612,34 +1645,41 @@
         coverTheme: 'theme-sasmex medium',
         badgeText: 'API 网关',
         badgeClass: '',
-        bigMetric: `${(sasmex.primaryTransport || 'FIRESTORE').toUpperCase()}`,
-        miniTags: [
-          `WS: /sasmex-eew`,
-          `FS HTTP: ${fs.httpStatus ?? '--'}`,
-          `CAP: ${cap.alertIndexCount ?? 0} 条`
-        ],
+        bigMetric: `${(sasmex.status || 'INIT').toUpperCase()}`,
+        miniTags: isAdmin
+          ? [`WS: /sasmex-eew`, `主源: ${sasmex.primaryTransport || 'firestore'}`, `CAP: ${cap.alertIndexCount ?? 0} 条`]
+          : [`WS: /sasmex-eew`, `HTTP: /sasmex/health`, `龄: ${sasmex.lastPollAgeSeconds ?? '--'}s`],
         avatarClass: 'av-sasmex',
         avatarText: 'API',
         author: 'wss://ws.yuelinrhythm.top/sasmex-eew',
         bangClass: '',
         titleClass: 'blue-text',
         title: `[API] SASMEX 墨西哥地震预警实时通道 (/sasmex-eew)`,
-        desc: `当前主推送源为 ${sasmex.primaryTransport || 'firestore'}（轮询龄 ${fs.lastPollAgeSeconds ?? '--'}s），同时后台保持 Sidesis Socket.IO 与 CAP 双源对照。`,
-        kvs: [
-          ['预警 WebSocket', '/sasmex-eew'],
-          ['健康检查与快照', '/sasmex/health & /sasmex/snapshot'],
-          ['当前主源协议', sasmex.primaryTransport || 'firestore'],
-          ['最新观测事件 ID', fs.latestObservedEventId || cap.latestEventId || '--'],
-          ['Sidesis 连接状态', io.connected ? `已连接 (重连 ${io.attempts ?? 1} 次)` : '未连接']
-        ],
-        json: { sasmexHealth: sasmex, sidesisIo: io }
+        desc: isAdmin
+          ? `当前主推送源为 ${sasmex.primaryTransport || 'firestore'}（轮询龄 ${fs.lastPollAgeSeconds ?? '--'}s），后台保持双源对照。`
+          : `对外 SASMEX 实时预警推送通道当前状态 ${(sasmex.status || 'init').toUpperCase()}，支持 /sasmex-eew 与 /sasmex/health。`,
+        kvs: isAdmin
+          ? [
+              ['预警 WebSocket', '/sasmex-eew'],
+              ['健康检查与快照', '/sasmex/health & /sasmex/snapshot'],
+              ['当前主源协议', sasmex.primaryTransport || 'firestore'],
+              ['最新观测事件 ID', fs.latestObservedEventId || cap.latestEventId || '--'],
+              ['Sidesis 连接状态', io.connected ? `已连接 (重连 ${io.attempts ?? 1} 次)` : '未连接']
+            ]
+          : [
+              ['预警 WebSocket', '/sasmex-eew'],
+              ['健康检查与快照', '/sasmex/health & /sasmex/snapshot'],
+              ['通道状态', sasmex.status || '--'],
+              ['最近同步龄', `${sasmex.lastPollAgeSeconds ?? '--'} s`]
+            ],
+        json: isAdmin ? { sasmexHealth: sasmex, sidesisIo: io } : sasmex
       });
 
-      // Auth & Core API gateways from proxy nodes (e.g. Jian Auth, WAuth Gateway)
-      const apiProxyNodes = nodes.filter(n => (n.config?.category || '').includes('AUTH'));
-      const dataSourceNodes = nodes.filter(n => !(n.config?.category || '').includes('AUTH'));
+      // Split proxy nodes into public API gateways vs admin-only relay data sources
+      const apiProxyNodes = nodes.filter(n => (n.config?.kind || ((n.config?.category || '').includes('AUTH') ? 'api' : 'relay_source')) === 'api');
+      const dataSourceNodes = nodes.filter(n => (n.config?.kind || ((n.config?.category || '').includes('AUTH') ? 'api' : 'relay_source')) !== 'api');
 
-      apiProxyNodes.forEach((n, idx) => {
+      apiProxyNodes.forEach((n) => {
         const cfg = n.config || {};
         const ok = cfg.enabled && n.healthy;
         cards.push({
@@ -1655,65 +1695,103 @@
             !cfg.enabled ? 'PAUSED' : (ok ? `HTTP ${n.last_status_code || 200}` : 'FAULT')
           ],
           avatarClass: 'av-kma',
-          avatarText: 'AUTH',
+          avatarText: 'API',
           author: cfg.route || '/api/*',
           bangClass: ok ? '' : 'orange',
           titleClass: ok ? 'blue-text' : 'orange-text',
           title: `[API] ${cfg.name}`,
           desc: ok
-            ? `鉴权与核心 API 网关响应正常 (${n.last_latency_ms ?? '--'} ms)，上游服务 ${cfg.upstream_url}`
+            ? `对外 API 网关响应正常 (${n.last_latency_ms ?? '--'} ms)，路由 ${cfg.route}`
             : `探测异常: ${n.last_error || (cfg.enabled ? '等待探测' : '已暂停探测')}`,
-          kvs: [
-            ['API 节点 ID', cfg.id],
-            ['网关路由', cfg.route],
-            ['上游端点', cfg.upstream_url],
-            ['最近 HTTP 状态码', String(n.last_status_code ?? '--')],
-            ['探测成功率', `${n.total_success} / ${n.total_checks}`]
-          ],
+          kvs: isAdmin
+            ? [
+                ['API 节点 ID', cfg.id],
+                ['网关路由', cfg.route],
+                ['上游端点', cfg.upstream_url],
+                ['最近 HTTP 状态码', String(n.last_status_code ?? '--')],
+                ['探测成功率', `${n.total_success} / ${n.total_checks}`]
+              ]
+            : [
+                ['API 节点 ID', cfg.id],
+                ['网关路由', cfg.route],
+                ['最近 HTTP 状态码', String(n.last_status_code ?? '--')],
+                ['探测成功率', `${n.total_success} / ${n.total_checks}`]
+              ],
           json: n
         });
       });
 
       // =====================================================================
-      // SECTION 3: 数据源 (Upstream Seismic & Meteorological Data Sources)
+      // SECTION 3: 中转数据源 (仅管理员登录后可见，游客不可见)
       // =====================================================================
-      dataSourceNodes.forEach((n, idx) => {
-        const cfg = n.config || {};
-        const ok = cfg.enabled && n.healthy;
-        const heightClass = idx % 3 === 1 ? 'medium' : (idx % 3 === 2 ? 'tall' : '');
+      if (isAdmin) {
         cards.push({
-          id: 'source-' + cfg.id,
+          id: 'source-sasno-realtime',
           category: 'source',
-          isNew: !ok && cfg.enabled,
-          coverTheme: (!cfg.enabled ? 'theme-core ' : (ok ? 'theme-matrix ' : 'theme-alert ')) + heightClass,
-          badgeText: '数据源',
-          badgeClass: !cfg.enabled ? '' : (ok ? '' : 'orange'),
-          bigMetric: `${n.last_latency_ms ?? '--'}<small>ms</small>`,
+          isNew: false,
+          coverTheme: 'theme-sasmex',
+          badgeText: '中转数据源',
+          badgeClass: '',
+          bigMetric: `${fs.httpStatus ?? '--'}<small>FS / IO</small>`,
           miniTags: [
-            cfg.category || 'DATA SOURCE',
-            !cfg.enabled ? 'PAUSED' : (ok ? `HTTP ${n.last_status_code || 200}` : 'FAULT'),
-            `成功 ${n.total_success}/${n.total_checks}`
+            `主源: ${sasmex.primaryTransport || 'firestore'}`,
+            `IO: ${io.connected ? 'CONNECTED' : 'OFF'}`,
+            `CAP: ${cap.alertIndexCount ?? 0}`
           ],
-          avatarClass: 'av-proxy',
-          avatarText: String(idx + 1).padStart(2, '0'),
-          author: cfg.route || '/api/*',
-          bangClass: ok ? '' : 'orange',
-          titleClass: ok ? 'blue-text' : 'orange-text',
-          title: `[数据源] ${cfg.name}`,
-          desc: ok
-            ? `数据源连通正常 (${n.last_latency_ms ?? '--'} ms)，上游地址 ${cfg.upstream_url}`
-            : `探测状态: ${n.last_error || (cfg.enabled ? '等待探测' : '已暂停探测')}`,
+          avatarClass: 'av-sasmex',
+          avatarText: 'SAS',
+          author: 'SASNO Firestore / Sidesis / CAP',
+          bangClass: '',
+          titleClass: 'blue-text',
+          title: `[中转数据源] SASMEX 多源上游采集引擎`,
+          desc: `Firestore 轮询 HTTP ${fs.httpStatus ?? '--'}（去重 ${fs.duplicateContents ?? 0}），Sidesis Socket.IO ${io.connected ? '在线' : '断开'}，CAP 索引 ${cap.alertIndexCount ?? 0} 条。`,
           kvs: [
-            ['数据源 ID', cfg.id],
-            ['分类', cfg.category],
-            ['反代路由', cfg.route],
-            ['上游地址', cfg.upstream_url],
-            ['最近状态码', String(n.last_status_code ?? '--')],
-            ['最近检测 UTC', n.last_checked_utc || '--']
+            ['主源协议', sasmex.primaryTransport || 'firestore'],
+            ['Firestore 端点', sasmex.primarySource || '--'],
+            ['Sidesis IO 帧数', `${io.frames ?? 0} (业务 ${io.business_frames ?? 0})`],
+            ['CAP 警报索引', `${cap.alertIndexCount ?? 0} 条`]
           ],
-          json: n
+          json: { sasnoFirestore: fs, sidesisIo: io, sasmexCap: cap }
         });
-      });
+
+        dataSourceNodes.forEach((n, idx) => {
+          const cfg = n.config || {};
+          const ok = cfg.enabled && n.healthy;
+          const heightClass = idx % 3 === 1 ? 'medium' : (idx % 3 === 2 ? 'tall' : '');
+          cards.push({
+            id: 'source-' + cfg.id,
+            category: 'source',
+            isNew: !ok && cfg.enabled,
+            coverTheme: (!cfg.enabled ? 'theme-core ' : (ok ? 'theme-matrix ' : 'theme-alert ')) + heightClass,
+            badgeText: '中转数据源',
+            badgeClass: !cfg.enabled ? '' : (ok ? '' : 'orange'),
+            bigMetric: `${n.last_latency_ms ?? '--'}<small>ms</small>`,
+            miniTags: [
+              cfg.category || 'DATA SOURCE',
+              !cfg.enabled ? 'PAUSED' : (ok ? `HTTP ${n.last_status_code || 200}` : 'FAULT'),
+              `成功 ${n.total_success}/${n.total_checks}`
+            ],
+            avatarClass: 'av-proxy',
+            avatarText: String(idx + 1).padStart(2, '0'),
+            author: cfg.route || '/api/*',
+            bangClass: ok ? '' : 'orange',
+            titleClass: ok ? 'blue-text' : 'orange-text',
+            title: `[中转数据源] ${cfg.name}`,
+            desc: ok
+              ? `数据源连通正常 (${n.last_latency_ms ?? '--'} ms)，上游地址 ${cfg.upstream_url}`
+              : `探测状态: ${n.last_error || (cfg.enabled ? '等待探测' : '已暂停探测')}`,
+            kvs: [
+              ['数据源 ID', cfg.id],
+              ['分类', cfg.category],
+              ['反代路由', cfg.route],
+              ['上游地址', cfg.upstream_url],
+              ['最近状态码', String(n.last_status_code ?? '--')],
+              ['最近检测 UTC', n.last_checked_utc || '--']
+            ],
+            json: n
+          });
+        });
+      }
 
       // =====================================================================
       // SECTION 4: 最新动态 (Recent Broadcast Events & Evidence Archives)
@@ -1749,7 +1827,7 @@
         });
       });
 
-      archives.slice(0, 6).forEach((a, idx) => {
+      if (isAdmin) archives.slice(0, 6).forEach((a, idx) => {
         cards.push({
           id: 'feed-arch-' + idx + '-' + a.fileName,
           category: 'feed',
@@ -1855,16 +1933,18 @@
       document.getElementById('admin-proxy-table-body').innerHTML = nodes.map(n => {
         const cfg = n.config || {};
         const ok = cfg.enabled && n.healthy;
+        const isApi = cfg.kind === 'api';
         return `
           <tr>
             <td>${escapeHtml(cfg.id)}</td>
+            <td><span class="cover-pill-tag ${isApi ? '' : 'orange'}">${isApi ? 'API 源' : '中转数据源'}</span></td>
             <td>${escapeHtml(cfg.name)}</td>
             <td>${escapeHtml(cfg.route)}</td>
             <td><span class="cover-pill-tag ${!cfg.enabled ? '' : (ok ? 'green' : 'orange')}">${!cfg.enabled ? 'PAUSED' : (ok ? 'HEALTHY' : 'FAULT')}</span></td>
             <td>${n.last_latency_ms ?? '--'} ms</td>
             <td>
-              <button class="pill-btn ${cfg.enabled ? 'dark' : ''}" style="padding:4px 14px; font-size:11px;"
-                onclick="toggleProxyNode('${escapeHtml(cfg.id)}', ${!cfg.enabled})">
+              <button class="pill-btn ${cfg.enabled ? 'dark' : ''} js-proxy-toggle" style="padding:4px 14px; font-size:11px;"
+                data-node-id="${escapeHtml(cfg.id)}" data-next-enabled="${!cfg.enabled}">
                 ${cfg.enabled ? '暂停探测' : '启用探测'}
               </button>
             </td>
@@ -1967,6 +2047,7 @@
       const id = document.getElementById('new-node-id').value.trim();
       const name = document.getElementById('new-node-name').value.trim();
       const route = document.getElementById('new-node-route').value.trim();
+      const kind = document.getElementById('new-node-kind').value;
       const category = document.getElementById('new-node-cat').value.trim();
       const upstream_url = document.getElementById('new-node-upstream').value.trim();
       const probe_url = document.getElementById('new-node-probe').value.trim() || upstream_url;
@@ -1975,7 +2056,7 @@
         return;
       }
       await adminPost('/interknot/api/admin/proxy-add', {
-        id, name, route: route || '/api/' + id, upstream_url, probe_url, category: category || 'CUSTOM', enabled: true, method: 'HEAD'
+        id, name, route: route || '/api/' + id, upstream_url, probe_url, category: category || 'CUSTOM', kind, enabled: true, method: 'HEAD'
       });
       await refreshAll();
       showToast('新数据源已加入监测矩阵');

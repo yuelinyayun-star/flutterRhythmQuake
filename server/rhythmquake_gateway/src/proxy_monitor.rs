@@ -6,6 +6,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+fn default_node_kind() -> String {
+    "relay_source".to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProxyNodeConfig {
     pub id: String,
@@ -14,6 +18,8 @@ pub struct ProxyNodeConfig {
     pub upstream_url: String,
     pub probe_url: String,
     pub category: String,
+    #[serde(default = "default_node_kind")]
+    pub kind: String, // "api" | "relay_source"
     pub enabled: bool,
     pub method: String,
 }
@@ -31,7 +37,8 @@ pub struct ProxyNodeStatus {
     pub total_success: u64,
 }
 
-pub fn default_proxy_nodes() -> Vec<ProxyNodeConfig> {
+/// 对外 API 网关源（游客可见健康状态与延迟，隐藏内部上游地址）
+pub fn default_api_nodes() -> Vec<ProxyNodeConfig> {
     vec![
         ProxyNodeConfig {
             id: "jian-auth".to_string(),
@@ -40,6 +47,7 @@ pub fn default_proxy_nodes() -> Vec<ProxyNodeConfig> {
             upstream_url: "https://auth.sismotide.top".to_string(),
             probe_url: "https://auth.sismotide.top/".to_string(),
             category: "AUTH / CORE".to_string(),
+            kind: "api".to_string(),
             enabled: true,
             method: "HEAD".to_string(),
         },
@@ -50,9 +58,16 @@ pub fn default_proxy_nodes() -> Vec<ProxyNodeConfig> {
             upstream_url: "https://quake.yuelinrhythm.top".to_string(),
             probe_url: "http://127.0.0.1:8787/health".to_string(),
             category: "AUTH / CORE".to_string(),
+            kind: "api".to_string(),
             enabled: true,
             method: "GET".to_string(),
         },
+    ]
+}
+
+/// 中转数据源（上游地震/气象采集源，仅管理员登录后可见）
+pub fn default_relay_source_nodes() -> Vec<ProxyNodeConfig> {
+    vec![
         ProxyNodeConfig {
             id: "palert-graphql".to_string(),
             name: "P-Alert 实时强震网 (中研院)".to_string(),
@@ -60,6 +75,7 @@ pub fn default_proxy_nodes() -> Vec<ProxyNodeConfig> {
             upstream_url: "https://palert.earth.sinica.edu.tw/graphql/".to_string(),
             probe_url: "https://palert.earth.sinica.edu.tw/realtime".to_string(),
             category: "SEISMIC / TW".to_string(),
+            kind: "relay_source".to_string(),
             enabled: true,
             method: "HEAD".to_string(),
         },
@@ -70,6 +86,7 @@ pub fn default_proxy_nodes() -> Vec<ProxyNodeConfig> {
             upstream_url: "https://www.lmoni.bosai.go.jp".to_string(),
             probe_url: "https://www.lmoni.bosai.go.jp/monitor/".to_string(),
             category: "SEISMIC / JP".to_string(),
+            kind: "relay_source".to_string(),
             enabled: true,
             method: "HEAD".to_string(),
         },
@@ -80,6 +97,7 @@ pub fn default_proxy_nodes() -> Vec<ProxyNodeConfig> {
             upstream_url: "http://www.kmoni.bosai.go.jp".to_string(),
             probe_url: "http://www.kmoni.bosai.go.jp/".to_string(),
             category: "SEISMIC / JP".to_string(),
+            kind: "relay_source".to_string(),
             enabled: true,
             method: "HEAD".to_string(),
         },
@@ -90,6 +108,7 @@ pub fn default_proxy_nodes() -> Vec<ProxyNodeConfig> {
             upstream_url: "https://www.msil.go.jp/data/tiles/smoni/".to_string(),
             probe_url: "https://www.msil.go.jp/map/ja/".to_string(),
             category: "SEISMIC / JP".to_string(),
+            kind: "relay_source".to_string(),
             enabled: true,
             method: "HEAD".to_string(),
         },
@@ -100,6 +119,7 @@ pub fn default_proxy_nodes() -> Vec<ProxyNodeConfig> {
             upstream_url: "https://www.jma.go.jp/bosai/".to_string(),
             probe_url: "https://www.jma.go.jp/bosai/".to_string(),
             category: "SEISMIC / JP".to_string(),
+            kind: "relay_source".to_string(),
             enabled: true,
             method: "HEAD".to_string(),
         },
@@ -110,6 +130,7 @@ pub fn default_proxy_nodes() -> Vec<ProxyNodeConfig> {
             upstream_url: "https://www.data.jma.go.jp/developer/xml/".to_string(),
             probe_url: "https://www.data.jma.go.jp/developer/xml/".to_string(),
             category: "SEISMIC / JP".to_string(),
+            kind: "relay_source".to_string(),
             enabled: true,
             method: "HEAD".to_string(),
         },
@@ -120,6 +141,7 @@ pub fn default_proxy_nodes() -> Vec<ProxyNodeConfig> {
             upstream_url: "https://weather.cma.cn/api/".to_string(),
             probe_url: "https://weather.cma.cn/".to_string(),
             category: "METEO / CN".to_string(),
+            kind: "relay_source".to_string(),
             enabled: true,
             method: "HEAD".to_string(),
         },
@@ -130,6 +152,7 @@ pub fn default_proxy_nodes() -> Vec<ProxyNodeConfig> {
             upstream_url: "https://typhoon.slt.zj.gov.cn/Api/".to_string(),
             probe_url: "https://typhoon.slt.zj.gov.cn/".to_string(),
             category: "METEO / CN".to_string(),
+            kind: "relay_source".to_string(),
             enabled: true,
             method: "HEAD".to_string(),
         },
@@ -140,10 +163,17 @@ pub fn default_proxy_nodes() -> Vec<ProxyNodeConfig> {
             upstream_url: "https://data.nsmc.org.cn/".to_string(),
             probe_url: "https://data.nsmc.org.cn/".to_string(),
             category: "METEO / CN".to_string(),
+            kind: "relay_source".to_string(),
             enabled: true,
             method: "HEAD".to_string(),
         },
     ]
+}
+
+pub fn default_proxy_nodes() -> Vec<ProxyNodeConfig> {
+    let mut all = default_api_nodes();
+    all.extend(default_relay_source_nodes());
+    all
 }
 
 #[derive(Clone)]
@@ -351,24 +381,56 @@ impl ProxyProbeMonitor {
         });
     }
 
-    pub fn summary_json(&self, include_probe_url: bool) -> Value {
-        let mut list = self.snapshot();
-        if !include_probe_url {
-            for node in &mut list {
-                node.config.probe_url = "***REDACTED***".to_string();
-            }
-        }
-        let total = list.len();
-        let enabled = list.iter().filter(|n| n.config.enabled).count();
-        let healthy = list
+    pub fn summary_json(&self, is_admin: bool) -> Value {
+        let all = self.snapshot();
+        let visible: Vec<ProxyNodeStatus> = all
+            .into_iter()
+            .filter(|n| is_admin || n.config.kind == "api")
+            .map(|mut n| {
+                if !is_admin {
+                    n.config.probe_url = "***REDACTED***".to_string();
+                    n.config.upstream_url = "***REDACTED***".to_string();
+                }
+                n
+            })
+            .collect();
+
+        let total = visible.len();
+        let enabled = visible.iter().filter(|n| n.config.enabled).count();
+        let healthy = visible
             .iter()
             .filter(|n| n.config.enabled && n.healthy)
             .count();
+
+        let api_nodes: Vec<&ProxyNodeStatus> =
+            visible.iter().filter(|n| n.config.kind == "api").collect();
+        let source_nodes: Vec<&ProxyNodeStatus> = visible
+            .iter()
+            .filter(|n| n.config.kind != "api")
+            .collect();
+
+        let api_summary = json!({
+            "total": api_nodes.len(),
+            "enabled": api_nodes.iter().filter(|n| n.config.enabled).count(),
+            "healthy": api_nodes.iter().filter(|n| n.config.enabled && n.healthy).count(),
+        });
+        let source_summary = if is_admin {
+            json!({
+                "total": source_nodes.len(),
+                "enabled": source_nodes.iter().filter(|n| n.config.enabled).count(),
+                "healthy": source_nodes.iter().filter(|n| n.config.enabled && n.healthy).count(),
+            })
+        } else {
+            Value::Null
+        };
+
         json!({
             "total": total,
             "enabled": enabled,
             "healthy": healthy,
-            "nodes": list,
+            "apiSummary": api_summary,
+            "sourceSummary": source_summary,
+            "nodes": visible,
         })
     }
 }
