@@ -687,19 +687,20 @@ async fn handle_interknot_status(
 
     let io_stat = {
         let io = state.sidesis_io.read().unwrap();
-        json!({
-            "connected": io.connected,
-            "attempts": io.attempts,
-            "frames": io.frames,
-            "business_frames": io.business_frames,
-            "eligible_eew_frames": io.eligible_eew_frames,
-            "new_eew_contents": io.new_eew_contents,
-            "transport_frames": io.transport_frames,
-            "ignored_business_frames": io.ignored_business_frames,
-            "duplicate_eew_frames": io.duplicate_eew_frames,
-            "last_error": io.last_error,
-            "latest_event": io.latest_event,
-        })
+        let mut val = io.health(90.0);
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("attempts".to_string(), json!(io.attempts));
+            obj.insert("frames".to_string(), json!(io.frames));
+            obj.insert("business_frames".to_string(), json!(io.business_frames));
+            obj.insert("eligible_eew_frames".to_string(), json!(io.eligible_eew_frames));
+            obj.insert("new_eew_contents".to_string(), json!(io.new_eew_contents));
+            obj.insert("transport_frames".to_string(), json!(io.transport_frames));
+            obj.insert("ignored_business_frames".to_string(), json!(io.ignored_business_frames));
+            obj.insert("duplicate_eew_frames".to_string(), json!(io.duplicate_eew_frames));
+            obj.insert("last_error".to_string(), json!(io.last_error));
+            obj.insert("latest_event".to_string(), json!(io.latest_event));
+        }
+        val
     };
 
     let fs_stat = state.sasno_fs.read().unwrap().health(90.0);
@@ -722,14 +723,28 @@ async fn handle_interknot_status(
         .lock()
         .unwrap()
         .iter()
-        .filter(|post| is_admin || post.channel != "KMA-ANOMALY")
+        .filter(|post| is_admin || (!post.admin_only && post.channel != "KMA-ANOMALY" && post.channel != "ADMIN"))
         .cloned()
         .map(|mut post| {
             if !is_admin {
+                if let Some(pt) = post.public_title.take() {
+                    post.title = pt;
+                }
+                if let Some(ps) = post.public_summary.take() {
+                    post.summary = ps;
+                }
                 post.payload = Value::Null;
             }
             post
         })
+        .collect();
+
+    let client_history: Vec<_> = state
+        .client_history
+        .lock()
+        .unwrap()
+        .iter()
+        .cloned()
         .collect();
 
     let recent_archives = if is_admin {
@@ -752,6 +767,10 @@ async fn handle_interknot_status(
             "stationCount": kma_health.get("stationCount").cloned().unwrap_or(Value::Null),
             "acceptedFrames": kma_health.get("acceptedFrames").cloned().unwrap_or(Value::Null),
             "lastOfficialHttpStatus": kma_health.get("lastOfficialHttpStatus").cloned().unwrap_or(Value::Null),
+            "consecutiveFailures": kma_health.get("consecutiveFailures").cloned().unwrap_or(Value::Null),
+            "statusSummary": kma_health.get("statusSummary").cloned().unwrap_or(Value::Null),
+            "uptimePercent": kma_health.get("uptimePercent").cloned().unwrap_or(Value::Null),
+            "history": kma_health.get("history").cloned().unwrap_or(json!([])),
         })
     };
 
@@ -761,7 +780,16 @@ async fn handle_interknot_status(
         json!({
             "status": sasmex_health.get("status").cloned().unwrap_or(Value::Null),
             "healthy": sasmex_health.get("healthy").cloned().unwrap_or(Value::Null),
+            "connected": sasmex_health.get("connected").cloned().unwrap_or(Value::Null),
+            "latencyMs": sasmex_health.get("latencyMs").cloned().unwrap_or(Value::Null),
             "lastPollAgeSeconds": sasmex_health.get("lastPollAgeSeconds").cloned().unwrap_or(Value::Null),
+            "httpStatus": sasmex_health.get("httpStatus").cloned().unwrap_or(Value::Null),
+            "retryDelaySeconds": sasmex_health.get("retryDelaySeconds").cloned().unwrap_or(Value::Null),
+            "nextAttemptAtUtc": sasmex_health.get("nextAttemptAtUtc").cloned().unwrap_or(Value::Null),
+            "consecutiveFailures": sasmex_health.get("consecutiveFailures").cloned().unwrap_or(Value::Null),
+            "statusSummary": sasmex_health.get("statusSummary").cloned().unwrap_or(Value::Null),
+            "uptimePercent": sasmex_health.get("uptimePercent").cloned().unwrap_or(Value::Null),
+            "history": sasmex_health.get("history").cloned().unwrap_or(json!([])),
         })
     };
 
@@ -788,6 +816,7 @@ async fn handle_interknot_status(
             "compareArchive": if is_admin { state.compare_archive.status() } else { Value::Null },
             "proxyMatrix": state.proxy_monitor.summary_json(is_admin),
             "totalClients": client_list.len(),
+            "clientHistory": client_history,
             "channelCounts": channel_counts,
             "clients": if is_admin { json!(client_list) } else { json!([]) },
             "commissionFeed": feed,
@@ -1494,6 +1523,14 @@ mod tests {
         assert!(anon_status["sasnoFirestore"].is_null());
         assert!(anon_status["proxyMatrix"]["sourceSummary"].is_null());
         assert!(anon_status["commissionFeed"][0]["payload"].is_null());
+        assert!(!anon_status["clientHistory"].as_array().unwrap().is_empty());
+        for field in ["sasmexHealth", "commissionFeed", "proxyMatrix"] {
+            let s = serde_json::to_string(&anon_status[field]).unwrap().to_lowercase();
+            assert!(!s.contains("firestore"), "guest {} leaked firestore: {}", field, s);
+            assert!(!s.contains("sasno"), "guest {} leaked sasno: {}", field, s);
+            assert!(!s.contains("sidesis"), "guest {} leaked sidesis: {}", field, s);
+            assert!(!s.contains("palert"), "guest {} leaked palert: {}", field, s);
+        }
 
         // 7. Admin proxy-add blocks loopback/private SSRF URLs
         let ssrf_resp = client
@@ -1573,5 +1610,88 @@ mod tests {
         assert!(validate_custom_probe_url("http://169.254.169.254/latest/meta-data/").is_err());
         assert!(validate_custom_probe_url("http://localhost:8080/").is_err());
         assert!(validate_custom_probe_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn firestore_webchannel_parser_and_health_history_work() {
+        use crate::proxy_monitor::{
+            compute_uptime_percent, push_health_sample, sanitize_public_error, HealthSample,
+        };
+        use crate::sasmex::{is_quota_exhausted_code, WebChannelEvent, WebChannelFrameParser};
+        use std::collections::VecDeque;
+
+        // 1. Handshake frame parsing
+        let mut p = WebChannelFrameParser::new();
+        let init_frame = b"51\n[[0,[\"c\",\"HZrcDkWbq5Lg-aIJd1a-ew\",\"\",8,15,30000]]]\n";
+        let evs = p.push_bytes(init_frame).unwrap();
+        assert_eq!(
+            evs,
+            vec![WebChannelEvent::SessionInit {
+                sid: "HZrcDkWbq5Lg-aIJd1a-ew".to_string(),
+                keepalive_ms: Some(30000),
+            }]
+        );
+
+        // 2. Real SASNO fixture wrapped in WebChannel documentChange, split across chunks including UTF-8
+        let fs_20261008 = std::fs::read_to_string(
+            Path::new("../kma_pews_relay/test_fixtures/sasmex_firestore_20261008.original.json"),
+        )
+        .unwrap();
+        let raw_doc: Value = serde_json::from_str(&fs_20261008).unwrap();
+        let envelope = json!([
+            [1, [{"targetChange": {"targetChangeType": "ADD", "targetIds": [2]}}]],
+            [2, [{"documentChange": {"document": raw_doc}}]],
+            [3, [{"targetChange": {"targetChangeType": "CURRENT"}}]],
+            [4, ["noop"]]
+        ]);
+        let body = serde_json::to_string(&envelope).unwrap();
+        let utf16_len: usize = body.chars().map(|c| c.len_utf16()).sum();
+        let framed = format!("{}\n{}\n", utf16_len, body);
+        let bytes = framed.as_bytes();
+
+        let mut stream_parser = WebChannelFrameParser::new();
+        let mut collected = Vec::new();
+        // Feed 17 bytes at a time to stress-test multi-byte UTF-8 and partial length boundaries
+        for chunk in bytes.chunks(17) {
+            collected.extend(stream_parser.push_bytes(chunk).unwrap());
+        }
+        assert_eq!(stream_parser.last_aid, 4);
+        assert!(collected.iter().any(|e| matches!(e, WebChannelEvent::TargetAdded)));
+        assert!(collected.iter().any(|e| matches!(e, WebChannelEvent::TargetCurrent)));
+        assert!(collected.iter().any(|e| matches!(e, WebChannelEvent::Noop)));
+        let doc_ev = collected
+            .iter()
+            .find_map(|e| match e {
+                WebChannelEvent::DocumentChange { raw_document } => Some(raw_document),
+                _ => None,
+            })
+            .expect("expected DocumentChange");
+        let parsed_doc = parse_firestore_document(doc_ev).unwrap();
+        let parsed_ev = parse_sasno_event(&parsed_doc).unwrap();
+        assert_eq!(parsed_ev["source"], "sasmex");
+
+        // 3. Quota exhausted (gRPC code 8 / 429) detection
+        let err_env = json!([[5, [{"targetChange": {"targetChangeType": "REMOVE", "cause": {"code": 8, "message": "Quota exceeded."}}}]]]);
+        let err_body = serde_json::to_string(&err_env).unwrap();
+        let err_framed = format!("{}\n{}\n", err_body.chars().map(|c| c.len_utf16()).sum::<usize>(), err_body);
+        let err_evs = stream_parser.push_bytes(err_framed.as_bytes()).unwrap();
+        match &err_evs[0] {
+            WebChannelEvent::TargetRemoved { code, message } => {
+                assert!(is_quota_exhausted_code(*code, None, message.as_deref()));
+            }
+            other => panic!("expected TargetRemoved, got {:?}", other),
+        }
+
+        // 4. Rolling health history & sanitized public error
+        let mut hist: VecDeque<HealthSample> = VecDeque::new();
+        push_health_sample(&mut hist, "ok", Some(50.0), Some(200), None);
+        push_health_sample(&mut hist, "ok", Some(60.0), Some(200), None);
+        push_health_sample(&mut hist, "degraded", Some(120.0), Some(429), Some("HTTP 429".into()));
+        push_health_sample(&mut hist, "ok", Some(45.0), Some(200), None);
+        assert_eq!(compute_uptime_percent(&hist), Some(75.0));
+
+        let sanitized = sanitize_public_error(Some(429), Some("GET https://internal/secret failed"), Some(60.0)).unwrap();
+        assert!(sanitized.contains("429"));
+        assert!(!sanitized.contains("internal/secret"));
     }
 }

@@ -2,9 +2,83 @@ use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
+
+pub const HEALTH_HISTORY_CAP: usize = 60;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HealthSample {
+    pub ts: String,
+    pub status: String, // "ok" | "degraded" | "down"
+    pub latency_ms: Option<f64>,
+    pub code: Option<u16>,
+    pub note: Option<String>,
+}
+
+pub fn push_health_sample(
+    history: &mut VecDeque<HealthSample>,
+    status: &str,
+    latency_ms: Option<f64>,
+    code: Option<u16>,
+    note: Option<String>,
+) {
+    history.push_back(HealthSample {
+        ts: Utc::now().to_rfc3339(),
+        status: status.to_string(),
+        latency_ms,
+        code,
+        note,
+    });
+    while history.len() > HEALTH_HISTORY_CAP {
+        history.pop_front();
+    }
+}
+
+pub fn compute_uptime_percent(history: &VecDeque<HealthSample>) -> Option<f64> {
+    if history.is_empty() {
+        return None;
+    }
+    let ok_count = history.iter().filter(|s| s.status == "ok").count();
+    Some(((ok_count as f64 / history.len() as f64) * 1000.0).round() / 10.0)
+}
+
+pub fn sanitize_public_error(
+    http_status: Option<u16>,
+    last_error: Option<&str>,
+    retry_delay_secs: Option<f64>,
+) -> Option<String> {
+    if http_status == Some(429) {
+        return Some(match retry_delay_secs {
+            Some(d) if d >= 1.0 => format!("上游触发限流 (HTTP 429)，已退避 {:.0}s 后重试", d),
+            _ => "上游触发限流 (HTTP 429)，正在指数退避重试".to_string(),
+        });
+    }
+    if let Some(code) = http_status {
+        if code >= 500 {
+            return Some(format!("上游服务异常 (HTTP {})", code));
+        }
+        if code >= 400 && last_error.is_some() {
+            return Some(format!("上游请求受限 (HTTP {})", code));
+        }
+    }
+    let err = last_error?;
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("429") || lower.contains("quota") || lower.contains("resource_exhausted") {
+        return Some("上游配额耗尽 / 限流 (HTTP 429)".to_string());
+    }
+    if lower.contains("timeout") || lower.contains("timed out") {
+        return Some("上游响应超时".to_string());
+    }
+    if lower.contains("dns") || lower.contains("connect") || lower.contains("connection") {
+        return Some("上游网络连接异常".to_string());
+    }
+    if lower.contains("tls") || lower.contains("ssl") || lower.contains("certificate") {
+        return Some("上游 TLS 握手异常".to_string());
+    }
+    Some("上游状态异常，正在自动重连".to_string())
+}
 
 fn default_node_kind() -> String {
     "relay_source".to_string()
@@ -28,6 +102,7 @@ pub struct ProxyNodeConfig {
 pub struct ProxyNodeStatus {
     pub config: ProxyNodeConfig,
     pub healthy: bool,
+    pub status: String, // "ok" | "degraded" | "down" | "paused"
     pub last_status_code: Option<u16>,
     pub last_latency_ms: Option<f64>,
     pub last_checked_utc: Option<String>,
@@ -35,6 +110,8 @@ pub struct ProxyNodeStatus {
     pub consecutive_failures: u32,
     pub total_checks: u64,
     pub total_success: u64,
+    pub uptime_percent: Option<f64>,
+    pub history: VecDeque<HealthSample>,
 }
 
 /// 对外 API 网关源（游客可见健康状态与延迟，隐藏内部上游地址）
@@ -238,11 +315,13 @@ impl ProxyProbeMonitor {
     pub fn new() -> Self {
         let mut map = BTreeMap::new();
         for cfg in default_proxy_nodes() {
+            let initial_status = if cfg.enabled { "ok" } else { "paused" }.to_string();
             map.insert(
                 cfg.id.clone(),
                 ProxyNodeStatus {
                     config: cfg,
                     healthy: true,
+                    status: initial_status,
                     last_status_code: None,
                     last_latency_ms: None,
                     last_checked_utc: None,
@@ -250,6 +329,8 @@ impl ProxyProbeMonitor {
                     consecutive_failures: 0,
                     total_checks: 0,
                     total_success: 0,
+                    uptime_percent: None,
+                    history: VecDeque::with_capacity(HEALTH_HISTORY_CAP),
                 },
             );
         }
@@ -275,6 +356,11 @@ impl ProxyProbeMonitor {
         let mut guard = self.nodes.write().unwrap();
         if let Some(node) = guard.get_mut(id) {
             node.config.enabled = enabled;
+            if !enabled {
+                node.status = "paused".to_string();
+            } else if node.healthy {
+                node.status = "ok".to_string();
+            }
             true
         } else {
             false
@@ -287,11 +373,13 @@ impl ProxyProbeMonitor {
             return Err(format!("maximum proxy nodes ({}) reached", MAX_PROXY_NODES));
         }
         let id = cfg.id.clone();
+        let initial_status = if cfg.enabled { "ok" } else { "paused" }.to_string();
         guard.insert(
             id,
             ProxyNodeStatus {
                 config: cfg,
                 healthy: true,
+                status: initial_status,
                 last_status_code: None,
                 last_latency_ms: None,
                 last_checked_utc: None,
@@ -299,6 +387,8 @@ impl ProxyProbeMonitor {
                 consecutive_failures: 0,
                 total_checks: 0,
                 total_success: 0,
+                uptime_percent: None,
+                history: VecDeque::with_capacity(HEALTH_HISTORY_CAP),
             },
         );
         Ok(())
@@ -347,25 +437,63 @@ impl ProxyProbeMonitor {
                         Ok(resp) => {
                             let code = resp.status().as_u16();
                             node.last_status_code = Some(code);
-                            // Upstream reachable (even 403/405 on root HEAD means TLS/TCP/HTTP server is alive)
-                            if code < 500 {
+                            if code == 429 {
+                                node.healthy = false;
+                                node.status = "degraded".to_string();
+                                node.last_error = Some("HTTP 429 Too Many Requests".to_string());
+                                node.consecutive_failures += 1;
+                                push_health_sample(
+                                    &mut node.history,
+                                    "degraded",
+                                    Some(latency_ms),
+                                    Some(429),
+                                    Some("HTTP 429 限流".to_string()),
+                                );
+                            } else if code < 500 {
+                                // Upstream reachable (even 403/405 on root HEAD means TLS/TCP/HTTP server is alive)
                                 node.healthy = true;
+                                node.status = "ok".to_string();
                                 node.last_error = None;
                                 node.consecutive_failures = 0;
                                 node.total_success += 1;
+                                push_health_sample(
+                                    &mut node.history,
+                                    "ok",
+                                    Some(latency_ms),
+                                    Some(code),
+                                    None,
+                                );
                             } else {
                                 node.healthy = false;
+                                node.status = "down".to_string();
                                 node.last_error = Some(format!("HTTP {}", code));
                                 node.consecutive_failures += 1;
+                                push_health_sample(
+                                    &mut node.history,
+                                    "down",
+                                    Some(latency_ms),
+                                    Some(code),
+                                    Some(format!("HTTP {}", code)),
+                                );
                             }
                         }
                         Err(err) => {
                             node.healthy = false;
+                            node.status = "down".to_string();
                             node.last_status_code = None;
-                            node.last_error = Some(err.to_string());
+                            let err_str = err.to_string();
+                            node.last_error = Some(err_str.clone());
                             node.consecutive_failures += 1;
+                            push_health_sample(
+                                &mut node.history,
+                                "down",
+                                Some(latency_ms),
+                                None,
+                                sanitize_public_error(None, Some(&err_str), None),
+                            );
                         }
                     }
+                    node.uptime_percent = compute_uptime_percent(&node.history);
                 }
             }
         }
@@ -390,6 +518,11 @@ impl ProxyProbeMonitor {
                 if !is_admin {
                     n.config.probe_url = "***REDACTED***".to_string();
                     n.config.upstream_url = "***REDACTED***".to_string();
+                    n.last_error = sanitize_public_error(
+                        n.last_status_code,
+                        n.last_error.as_deref(),
+                        None,
+                    );
                 }
                 n
             })

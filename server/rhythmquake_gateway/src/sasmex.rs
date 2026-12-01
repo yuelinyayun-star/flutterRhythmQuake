@@ -1034,3 +1034,281 @@ pub fn canonical_json_fingerprint(value: &Value) -> String {
     let compact = serde_json::to_vec(&sorted).unwrap_or_default();
     sha256_hex(&compact)
 }
+
+// ============================================================================
+// 4. Firestore WebChannel Listen/channel Incremental Stream Parser
+//    Matches Firebase JS SDK `onSnapshot` push stream (0 idle document reads)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum WebChannelEvent {
+    SessionInit {
+        sid: String,
+        keepalive_ms: Option<u64>,
+    },
+    DocumentChange {
+        raw_document: Value,
+    },
+    TargetAdded,
+    TargetCurrent,
+    TargetRemoved {
+        code: Option<i64>,
+        message: Option<String>,
+    },
+    Noop,
+    Stop,
+    Error {
+        code: Option<i64>,
+        status: Option<String>,
+        message: String,
+    },
+}
+
+#[derive(Default)]
+pub struct WebChannelFrameParser {
+    raw_bytes: Vec<u8>,
+    text_buf: String,
+    expected_utf16_len: Option<usize>,
+    pub last_aid: i64,
+}
+
+impl WebChannelFrameParser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> Result<Vec<WebChannelEvent>, String> {
+        self.raw_bytes.extend_from_slice(bytes);
+        self.drain_valid_utf8();
+
+        let mut events = Vec::new();
+        loop {
+            if self.expected_utf16_len.is_none() {
+                // Trim leading whitespace/newlines between length-prefixed frames
+                let trimmed_start = self
+                    .text_buf
+                    .find(|c: char| !c.is_ascii_whitespace())
+                    .unwrap_or(self.text_buf.len());
+                if trimmed_start > 0 {
+                    self.text_buf.drain(..trimmed_start);
+                }
+                if self.text_buf.is_empty() {
+                    break;
+                }
+                // Guard against non-WebChannel raw JSON/HTML error payloads
+                let first = self.text_buf.as_bytes()[0];
+                if !first.is_ascii_digit() {
+                    if let Ok(val) = serde_json::from_str::<Value>(&self.text_buf) {
+                        self.text_buf.clear();
+                        if let Some(err) = extract_webchannel_error(&val) {
+                            events.push(err);
+                            break;
+                        }
+                    }
+                    // Wait for more bytes unless buffer is clearly non-JSON garbage
+                    if self.text_buf.len() > 8192 {
+                        let snippet: String = self.text_buf.chars().take(160).collect();
+                        self.text_buf.clear();
+                        return Err(format!("Unexpected WebChannel stream payload: {}", snippet));
+                    }
+                    break;
+                }
+                let Some(nl_pos) = self.text_buf.find('\n') else {
+                    if self.text_buf.len() > 32 {
+                        return Err("Invalid WebChannel frame length header".to_string());
+                    }
+                    break;
+                };
+                let len_str = self.text_buf[..nl_pos].trim();
+                let frame_len = len_str
+                    .parse::<usize>()
+                    .map_err(|_| format!("Invalid WebChannel frame length: {:?}", len_str))?;
+                if frame_len > 8 * 1024 * 1024 {
+                    return Err(format!("WebChannel frame too large: {} chars", frame_len));
+                }
+                self.text_buf.drain(..=nl_pos);
+                self.expected_utf16_len = Some(frame_len);
+            }
+
+            let target_len = self.expected_utf16_len.unwrap();
+            let mut utf16_acc = 0usize;
+            let mut byte_end = None;
+            for (idx, ch) in self.text_buf.char_indices() {
+                utf16_acc += ch.len_utf16();
+                if utf16_acc >= target_len {
+                    byte_end = Some(idx + ch.len_utf8());
+                    break;
+                }
+            }
+
+            let Some(end_idx) = byte_end else {
+                // Need more bytes for this frame
+                break;
+            };
+
+            let frame_str: String = self.text_buf.drain(..end_idx).collect();
+            self.expected_utf16_len = None;
+
+            let parsed: Value = serde_json::from_str(frame_str.trim())
+                .map_err(|e| format!("Failed to parse WebChannel JSON frame: {}", e))?;
+            self.decode_envelope(&parsed, &mut events);
+        }
+
+        Ok(events)
+    }
+
+    fn drain_valid_utf8(&mut self) {
+        if self.raw_bytes.is_empty() {
+            return;
+        }
+        match std::str::from_utf8(&self.raw_bytes) {
+            Ok(valid) => {
+                self.text_buf.push_str(valid);
+                self.raw_bytes.clear();
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(valid) = std::str::from_utf8(&self.raw_bytes[..valid_up_to]) {
+                        self.text_buf.push_str(valid);
+                    }
+                    self.raw_bytes.drain(..valid_up_to);
+                }
+                // If invalid byte sequence (not merely truncated), skip the bad byte
+                if let Some(err_len) = err.error_len() {
+                    self.text_buf.push('\u{FFFD}');
+                    self.raw_bytes.drain(..err_len);
+                }
+            }
+        }
+    }
+
+    fn decode_envelope(&mut self, value: &Value, out: &mut Vec<WebChannelEvent>) {
+        if let Some(err) = extract_webchannel_error(value) {
+            out.push(err);
+            return;
+        }
+        let Some(outer) = value.as_array() else {
+            return;
+        };
+        for item in outer {
+            let Some(pair) = item.as_array() else {
+                continue;
+            };
+            if pair.len() < 2 {
+                continue;
+            }
+            if let Some(aid) = pair[0].as_i64() {
+                if aid > self.last_aid {
+                    self.last_aid = aid;
+                }
+            }
+            let Some(payload_arr) = pair[1].as_array() else {
+                continue;
+            };
+            if payload_arr.is_empty() {
+                continue;
+            }
+            // Control frames: ["c", sid, ...], ["noop"], ["stop"]
+            if let Some(tag) = payload_arr[0].as_str() {
+                match tag {
+                    "c" => {
+                        if let Some(sid) = payload_arr.get(1).and_then(|v| v.as_str()) {
+                            let keepalive_ms = payload_arr.get(5).and_then(|v| v.as_u64());
+                            out.push(WebChannelEvent::SessionInit {
+                                sid: sid.to_string(),
+                                keepalive_ms,
+                            });
+                        }
+                    }
+                    "noop" => out.push(WebChannelEvent::Noop),
+                    "stop" => out.push(WebChannelEvent::Stop),
+                    _ => {}
+                }
+                continue;
+            }
+
+            // Data frames: [{ "documentChange": ... }], [{ "targetChange": ... }], [{ "error": ... }]
+            for msg in payload_arr {
+                if let Some(err) = extract_webchannel_error(msg) {
+                    out.push(err);
+                    continue;
+                }
+                if let Some(doc) = msg
+                    .get("documentChange")
+                    .and_then(|dc| dc.get("document"))
+                {
+                    out.push(WebChannelEvent::DocumentChange {
+                        raw_document: doc.clone(),
+                    });
+                }
+                if let Some(tc) = msg.get("targetChange") {
+                    let change_type = tc
+                        .get("targetChangeType")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    match change_type {
+                        "ADD" => out.push(WebChannelEvent::TargetAdded),
+                        "CURRENT" => out.push(WebChannelEvent::TargetCurrent),
+                        "REMOVE" => {
+                            let cause = tc.get("cause");
+                            let code = cause.and_then(|c| c.get("code")).and_then(|v| v.as_i64());
+                            let message = cause
+                                .and_then(|c| c.get("message"))
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string());
+                            out.push(WebChannelEvent::TargetRemoved { code, message });
+                        }
+                        _ => {
+                            // Pure readTime / resumeToken heartbeat targetChange
+                            if tc.get("readTime").is_some() {
+                                out.push(WebChannelEvent::Noop);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_webchannel_error(value: &Value) -> Option<WebChannelEvent> {
+    let err_obj = value.get("error").or_else(|| value.get("status"))?;
+    let obj = err_obj.as_object()?;
+    let code = obj.get("code").and_then(|v| v.as_i64());
+    let status = obj
+        .get("status")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let message = obj
+        .get("message")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "Firestore Listen error".to_string());
+    if code.is_none() && status.is_none() && message.is_empty() {
+        return None;
+    }
+    Some(WebChannelEvent::Error {
+        code,
+        status,
+        message,
+    })
+}
+
+pub fn is_quota_exhausted_code(code: Option<i64>, status: Option<&str>, message: Option<&str>) -> bool {
+    if matches!(code, Some(8) | Some(429)) {
+        return true;
+    }
+    if let Some(s) = status {
+        if s.eq_ignore_ascii_case("RESOURCE_EXHAUSTED") {
+            return true;
+        }
+    }
+    if let Some(m) = message {
+        let lower = m.to_ascii_lowercase();
+        if lower.contains("quota") || lower.contains("resource_exhausted") || lower.contains("429") {
+            return true;
+        }
+    }
+    false
+}

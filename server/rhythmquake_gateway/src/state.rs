@@ -17,11 +17,15 @@ use crate::kma::{
     format_kst_iso, format_kst_timestamp, frame_level_capacity, reject_html_response, Fetched,
     FrameHeader, KmaParseError, KmaServerClock, Station,
 };
-use crate::proxy_monitor::ProxyProbeMonitor;
+use crate::proxy_monitor::{
+    compute_uptime_percent, push_health_sample, sanitize_public_error, HealthSample,
+    ProxyProbeMonitor, HEALTH_HISTORY_CAP,
+};
 use crate::sasmex::{
-    canonical_json_fingerprint, event_is_current, parse_alert_list, parse_alert_summary,
-    parse_cap_xml, parse_firestore_document, parse_sasno_event, parse_sidesis_message,
-    parse_socket_io_frame, socket_url_with_engine_query, to_client_payload,
+    canonical_json_fingerprint, event_is_current, is_quota_exhausted_code, parse_alert_list,
+    parse_alert_summary, parse_cap_xml, parse_firestore_document, parse_sasno_event,
+    parse_sidesis_message, parse_socket_io_frame, socket_url_with_engine_query, to_client_payload,
+    WebChannelEvent, WebChannelFrameParser,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -158,6 +162,18 @@ impl RuntimeConfig {
         )
     }
 
+    pub fn firestore_database_path(&self) -> String {
+        format!("projects/{}/databases/(default)", self.sasno_project_id)
+    }
+
+    pub fn firestore_document_path(&self) -> String {
+        format!("{}/documents/app/events", self.firestore_database_path())
+    }
+
+    pub fn firestore_listen_channel_url(&self) -> &'static str {
+        "https://firestore.googleapis.com/google.firestore.v1.Firestore/Listen/channel"
+    }
+
     pub fn primary_endpoint(&self) -> String {
         if self.sasno_primary_source == "firestore" {
             self.firestore_document_url()
@@ -177,6 +193,12 @@ pub struct ClientInfo {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct ClientCountSample {
+    pub ts: String,
+    pub total: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct CommissionPost {
     pub id: u64,
     pub timestamp_utc: String,
@@ -185,6 +207,12 @@ pub struct CommissionPost {
     pub title: String,
     pub summary: String,
     pub payload: Value,
+    #[serde(skip_serializing)]
+    pub admin_only: bool,
+    #[serde(skip_serializing)]
+    pub public_title: Option<String>,
+    #[serde(skip_serializing)]
+    pub public_summary: Option<String>,
 }
 
 #[derive(Default)]
@@ -201,6 +229,7 @@ pub struct KmaRuntimeState {
     pub latest_frame_utc: Option<DateTime<Utc>>,
     pub latest_received_instant: Option<Instant>,
     pub last_official_status: Option<u16>,
+    pub last_error: Option<String>,
     pub consecutive_failures: u64,
     pub accepted_frames: u64,
     pub latest_pews_event: Option<Value>,
@@ -210,9 +239,18 @@ pub struct KmaRuntimeState {
     pub pews_detail_abort: Option<tokio::task::AbortHandle>,
     pub station_input: Option<(String, Fetched)>,
     pub station_attempt: Option<(String, Fetched)>,
+    pub history: VecDeque<HealthSample>,
+    pub last_sample_instant: Option<Instant>,
+    pub was_degraded: bool,
 }
 
 pub struct SasnoFirestoreState {
+    pub transport_mode: String,
+    pub connected: bool,
+    pub stream_sessions: u64,
+    pub frames_received: u64,
+    pub last_latency_ms: Option<f64>,
+    pub last_latency_probe_at: Option<DateTime<Utc>>,
     pub latest_event: Option<Value>,
     pub latest_fingerprint: Option<String>,
     pub last_poll_at: Option<DateTime<Utc>>,
@@ -229,11 +267,20 @@ pub struct SasnoFirestoreState {
     pub next_attempt_at: Option<String>,
     pub highest_epoch_ms: i64,
     pub seen_fingerprints: VecDeque<String>,
+    pub history: VecDeque<HealthSample>,
+    pub last_sample_instant: Option<Instant>,
+    pub was_degraded: bool,
 }
 
 impl Default for SasnoFirestoreState {
     fn default() -> Self {
         Self {
+            transport_mode: "firestore-listen".to_string(),
+            connected: false,
+            stream_sessions: 0,
+            frames_received: 0,
+            last_latency_ms: None,
+            last_latency_probe_at: None,
             latest_event: None,
             latest_fingerprint: None,
             last_poll_at: None,
@@ -250,6 +297,9 @@ impl Default for SasnoFirestoreState {
             next_attempt_at: None,
             highest_epoch_ms: 0,
             seen_fingerprints: VecDeque::new(),
+            history: VecDeque::with_capacity(HEALTH_HISTORY_CAP),
+            last_sample_instant: None,
+            was_degraded: false,
         }
     }
 }
@@ -259,6 +309,8 @@ impl SasnoFirestoreState {
         json!({
             "source": "sasmex",
             "Data": self.latest_event,
+            "transportMode": self.transport_mode,
+            "connected": self.connected,
             "lastPollAtUtc": self.last_poll_at.map(|d| d.to_rfc3339()),
             "lastChangeAtUtc": self.last_change_at.map(|d| d.to_rfc3339()),
             "fingerprint": self.latest_fingerprint,
@@ -269,9 +321,10 @@ impl SasnoFirestoreState {
         let age = self
             .last_poll_at
             .map(|d| ((Utc::now() - d).num_milliseconds().max(0) as f64) / 1000.0);
-        let healthy = age
-            .map(|a| a <= stale_after_seconds && self.last_error.is_none())
-            .unwrap_or(false);
+        let healthy = self.connected
+            && age
+                .map(|a| a <= stale_after_seconds && self.last_error.is_none())
+                .unwrap_or(false);
         let age_rounded = age.map(|a| (a * 1000.0).round() / 1000.0);
         let latest_id = self
             .latest_event
@@ -279,13 +332,42 @@ impl SasnoFirestoreState {
             .and_then(|e| e.get("id"))
             .cloned()
             .unwrap_or(Value::Null);
+        let status_str = if healthy {
+            "ok"
+        } else if self.last_http_status == Some(429) {
+            "degraded"
+        } else if self.consecutive_failures >= 3 {
+            "down"
+        } else {
+            "degraded"
+        };
+        let status_summary = if healthy {
+            None
+        } else {
+            sanitize_public_error(
+                self.last_http_status,
+                self.last_error.as_deref(),
+                if self.consecutive_failures > 0 {
+                    Some(self.retry_delay_seconds)
+                } else {
+                    None
+                },
+            )
+        };
         json!({
-            "status": if healthy { "ok" } else { "degraded" },
+            "status": status_str,
             "healthy": healthy,
+            "transportMode": self.transport_mode,
+            "connected": self.connected,
+            "streamSessions": self.stream_sessions,
+            "framesReceived": self.frames_received,
+            "latencyMs": self.last_latency_ms,
+            "lastLatencyProbeAtUtc": self.last_latency_probe_at.map(|d| d.to_rfc3339()),
             "lastPollAtUtc": self.last_poll_at.map(|d| d.to_rfc3339()),
             "lastChangeAtUtc": self.last_change_at.map(|d| d.to_rfc3339()),
             "lastPollAgeSeconds": age_rounded,
             "lastError": self.last_error,
+            "statusSummary": status_summary,
             "consecutiveFailures": self.consecutive_failures,
             "acceptedUpdates": self.accepted_updates,
             "latestEventId": latest_id,
@@ -296,6 +378,8 @@ impl SasnoFirestoreState {
             "httpStatus": self.last_http_status,
             "retryDelaySeconds": self.retry_delay_seconds,
             "nextAttemptAtUtc": self.next_attempt_at,
+            "uptimePercent": compute_uptime_percent(&self.history),
+            "history": self.history,
         })
     }
 }
@@ -320,6 +404,8 @@ pub struct SidesisRealtimeState {
     pub duplicate_eew_frames: u64,
     pub last_business_at: Option<DateTime<Utc>>,
     pub seen_fingerprints: VecDeque<String>,
+    pub history: VecDeque<HealthSample>,
+    pub last_sample_instant: Option<Instant>,
 }
 
 impl SidesisRealtimeState {
@@ -349,18 +435,27 @@ impl SidesisRealtimeState {
             .and_then(|e| e.get("id"))
             .cloned()
             .unwrap_or(Value::Null);
+        let status_summary = if healthy {
+            None
+        } else {
+            sanitize_public_error(None, self.last_error.as_deref(), None)
+        };
         json!({
-            "status": if healthy { "ok" } else { "degraded" },
+            "status": if healthy { "ok" } else if self.consecutive_failures >= 3 { "down" } else { "degraded" },
             "healthy": healthy,
+            "transportMode": "socket-io",
             "endpoint": "wss://sidesis.iigea.org/socket.io/",
             "connected": self.connected,
             "lastFrameAtUtc": self.last_frame_at.map(|d| d.to_rfc3339()),
             "lastChangeAtUtc": self.last_change_at.map(|d| d.to_rfc3339()),
             "lastFrameAgeSeconds": age_rounded,
             "lastError": self.last_error,
+            "statusSummary": status_summary,
             "consecutiveFailures": self.consecutive_failures,
             "acceptedUpdates": self.accepted_updates,
             "latestEventId": latest_id,
+            "uptimePercent": compute_uptime_percent(&self.history),
+            "history": self.history,
         })
     }
 }
@@ -379,6 +474,7 @@ pub struct SasmexCapState {
     pub known_alert_summaries: BTreeMap<String, String>,
     pub event_fingerprints: BTreeMap<String, String>,
     pub recent_fingerprints: VecDeque<String>,
+    pub history: VecDeque<HealthSample>,
 }
 
 impl SasmexCapState {
@@ -407,7 +503,7 @@ impl SasmexCapState {
             .cloned()
             .unwrap_or(Value::Null);
         json!({
-            "status": if healthy { "ok" } else { "degraded" },
+            "status": if healthy { "ok" } else if self.consecutive_failures >= 3 { "down" } else { "degraded" },
             "healthy": healthy,
             "lastPollAtUtc": self.last_poll_at.map(|d| d.to_rfc3339()),
             "lastChangeAtUtc": self.last_change_at.map(|d| d.to_rfc3339()),
@@ -418,6 +514,8 @@ impl SasmexCapState {
             "latestEventId": latest_id,
             "alertIndexInitialized": self.alert_index_initialized,
             "alertIndexCount": self.alert_index_count,
+            "uptimePercent": compute_uptime_percent(&self.history),
+            "history": self.history,
         })
     }
 }
@@ -441,6 +539,7 @@ pub struct GatewayState {
     pub http_client: Client,
     pub next_client_id: AtomicU64,
     pub clients: Mutex<BTreeMap<u64, (ClientInfo, mpsc::Sender<()>)>>,
+    pub client_history: Mutex<VecDeque<ClientCountSample>>,
     pub next_post_id: AtomicU64,
     pub commission_feed: Mutex<VecDeque<CommissionPost>>,
     pub config_notify: Notify,
@@ -502,20 +601,37 @@ impl GatewayState {
             http_client,
             next_client_id: AtomicU64::new(1),
             clients: Mutex::new(BTreeMap::new()),
+            client_history: Mutex::new(VecDeque::with_capacity(64)),
             next_post_id: AtomicU64::new(1),
             commission_feed: Mutex::new(VecDeque::with_capacity(120)),
             config_notify: Notify::new(),
         });
 
-        state.push_commission(
+        state.record_client_count_sample();
+        state.push_commission_ex(
             "SYSTEM",
             "INFO",
             "[核心] RhythmQuake Rust 高性能网关已上线",
             "KMA PEWS / SASMEX 双源实时观测 / Web 反向代理探针已完成初始化。",
             json!({ "version": "2.0.0", "engine": "Axum + Tokio" }),
+            false,
+            Some("[核心] RhythmQuake 高性能网关已上线".to_string()),
+            Some("KMA PEWS 与 SASMEX 实时预警 API 通道已完成初始化。".to_string()),
         );
 
         state
+    }
+
+    pub fn record_client_count_sample(&self) {
+        let total = self.clients.lock().unwrap().len();
+        let mut hist = self.client_history.lock().unwrap();
+        hist.push_back(ClientCountSample {
+            ts: Utc::now().to_rfc3339(),
+            total,
+        });
+        while hist.len() > HEALTH_HISTORY_CAP {
+            hist.pop_front();
+        }
     }
 
     pub fn push_commission(
@@ -526,6 +642,22 @@ impl GatewayState {
         summary: impl Into<String>,
         payload: Value,
     ) {
+        let admin_only = matches!(channel, "KMA-ANOMALY" | "ADMIN");
+        self.push_commission_ex(channel, level, title, summary, payload, admin_only, None, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_commission_ex(
+        &self,
+        channel: &str,
+        level: &str,
+        title: impl Into<String>,
+        summary: impl Into<String>,
+        payload: Value,
+        admin_only: bool,
+        public_title: Option<String>,
+        public_summary: Option<String>,
+    ) {
         let id = self.next_post_id.fetch_add(1, Ordering::Relaxed);
         let post = CommissionPost {
             id,
@@ -535,10 +667,13 @@ impl GatewayState {
             title: title.into(),
             summary: summary.into(),
             payload,
+            admin_only,
+            public_title,
+            public_summary,
         };
         if let Ok(serialized) = serde_json::to_string(&json!({
             "type": "commission_post",
-            "post": &post,
+            "id": post.id,
         })) {
             let _ = self.interknot_tx.send(serialized);
         }
@@ -560,6 +695,7 @@ impl GatewayState {
             messages_sent: 0,
         };
         self.clients.lock().unwrap().insert(id, (info, kill_tx));
+        self.record_client_count_sample();
         (id, kill_rx)
     }
 
@@ -571,11 +707,13 @@ impl GatewayState {
 
     pub fn unregister_client(&self, id: u64) {
         self.clients.lock().unwrap().remove(&id);
+        self.record_client_count_sample();
     }
 
     pub fn kick_client(&self, id: u64) -> bool {
         if let Some((_, tx)) = self.clients.lock().unwrap().remove(&id) {
             let _ = tx.try_send(());
+            self.record_client_count_sample();
             true
         } else {
             false
@@ -748,7 +886,10 @@ impl GatewayState {
             station_count,
             consecutive_failures,
             last_official_status,
+            last_error,
             accepted_frames,
+            uptime_percent,
+            history,
         ) = {
             let kma = self.kma.read().unwrap();
             let age = kma
@@ -771,7 +912,10 @@ impl GatewayState {
                 kma.stations.len(),
                 kma.consecutive_failures,
                 kma.last_official_status,
+                kma.last_error.clone(),
                 kma.accepted_frames,
+                compute_uptime_percent(&kma.history),
+                kma.history.clone(),
             )
         };
 
@@ -781,9 +925,28 @@ impl GatewayState {
             .unwrap()
             .health(sasmex_stale_after_seconds);
         let sasno_health = self.sasmex_realtime_health();
+        let status_str = if healthy {
+            "ok"
+        } else if consecutive_failures >= 5 {
+            "down"
+        } else {
+            "degraded"
+        };
+        let status_summary = if healthy {
+            None
+        } else {
+            sanitize_public_error(last_official_status, last_error.as_deref(), None)
+                .or_else(|| {
+                    if !clock_synced {
+                        Some("正在与韩国气象厅同步 KMA-ST 时钟".to_string())
+                    } else {
+                        Some("测站帧同步延迟，正在重试".to_string())
+                    }
+                })
+        };
 
         let payload = json!({
-            "status": if healthy { "ok" } else { "degraded" },
+            "status": status_str,
             "timeSource": "KMA-ST",
             "clockSynced": clock_synced,
             "lastClockSyncUtc": last_clock_sync_utc,
@@ -794,7 +957,11 @@ impl GatewayState {
             "clientCount": self.channel_client_count("kma-station"),
             "consecutiveFailures": consecutive_failures,
             "lastOfficialHttpStatus": last_official_status,
+            "lastError": last_error,
+            "statusSummary": status_summary,
             "acceptedFrames": accepted_frames,
+            "uptimePercent": uptime_percent,
+            "history": history,
             "anomalyArchive": self.anomaly_archive.status(),
             "sasmexArchive": self.sasmex_archive.status(),
             "sasmexCap": cap_health,
@@ -1323,8 +1490,15 @@ impl GatewayState {
         let md5 = canonical_data_md5(&timestamp_kst, &mmi);
         let max_mmi = mmi.iter().copied().max().unwrap_or(-3);
 
-        {
+        let recovered = {
             let mut kma = self.kma.write().unwrap();
+            let rtt_ms = response
+                .map(|r| (r.round_trip_seconds * 1000.0 * 10.0).round() / 10.0)
+                .or_else(|| {
+                    kma.clock
+                        .last_round_trip_seconds
+                        .map(|s| (s * 1000.0 * 10.0).round() / 10.0)
+                });
             kma.latest_data = Some(data);
             kma.latest_raw_mmi = Some(raw_mmi);
             kma.latest_timestamp_utc = Some(timestamp_utc);
@@ -1334,7 +1508,30 @@ impl GatewayState {
             kma.latest_frame_utc = Some(stamp_utc);
             kma.latest_received_instant = Some(Instant::now());
             kma.consecutive_failures = 0;
+            kma.last_error = None;
             kma.accepted_frames += 1;
+            let was_deg = kma.was_degraded;
+            kma.was_degraded = false;
+            let sample_due = was_deg
+                || kma
+                    .last_sample_instant
+                    .map(|t| t.elapsed() >= Duration::from_secs(15))
+                    .unwrap_or(true);
+            if sample_due {
+                kma.last_sample_instant = Some(Instant::now());
+                let code = kma.last_official_status.or(Some(200));
+                push_health_sample(&mut kma.history, "ok", rtt_ms, code, None);
+            }
+            was_deg
+        };
+        if recovered {
+            self.push_commission(
+                "KMA-STATION",
+                "INFO",
+                "[恢复] KMA PEWS 实时测站流已恢复正常",
+                "韩国气象厅实时二进制帧已重新同步并持续接收。",
+                json!({ "status": "ok" }),
+            );
         }
 
         let update_msg = self.kma_data_message("update");
@@ -1460,17 +1657,51 @@ impl GatewayState {
                 }
 
                 if !accepted {
-                    let failures = {
+                    let (failures, entered_degraded) = {
                         let mut kma = state.kma.write().unwrap();
                         kma.consecutive_failures += 1;
-                        kma.consecutive_failures
+                        let f = kma.consecutive_failures;
+                        let sample_due = kma
+                            .last_sample_instant
+                            .map(|t| t.elapsed() >= Duration::from_secs(15))
+                            .unwrap_or(true);
+                        if f >= 3 && sample_due {
+                            kma.last_sample_instant = Some(Instant::now());
+                            let code = kma.last_official_status;
+                            let st = if f >= 5 { "down" } else { "degraded" };
+                            let note = sanitize_public_error(code, kma.last_error.as_deref(), None);
+                            push_health_sample(&mut kma.history, st, None, code, note);
+                        }
+                        let entered = f >= 5 && !kma.was_degraded;
+                        if entered {
+                            kma.was_degraded = true;
+                        }
+                        (f, entered)
                     };
+                    if entered_degraded {
+                        let status_code = state.kma.read().unwrap().last_official_status;
+                        state.push_commission(
+                            "KMA-STATION",
+                            "WARN",
+                            "[降级] KMA PEWS 连续拉帧失败",
+                            format!(
+                                "已连续 {} 次未获取到有效测站帧 (HTTP {})，正在尝试重校时钟。",
+                                failures,
+                                status_code
+                                    .map(|c| c.to_string())
+                                    .unwrap_or_else(|| "--".to_string())
+                            ),
+                            json!({ "consecutiveFailures": failures, "httpStatus": status_code }),
+                        );
+                    }
                     let resync_due = last_resync_attempt
                         .map(|t| t.elapsed() >= Duration::from_secs(30))
                         .unwrap_or(true);
                     if failures >= 3 && resync_due {
                         last_resync_attempt = Some(Instant::now());
-                        let _ = state.kma_synchronize_clock().await;
+                        if let Err(err) = state.kma_synchronize_clock().await {
+                            state.kma.write().unwrap().last_error = Some(err);
+                        }
                     }
                 } else {
                     last_resync_attempt = None;
@@ -1481,7 +1712,386 @@ impl GatewayState {
         });
     }
 
+    fn record_sasno_error(
+        &self,
+        http_status: Option<u16>,
+        error_msg: String,
+        retry_after_secs: f64,
+        base_poll_secs: f64,
+    ) -> f64 {
+        let (delay, entered_degraded, failures) = {
+            let mut fs = self.sasno_fs.write().unwrap();
+            fs.connected = false;
+            fs.last_http_status = http_status;
+            fs.consecutive_failures += 1;
+            fs.last_error = Some(error_msg.clone());
+            let (base, maximum) = if http_status == Some(429) {
+                (60.0, 900.0)
+            } else {
+                (5.0, 300.0)
+            };
+            let exp = 2.0f64.powi((fs.consecutive_failures.saturating_sub(1)).min(10) as i32);
+            let delay = (base_poll_secs.max(base) * exp)
+                .min(maximum)
+                .max(retry_after_secs);
+            fs.retry_delay_seconds = delay;
+            let next_dt = Utc::now() + ChronoDuration::milliseconds((delay * 1000.0) as i64);
+            fs.next_attempt_at = Some(next_dt.to_rfc3339());
+
+            let sample_status = if http_status == Some(429) || fs.consecutive_failures < 3 {
+                "degraded"
+            } else {
+                "down"
+            };
+            let note = sanitize_public_error(http_status, Some(&error_msg), Some(delay));
+            let lat = fs.last_latency_ms;
+            push_health_sample(&mut fs.history, sample_status, lat, http_status, note);
+            fs.last_sample_instant = Some(Instant::now());
+
+            let entered = !fs.was_degraded;
+            fs.was_degraded = true;
+            (delay, entered, fs.consecutive_failures)
+        };
+
+        if entered_degraded {
+            let (admin_title, admin_summary, pub_title, pub_summary) = if http_status == Some(429) {
+                (
+                    "[限流] SASNO Firestore 触发 HTTP 429 配额保护".to_string(),
+                    format!(
+                        "上游 Firestore 返回 HTTP 429 (RESOURCE_EXHAUSTED)，已进入指数退避，将在 {:.0}s 后重试。",
+                        delay
+                    ),
+                    "[限流] SASMEX 预警 API 触发上游限流 (HTTP 429)".to_string(),
+                    format!(
+                        "SASMEX 预警通道上游触发限流保护 (HTTP 429)，已自动退避，将在 {:.0}s 后重试。",
+                        delay
+                    ),
+                )
+            } else {
+                (
+                    "[降级] SASNO Firestore 实时长连接异常".to_string(),
+                    format!(
+                        "Firestore Listen 流中断 (连续 {} 次)，将在 {:.0}s 后自动重连。",
+                        failures, delay
+                    ),
+                    "[波动] SASMEX 预警 API 连接波动".to_string(),
+                    format!(
+                        "SASMEX 预警通道上游连接异常 (连续 {} 次)，将在 {:.0}s 后自动重连。",
+                        failures, delay
+                    ),
+                )
+            };
+            self.push_commission_ex(
+                "SASMEX-EEW",
+                if http_status == Some(429) { "WARN" } else { "ERROR" },
+                admin_title,
+                admin_summary,
+                json!({
+                    "httpStatus": http_status,
+                    "retryDelaySeconds": delay,
+                    "consecutiveFailures": failures,
+                    "error": error_msg,
+                }),
+                false,
+                Some(pub_title),
+                Some(pub_summary),
+            );
+        }
+
+        delay
+    }
+
+    fn mark_sasno_contact(&self, sample_note: Option<String>) {
+        let now = Utc::now();
+        let recovered = {
+            let mut fs = self.sasno_fs.write().unwrap();
+            fs.connected = true;
+            fs.last_http_status = Some(200);
+            fs.last_poll_at = Some(now);
+            fs.last_error = None;
+            fs.consecutive_failures = 0;
+            fs.next_attempt_at = None;
+            fs.frames_received += 1;
+            let was_deg = fs.was_degraded;
+            fs.was_degraded = false;
+            let sample_due = was_deg
+                || fs
+                    .last_sample_instant
+                    .map(|t| t.elapsed() >= Duration::from_secs(25))
+                    .unwrap_or(true);
+            if sample_due {
+                fs.last_sample_instant = Some(Instant::now());
+                let lat = fs.last_latency_ms;
+                push_health_sample(&mut fs.history, "ok", lat, Some(200), sample_note);
+            }
+            was_deg
+        };
+        if recovered {
+            self.push_commission_ex(
+                "SASMEX-EEW",
+                "INFO",
+                "[恢复] SASNO Firestore 实时推送流已恢复在线",
+                "Firestore WebChannel Listen 长连接已重新建立，零空转配额消耗。",
+                json!({ "status": "ok", "transportMode": "firestore-listen" }),
+                false,
+                Some("[恢复] SASMEX 预警通道已恢复正常在线".to_string()),
+                Some("SASMEX 实时预警通道已恢复连接并正常运行。".to_string()),
+            );
+        }
+    }
+
+    fn process_sasno_firestore_document(
+        &self,
+        raw_doc: &Value,
+        raw_bytes: &[u8],
+        doc_url: &str,
+        rtt_secs: f64,
+        dual_enabled: bool,
+        is_primary: bool,
+        sasmex_enabled: bool,
+        cmp_dir: Option<&PathBuf>,
+        compare_fs_fingerprint: &mut Option<String>,
+    ) -> Result<(), String> {
+        let now = Utc::now();
+        let received_at_utc = now.to_rfc3339();
+
+        let doc = parse_firestore_document(raw_doc)?;
+        let mut event = parse_sasno_event(&doc)?;
+        let src = doc
+            .get("SASNOEVENTDATA")
+            .or_else(|| doc.get("sasnoeventdata"))
+            .unwrap_or(&doc);
+        if src.get("isSimulation").and_then(|v| v.as_bool()) == Some(true)
+            || src.get("isReplay").and_then(|v| v.as_bool()) == Some(true)
+        {
+            return Err("SASNO document is explicitly marked simulation/replay".to_string());
+        }
+        if let Some(ut) = raw_doc.get("updateTime") {
+            if let Some(obj) = event.as_object_mut() {
+                obj.insert("updated".to_string(), ut.clone());
+            }
+        }
+
+        // Dual-monitor comparison tracking
+        if dual_enabled {
+            if let Some(fields) = raw_doc.get("fields") {
+                let fp = canonical_json_fingerprint(fields);
+                if compare_fs_fingerprint.as_ref() != Some(&fp) {
+                    let is_base = compare_fs_fingerprint.is_none();
+                    if !is_base {
+                        let mut origs = BTreeMap::new();
+                        origs.insert(
+                            "raw/firestore-document.json".to_string(),
+                            raw_bytes.to_vec(),
+                        );
+                        origs.insert(
+                            "parsed.json".to_string(),
+                            serde_json::to_vec_pretty(&doc).unwrap_or_default(),
+                        );
+                        let epoch_ms = event
+                            .get("epochMs")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(now.timestamp_millis());
+                        let ev_dt = Utc
+                            .timestamp_millis_opt(epoch_ms)
+                            .single()
+                            .unwrap_or(now);
+                        let report = json!({
+                            "schemaVersion": 1,
+                            "transport": "firestore-listen",
+                            "recordKind": "change",
+                            "publishedToApp": false,
+                            "endpoint": doc_url,
+                            "httpStatus": 200,
+                            "receivedAtUtc": received_at_utc,
+                            "roundTripSeconds": rtt_secs,
+                            "originalSha256": sha256_hex(raw_bytes),
+                            "contentSha256": fp,
+                            "previousContentSha256": *compare_fs_fingerprint,
+                            "eventTimeUtc": ev_dt.to_rfc3339(),
+                            "eventDateBasis": "SASNOEVENTDATA.unix",
+                            "recordedAtUtc": Utc::now().to_rfc3339(),
+                        });
+                        self.compare_archive.submit(
+                            report,
+                            origs,
+                            ev_dt.format("%Y%m%dT%H%M%SZ").to_string(),
+                        );
+                    }
+                    if let Some(dir) = cmp_dir {
+                        let _ = atomic_write_bytes(
+                            &dir.join("firestore-latest.original.json"),
+                            raw_bytes,
+                        );
+                        if is_base {
+                            let _ = atomic_write_bytes(
+                                &dir.join("firestore-baseline.original.json"),
+                                raw_bytes,
+                            );
+                        }
+                    }
+                    *compare_fs_fingerprint = Some(fp);
+                }
+            }
+        }
+
+        // Primary relay state update
+        let fp = canonical_json_fingerprint(&doc);
+        let epoch_ms = event.get("epochMs").and_then(|v| v.as_i64()).unwrap_or(0);
+        let event_id = event
+            .get("eventId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        self.mark_sasno_contact(Some("实时数据同步".to_string()));
+
+        let should_publish = {
+            let mut fs = self.sasno_fs.write().unwrap();
+            fs.latest_document_event_id = Some(event_id.clone());
+            fs.latest_fingerprint = Some(fp.clone());
+
+            if !fs.baseline_initialized {
+                fs.baseline_initialized = true;
+                fs.highest_epoch_ms = epoch_ms;
+                fs.seen_fingerprints.push_back(fp);
+                false
+            } else if fs.seen_fingerprints.contains(&fp) {
+                fs.duplicate_contents += 1;
+                false
+            } else {
+                fs.seen_fingerprints.push_back(fp);
+                while fs.seen_fingerprints.len() > 64 {
+                    fs.seen_fingerprints.pop_front();
+                }
+                if epoch_ms < fs.highest_epoch_ms || !event_is_current(&event, now) {
+                    fs.ignored_old_events += 1;
+                    false
+                } else {
+                    fs.highest_epoch_ms = epoch_ms;
+                    fs.latest_event = Some(event.clone());
+                    fs.last_change_at = Some(now);
+                    fs.accepted_updates += 1;
+                    true
+                }
+            }
+        };
+
+        if should_publish && is_primary && sasmex_enabled {
+            let emitted = json!({
+                "type": "update",
+                "source": "sasmex",
+                "Data": event,
+            });
+            if let Ok(s) = serde_json::to_string(&emitted) {
+                let _ = self.sasmex_tx.send(s);
+            }
+            let ev_dt = Utc
+                .timestamp_millis_opt(epoch_ms)
+                .single()
+                .unwrap_or(now);
+            let mut origs = BTreeMap::new();
+            origs.insert(
+                "raw/firestore-document.json".to_string(),
+                raw_bytes.to_vec(),
+            );
+            origs.insert(
+                "parsed.json".to_string(),
+                serde_json::to_vec_pretty(&event).unwrap_or_default(),
+            );
+            origs.insert(
+                "emitted.json".to_string(),
+                serde_json::to_vec_pretty(&emitted).unwrap_or_default(),
+            );
+            let report = json!({
+                "schemaVersion": 1,
+                "source": "sasmex",
+                "transport": "firestore-listen",
+                "publishedToApp": true,
+                "endpoint": doc_url,
+                "eventTimeUtc": ev_dt.to_rfc3339(),
+                "eventDateBasis": "SASNOEVENTDATA.unix",
+                "recordedAtUtc": received_at_utc,
+                "eventId": event_id,
+                "rawDocument": "raw/firestore-document.json",
+                "parsedJson": "parsed.json",
+                "emittedJson": "emitted.json",
+            });
+            self.sasmex_archive.submit(
+                report,
+                origs,
+                ev_dt.format("%Y%m%dT%H%M%SZ").to_string(),
+            );
+            let alert_title = format!(
+                "【SASMEX预警】{} ({})",
+                event
+                    .get("region")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Mexico"),
+                event
+                    .get("intensidad")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Alert")
+            );
+            self.push_commission_ex(
+                "SASMEX-EEW",
+                "ALERT",
+                alert_title.clone(),
+                "已通过 SASNO Firestore Listen 实时推送至客户端并归档",
+                emitted,
+                false,
+                Some(alert_title),
+                Some("已向 /sasmex-eew 实时推送通道广播最新墨西哥地震预警。".to_string()),
+            );
+        }
+
+        Ok(())
+    }
+
     fn spawn_sasno_firestore_poller(self: &Arc<Self>) {
+        // Companion 60s zero-quota latency probe matching mapa.sasno.net (SASNO_SONDEO_LATENCIA = 60000ms)
+        let probe_state = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                let active = {
+                    let cfg = probe_state.config.read().unwrap();
+                    cfg.sasmex_enabled || cfg.dual_monitor_enabled
+                };
+                if active {
+                    let probe_url = format!(
+                        "https://firestore.googleapis.com/generate_204?t={}",
+                        Utc::now().timestamp_millis()
+                    );
+                    let t0 = Instant::now();
+                    if let Ok(resp) = probe_state
+                        .http_client
+                        .get(&probe_url)
+                        .timeout(Duration::from_secs(10))
+                        .header("User-Agent", "RhythmQuake-SASNO-Realtime/2.0-Rust")
+                        .header("Cache-Control", "no-store")
+                        .send()
+                        .await
+                    {
+                        if resp.status().as_u16() == 204 || resp.status().is_success() {
+                            let ms = (t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+                            let mut fs = probe_state.sasno_fs.write().unwrap();
+                            fs.last_latency_ms = Some(ms);
+                            fs.last_latency_probe_at = Some(Utc::now());
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+
+        // Dedicated streaming HTTP client (no short overall request timeout; per-chunk watchdog enforces 90s limit)
+        let stream_client = Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_max_idle_per_host(2)
+            .build()
+            .expect("Failed to initialize Firestore Listen streaming client");
+
         let state = Arc::clone(self);
         tokio::spawn(async move {
             // Load comparison baseline snapshot if sasmex_compare_directory exists
@@ -1507,325 +2117,421 @@ impl GatewayState {
                 }
             }
 
+            let mut rid_counter: u32 = 10000 + (Utc::now().timestamp_subsec_millis() % 70000);
+
             loop {
-                let (sasmex_enabled, dual_enabled, doc_url, poll_secs, timeout_secs, is_primary, cmp_dir) = {
+                let (
+                    sasmex_enabled,
+                    dual_enabled,
+                    db_path,
+                    doc_path,
+                    doc_url,
+                    channel_url,
+                    poll_secs,
+                    cmp_dir,
+                ) = {
                     let cfg = state.config.read().unwrap();
                     (
                         cfg.sasmex_enabled,
                         cfg.dual_monitor_enabled,
+                        cfg.firestore_database_path(),
+                        cfg.firestore_document_path(),
                         cfg.firestore_document_url(),
+                        cfg.firestore_listen_channel_url().to_string(),
                         cfg.sasno_poll_seconds,
-                        cfg.sasmex_timeout_seconds,
-                        cfg.sasno_primary_source == "firestore",
                         cfg.sasmex_compare_directory.clone(),
                     )
                 };
 
                 if !sasmex_enabled && !dual_enabled {
+                    state.sasno_fs.write().unwrap().connected = false;
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
 
-                let started = Instant::now();
-                let url_with_nonce = format!(
-                    "{}?_={}",
-                    doc_url,
-                    Utc::now().timestamp_nanos_opt().unwrap_or(0)
-                );
-                let res = state
-                    .http_client
-                    .get(&url_with_nonce)
-                    .timeout(Duration::from_secs_f64(timeout_secs.max(3.0)))
+                // Step 1: Firestore WebChannel Listen handshake (POST + addTarget)
+                rid_counter = rid_counter.wrapping_add(1);
+                let zx = format!("rq{}", Utc::now().timestamp_millis());
+                let listen_req = json!({
+                    "database": db_path,
+                    "addTarget": {
+                        "documents": {
+                            "documents": [doc_path]
+                        },
+                        "targetId": 2
+                    }
+                });
+                let handshake_started = Instant::now();
+                let post_res = stream_client
+                    .post(&channel_url)
+                    .timeout(Duration::from_secs(20))
+                    .query(&[
+                        ("database", db_path.as_str()),
+                        ("VER", "8"),
+                        ("RID", &rid_counter.to_string()),
+                        ("CVER", "22"),
+                        ("X-HTTP-Session-Id", "gsessionid"),
+                        ("zx", zx.as_str()),
+                        ("t", "1"),
+                    ])
+                    .header("X-Goog-Api-Client", "gl-js/ fire/10.12.2")
                     .header("User-Agent", "RhythmQuake-SASNO-Realtime/2.0-Rust")
-                    .header("Accept", "application/json")
-                    .header("Cache-Control", "no-cache")
+                    .form(&[
+                        ("count", "1"),
+                        ("ofs", "0"),
+                        ("req0___data__", &listen_req.to_string()),
+                    ])
                     .send()
                     .await;
 
-                let mut delay = poll_secs.max(1.0);
-                let now = Utc::now();
-                let received_at_utc = now.to_rfc3339();
-                let rtt = started.elapsed().as_secs_f64();
-
-                match res {
+                let (sid, gsessionid) = match post_res {
                     Ok(resp) => {
                         let status = resp.status().as_u16();
-                        let retry_after_hdr = resp
+                        let retry_after = resp
                             .headers()
                             .get("retry-after")
                             .and_then(|v| v.to_str().ok())
                             .and_then(|s| s.parse::<f64>().ok())
                             .unwrap_or(0.0);
+                        let gsession = resp
+                            .headers()
+                            .get("x-http-session-id")
+                            .and_then(|v| v.to_str().ok())
+                            .map(|s| s.to_string());
                         let body = resp.bytes().await.unwrap_or_default().to_vec();
 
                         if status != 200 {
-                            let mut fs = state.sasno_fs.write().unwrap();
-                            fs.last_http_status = Some(status);
-                            fs.consecutive_failures += 1;
-                            fs.last_error = Some(format!(
-                                "SASNO Firestore event document returned HTTP {}",
-                                status
-                            ));
-                            let (base, maximum) = if status == 429 {
-                                (60.0, 900.0)
-                            } else {
-                                (5.0, 300.0)
-                            };
-                            let exp = 2.0f64.powi((fs.consecutive_failures.saturating_sub(1)).min(10) as i32);
-                            delay = (poll_secs.max(base) * exp).min(maximum).max(retry_after_hdr);
-
                             if let Some(ref dir) = cmp_dir {
-                                let _ = atomic_write_bytes(&dir.join("firestore-error.original.json"), &body);
+                                let _ = atomic_write_bytes(
+                                    &dir.join("firestore-error.original.json"),
+                                    &body,
+                                );
                             }
-                        } else {
-                            // Parse Firestore JSON
-                            let parse_res: Result<(Value, Value, Value), String> = (|| {
-                                let raw_doc: Value = serde_json::from_slice(&body)
-                                    .map_err(|e| format!("Invalid JSON: {}", e))?;
-                                let doc = parse_firestore_document(&raw_doc)?;
-                                let mut event = parse_sasno_event(&doc)?;
-                                let src = doc
-                                    .get("SASNOEVENTDATA")
-                                    .or_else(|| doc.get("sasnoeventdata"))
-                                    .unwrap_or(&doc);
-                                if src.get("isSimulation").and_then(|v| v.as_bool()) == Some(true)
-                                    || src.get("isReplay").and_then(|v| v.as_bool()) == Some(true)
-                                {
-                                    return Err(
-                                        "SASNO document is explicitly marked simulation/replay"
-                                            .to_string(),
-                                    );
-                                }
-                                if let Some(ut) = raw_doc.get("updateTime") {
-                                    if let Some(obj) = event.as_object_mut() {
-                                        obj.insert("updated".to_string(), ut.clone());
-                                    }
-                                }
-                                Ok((raw_doc, doc, event))
-                            })();
+                            let delay = state.record_sasno_error(
+                                Some(status),
+                                format!("Firestore Listen handshake returned HTTP {}", status),
+                                retry_after,
+                                poll_secs,
+                            );
+                            state.write_compare_status_file();
+                            tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+                            continue;
+                        }
 
-                            match parse_res {
-                                Ok((raw_doc, doc, event)) => {
-                                    // Dual-monitor comparison tracking
-                                    if dual_enabled {
-                                        if let Some(fields) = raw_doc.get("fields") {
-                                            let fp = canonical_json_fingerprint(fields);
-                                            if compare_fs_fingerprint.as_ref() != Some(&fp) {
-                                                let is_base = compare_fs_fingerprint.is_none();
-                                                if !is_base {
-                                                    let mut origs = BTreeMap::new();
-                                                    origs.insert(
-                                                        "raw/firestore-document.json".to_string(),
-                                                        body.clone(),
-                                                    );
-                                                    origs.insert(
-                                                        "parsed.json".to_string(),
-                                                        serde_json::to_vec_pretty(&doc)
-                                                            .unwrap_or_default(),
-                                                    );
-                                                    let epoch_ms = event
-                                                        .get("epochMs")
-                                                        .and_then(|v| v.as_i64())
-                                                        .unwrap_or(now.timestamp_millis());
-                                                    let ev_dt = Utc
-                                                        .timestamp_millis_opt(epoch_ms)
-                                                        .single()
-                                                        .unwrap_or(now);
-                                                    let report = json!({
-                                                        "schemaVersion": 1,
-                                                        "transport": "firestore",
-                                                        "recordKind": "change",
-                                                        "publishedToApp": false,
-                                                        "endpoint": doc_url,
-                                                        "httpStatus": 200,
-                                                        "receivedAtUtc": received_at_utc,
-                                                        "roundTripSeconds": rtt,
-                                                        "originalSha256": sha256_hex(&body),
-                                                        "contentSha256": fp,
-                                                        "previousContentSha256": compare_fs_fingerprint,
-                                                        "eventTimeUtc": ev_dt.to_rfc3339(),
-                                                        "eventDateBasis": "SASNOEVENTDATA.unix",
-                                                        "recordedAtUtc": Utc::now().to_rfc3339(),
-                                                    });
-                                                    state.compare_archive.submit(
-                                                        report,
-                                                        origs,
-                                                        ev_dt.format("%Y%m%dT%H%M%SZ").to_string(),
-                                                    );
-                                                }
-                                                if let Some(ref dir) = cmp_dir {
-                                                    let _ = atomic_write_bytes(
-                                                        &dir.join("firestore-latest.original.json"),
-                                                        &body,
-                                                    );
-                                                    if is_base {
-                                                        let _ = atomic_write_bytes(
-                                                            &dir.join("firestore-baseline.original.json"),
-                                                            &body,
-                                                        );
-                                                    }
-                                                }
-                                                compare_fs_fingerprint = Some(fp);
-                                            }
+                        let mut init_parser = WebChannelFrameParser::new();
+                        let mut extracted_sid = None;
+                        let mut quota_hit = false;
+                        if let Ok(events) = init_parser.push_bytes(&body) {
+                            for ev in events {
+                                match ev {
+                                    WebChannelEvent::SessionInit { sid, .. } => {
+                                        extracted_sid = Some(sid);
+                                    }
+                                    WebChannelEvent::Error {
+                                        code,
+                                        status: ref st,
+                                        ref message,
+                                    } => {
+                                        if is_quota_exhausted_code(
+                                            code,
+                                            st.as_deref(),
+                                            Some(message.as_str()),
+                                        ) {
+                                            quota_hit = true;
                                         }
                                     }
-
-                                    // Primary relay state update
-                                    let fp = canonical_json_fingerprint(&doc);
-                                    let epoch_ms = event
-                                        .get("epochMs")
-                                        .and_then(|v| v.as_i64())
-                                        .unwrap_or(0);
-                                    let event_id = event
-                                        .get("eventId")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("")
-                                        .to_string();
-
-                                    let should_publish = {
-                                        let mut fs = state.sasno_fs.write().unwrap();
-                                        fs.last_http_status = Some(200);
-                                        fs.last_poll_at = Some(now);
-                                        fs.last_error = None;
-                                        fs.consecutive_failures = 0;
-                                        fs.latest_document_event_id = Some(event_id.clone());
-                                        fs.latest_fingerprint = Some(fp.clone());
-
-                                        if !fs.baseline_initialized {
-                                            fs.baseline_initialized = true;
-                                            fs.highest_epoch_ms = epoch_ms;
-                                            fs.seen_fingerprints.push_back(fp);
-                                            false
-                                        } else if fs.seen_fingerprints.contains(&fp) {
-                                            fs.duplicate_contents += 1;
-                                            false
-                                        } else {
-                                            fs.seen_fingerprints.push_back(fp);
-                                            while fs.seen_fingerprints.len() > 64 {
-                                                fs.seen_fingerprints.pop_front();
-                                            }
-                                            if epoch_ms < fs.highest_epoch_ms
-                                                || !event_is_current(&event, now)
-                                            {
-                                                fs.ignored_old_events += 1;
-                                                false
-                                            } else {
-                                                fs.highest_epoch_ms = epoch_ms;
-                                                fs.latest_event = Some(event.clone());
-                                                fs.last_change_at = Some(now);
-                                                fs.accepted_updates += 1;
-                                                true
-                                            }
-                                        }
-                                    };
-
-                                    if should_publish && is_primary && sasmex_enabled {
-                                        let emitted = json!({
-                                            "type": "update",
-                                            "source": "sasmex",
-                                            "Data": event,
-                                        });
-                                        if let Ok(s) = serde_json::to_string(&emitted) {
-                                            let _ = state.sasmex_tx.send(s);
-                                        }
-                                        let ev_dt = Utc
-                                            .timestamp_millis_opt(epoch_ms)
-                                            .single()
-                                            .unwrap_or(now);
-                                        let mut origs = BTreeMap::new();
-                                        origs.insert(
-                                            "raw/firestore-document.json".to_string(),
-                                            body.clone(),
-                                        );
-                                        origs.insert(
-                                            "parsed.json".to_string(),
-                                            serde_json::to_vec_pretty(&event).unwrap_or_default(),
-                                        );
-                                        origs.insert(
-                                            "emitted.json".to_string(),
-                                            serde_json::to_vec_pretty(&emitted).unwrap_or_default(),
-                                        );
-                                        let report = json!({
-                                            "schemaVersion": 1,
-                                            "source": "sasmex",
-                                            "transport": "firestore",
-                                            "publishedToApp": true,
-                                            "endpoint": url_with_nonce,
-                                            "eventTimeUtc": ev_dt.to_rfc3339(),
-                                            "eventDateBasis": "SASNOEVENTDATA.unix",
-                                            "recordedAtUtc": received_at_utc,
-                                            "eventId": event_id,
-                                            "rawDocument": "raw/firestore-document.json",
-                                            "parsedJson": "parsed.json",
-                                            "emittedJson": "emitted.json",
-                                        });
-                                        state.sasmex_archive.submit(
-                                            report,
-                                            origs,
-                                            ev_dt.format("%Y%m%dT%H%M%SZ").to_string(),
-                                        );
-                                        state.push_commission(
-                                            "SASMEX-EEW",
-                                            "ALERT",
-                                            format!(
-                                                "【SASMEX预警】{} ({})",
-                                                event
-                                                    .get("region")
-                                                    .and_then(|v| v.as_str())
-                                                    .unwrap_or("Mexico"),
-                                                event
-                                                    .get("intensidad")
-                                                    .and_then(|v| v.as_str())
-                                                    .unwrap_or("Alert")
-                                            ),
-                                            "已通过 SASNO Firestore 主源推送至客户端并归档",
-                                            emitted,
-                                        );
-                                    }
+                                    _ => {}
                                 }
-                                Err(err) => {
-                                    let mut fs = state.sasno_fs.write().unwrap();
-                                    fs.last_http_status = Some(200);
-                                    fs.consecutive_failures += 1;
-                                    fs.last_error = Some(err);
-                                    let exp = 2.0f64.powi(
-                                        (fs.consecutive_failures.saturating_sub(1)).min(10) as i32,
-                                    );
-                                    delay = (poll_secs.max(5.0) * exp).min(300.0);
-                                }
+                            }
+                        }
+
+                        if quota_hit {
+                            let delay = state.record_sasno_error(
+                                Some(429),
+                                "Firestore Listen returned RESOURCE_EXHAUSTED (429)".to_string(),
+                                retry_after,
+                                poll_secs,
+                            );
+                            state.write_compare_status_file();
+                            tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+                            continue;
+                        }
+
+                        match (extracted_sid, gsession) {
+                            (Some(s), Some(g)) => (s, g),
+                            _ => {
+                                let delay = state.record_sasno_error(
+                                    Some(502),
+                                    "Firestore Listen handshake missing SID or gsessionid".to_string(),
+                                    0.0,
+                                    poll_secs,
+                                );
+                                state.write_compare_status_file();
+                                tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+                                continue;
                             }
                         }
                     }
                     Err(err) => {
-                        let mut fs = state.sasno_fs.write().unwrap();
-                        fs.last_http_status = None;
-                        fs.consecutive_failures += 1;
-                        fs.last_error = Some(err.to_string());
-                        let exp =
-                            2.0f64.powi((fs.consecutive_failures.saturating_sub(1)).min(10) as i32);
-                        delay = (poll_secs.max(5.0) * exp).min(300.0);
+                        let delay = state.record_sasno_error(
+                            None,
+                            format!("Firestore Listen handshake failed: {}", err),
+                            0.0,
+                            poll_secs,
+                        );
+                        state.write_compare_status_file();
+                        tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+                        continue;
                     }
-                }
+                };
 
-                let in_backoff = state.sasno_fs.read().unwrap().consecutive_failures > 0;
                 {
                     let mut fs = state.sasno_fs.write().unwrap();
-                    fs.retry_delay_seconds = delay;
-                    let next_dt =
-                        Utc::now() + ChronoDuration::milliseconds((delay * 1000.0) as i64);
-                    fs.next_attempt_at = Some(next_dt.to_rfc3339());
+                    fs.transport_mode = "firestore-listen".to_string();
+                    fs.stream_sessions += 1;
+                }
+
+                // Step 2: Persistent WebChannel GET streaming loop (reuses SID + AID across HTTP rotations = 0 extra reads)
+                let mut parser = WebChannelFrameParser::new();
+                let mut session_broken = false;
+                let mut backoff_secs: Option<f64> = None;
+
+                while !session_broken {
+                    let (still_active, dual_now, primary_now, sasmex_now, cmp_now) = {
+                        let cfg = state.config.read().unwrap();
+                        (
+                            cfg.sasmex_enabled || cfg.dual_monitor_enabled,
+                            cfg.dual_monitor_enabled,
+                            cfg.sasno_primary_source == "firestore",
+                            cfg.sasmex_enabled,
+                            cfg.sasmex_compare_directory.clone(),
+                        )
+                    };
+                    if !still_active {
+                        break;
+                    }
+
+                    let aid_str = parser.last_aid.to_string();
+                    let zx_get = format!("rqg{}", Utc::now().timestamp_millis());
+                    let get_res = stream_client
+                        .get(&channel_url)
+                        .query(&[
+                            ("database", db_path.as_str()),
+                            ("VER", "8"),
+                            ("RID", "rpc"),
+                            ("SID", sid.as_str()),
+                            ("AID", aid_str.as_str()),
+                            ("CI", "0"),
+                            ("TYPE", "xmlhttp"),
+                            ("zx", zx_get.as_str()),
+                            ("t", "1"),
+                            ("gsessionid", gsessionid.as_str()),
+                        ])
+                        .header("X-Goog-Api-Client", "gl-js/ fire/10.12.2")
+                        .header("User-Agent", "RhythmQuake-SASNO-Realtime/2.0-Rust")
+                        .send()
+                        .await;
+
+                    let resp = match get_res {
+                        Ok(r) => r,
+                        Err(err) => {
+                            backoff_secs = Some(state.record_sasno_error(
+                                None,
+                                format!("Firestore Listen stream connect error: {}", err),
+                                0.0,
+                                poll_secs,
+                            ));
+                            break;
+                        }
+                    };
+
+                    let status = resp.status().as_u16();
+                    if status != 200 {
+                        let retry_after = resp
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0);
+                        let err_body = resp.bytes().await.unwrap_or_default().to_vec();
+                        if let Some(ref dir) = cmp_now {
+                            let _ = atomic_write_bytes(
+                                &dir.join("firestore-error.original.json"),
+                                &err_body,
+                            );
+                        }
+                        // HTTP 400 ("Unknown SID") means session expired; reconnect cleanly without harsh penalty
+                        if status == 400 {
+                            tracing::info!("Firestore Listen session expired (HTTP 400), re-establishing");
+                            state.sasno_fs.write().unwrap().connected = false;
+                            backoff_secs = Some(2.0);
+                        } else {
+                            backoff_secs = Some(state.record_sasno_error(
+                                Some(status),
+                                format!("Firestore Listen stream returned HTTP {}", status),
+                                retry_after,
+                                poll_secs,
+                            ));
+                        }
+                        break;
+                    }
+
+                    let mut byte_stream = resp.bytes_stream();
+                    // Watchdog: 90s max silence (matching mapa.sasno.net SASNO_MAX_SIN_CONTACTO = 90000ms)
+                    loop {
+                        let next_item = tokio::select! {
+                            _ = state.config_notify.notified() => {
+                                let keep_going = {
+                                    let cfg = state.config.read().unwrap();
+                                    cfg.sasmex_enabled || cfg.dual_monitor_enabled
+                                };
+                                if !keep_going {
+                                    session_broken = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            chunk_res = tokio::time::timeout(Duration::from_secs(90), byte_stream.next()) => chunk_res,
+                        };
+
+                        match next_item {
+                            Ok(Some(Ok(chunk))) => {
+                                match parser.push_bytes(&chunk) {
+                                    Ok(events) => {
+                                        for ev in events {
+                                            match ev {
+                                                WebChannelEvent::DocumentChange { raw_document } => {
+                                                    let raw_bytes = serde_json::to_vec(&raw_document)
+                                                        .unwrap_or_default();
+                                                    let rtt = handshake_started.elapsed().as_secs_f64();
+                                                    if let Err(parse_err) = state
+                                                        .process_sasno_firestore_document(
+                                                            &raw_document,
+                                                            &raw_bytes,
+                                                            &doc_url,
+                                                            rtt,
+                                                            dual_now,
+                                                            primary_now,
+                                                            sasmex_now,
+                                                            cmp_now.as_ref(),
+                                                            &mut compare_fs_fingerprint,
+                                                        )
+                                                    {
+                                                        tracing::warn!(
+                                                            "SASNO Firestore document parse/filter: {}",
+                                                            parse_err
+                                                        );
+                                                        state.sasno_fs.write().unwrap().last_error =
+                                                            Some(parse_err);
+                                                    }
+                                                    state.write_compare_status_file();
+                                                }
+                                                WebChannelEvent::TargetAdded
+                                                | WebChannelEvent::TargetCurrent
+                                                | WebChannelEvent::Noop => {
+                                                    state.mark_sasno_contact(None);
+                                                    state.write_compare_status_file();
+                                                }
+                                                WebChannelEvent::TargetRemoved { code, message } => {
+                                                    let is_429 = is_quota_exhausted_code(
+                                                        code,
+                                                        None,
+                                                        message.as_deref(),
+                                                    );
+                                                    let http_code = if is_429 { Some(429) } else { Some(503) };
+                                                    let msg = message.unwrap_or_else(|| {
+                                                        format!("Firestore target removed (code {:?})", code)
+                                                    });
+                                                    backoff_secs = Some(state.record_sasno_error(
+                                                        http_code,
+                                                        msg,
+                                                        0.0,
+                                                        poll_secs,
+                                                    ));
+                                                    session_broken = true;
+                                                    break;
+                                                }
+                                                WebChannelEvent::Error {
+                                                    code,
+                                                    status: st,
+                                                    message,
+                                                } => {
+                                                    let is_429 = is_quota_exhausted_code(
+                                                        code,
+                                                        st.as_deref(),
+                                                        Some(message.as_str()),
+                                                    );
+                                                    let http_code = if is_429 { Some(429) } else { Some(502) };
+                                                    backoff_secs = Some(state.record_sasno_error(
+                                                        http_code,
+                                                        message,
+                                                        0.0,
+                                                        poll_secs,
+                                                    ));
+                                                    session_broken = true;
+                                                    break;
+                                                }
+                                                WebChannelEvent::Stop => {
+                                                    tracing::info!("Firestore Listen received stop frame, will reconnect");
+                                                    state.sasno_fs.write().unwrap().connected = false;
+                                                    backoff_secs = Some(2.0);
+                                                    session_broken = true;
+                                                    break;
+                                                }
+                                                WebChannelEvent::SessionInit { .. } => {}
+                                            }
+                                        }
+                                        if session_broken {
+                                            break;
+                                        }
+                                    }
+                                    Err(parse_err) => {
+                                        backoff_secs = Some(state.record_sasno_error(
+                                            None,
+                                            parse_err,
+                                            0.0,
+                                            poll_secs,
+                                        ));
+                                        session_broken = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok(Some(Err(err))) => {
+                                backoff_secs = Some(state.record_sasno_error(
+                                    None,
+                                    format!("Firestore Listen chunk read error: {}", err),
+                                    0.0,
+                                    poll_secs,
+                                ));
+                                session_broken = true;
+                                break;
+                            }
+                            Ok(None) => {
+                                // Clean EOF on long-poll GET: seamlessly continue with same SID & AID!
+                                break;
+                            }
+                            Err(_) => {
+                                // 90s watchdog silence exceeded (matching SASNO_MAX_SIN_CONTACTO)
+                                backoff_secs = Some(state.record_sasno_error(
+                                    None,
+                                    "Firestore Listen watchdog timeout (>90s without server contact)"
+                                        .to_string(),
+                                    0.0,
+                                    poll_secs,
+                                ));
+                                session_broken = true;
+                                break;
+                            }
+                        }
+                    }
                 }
 
                 state.write_compare_status_file();
-
-                if in_backoff {
-                    // Honor 429 / error backoff even when unrelated config fields change
+                if let Some(delay) = backoff_secs {
                     tokio::time::sleep(Duration::from_secs_f64(delay)).await;
                 } else {
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs_f64(delay)) => {}
-                        _ = state.config_notify.notified() => {}
-                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
                 }
             }
         });
@@ -1919,8 +2625,29 @@ impl GatewayState {
                                 continue;
                             }
                             if text.starts_with("40") {
-                                state.sidesis_io.write().unwrap().connected = true;
+                                let mut io = state.sidesis_io.write().unwrap();
+                                io.connected = true;
+                                io.last_sample_instant = Some(Instant::now());
+                                push_health_sample(
+                                    &mut io.history,
+                                    "ok",
+                                    None,
+                                    None,
+                                    Some("Socket.IO 已连接".to_string()),
+                                );
                                 continue;
+                            }
+                            {
+                                let mut io = state.sidesis_io.write().unwrap();
+                                let sample_due = io.connected
+                                    && io
+                                        .last_sample_instant
+                                        .map(|t| t.elapsed() >= Duration::from_secs(30))
+                                        .unwrap_or(true);
+                                if sample_due {
+                                    io.last_sample_instant = Some(Instant::now());
+                                    push_health_sample(&mut io.history, "ok", None, None, None);
+                                }
                             }
                             if text.starts_with('1') || text.starts_with("41") {
                                 break;
@@ -2052,8 +2779,17 @@ impl GatewayState {
                     }
                     Err(err) => {
                         let mut io = state.sidesis_io.write().unwrap();
-                        io.last_error = Some(err.to_string());
+                        let err_str = err.to_string();
+                        io.last_error = Some(err_str.clone());
                         io.consecutive_failures += 1;
+                        let st = if io.consecutive_failures >= 3 {
+                            "down"
+                        } else {
+                            "degraded"
+                        };
+                        let note = sanitize_public_error(None, Some(&err_str), None);
+                        push_health_sample(&mut io.history, st, None, None, note);
+                        io.last_sample_instant = Some(Instant::now());
                     }
                 }
 
@@ -2217,10 +2953,19 @@ impl GatewayState {
                         Ok(()) => {
                             cap.last_error = None;
                             cap.consecutive_failures = 0;
+                            push_health_sample(&mut cap.history, "ok", None, Some(200), None);
                         }
                         Err(err) => {
+                            let err_str = err.clone();
                             cap.last_error = Some(err);
                             cap.consecutive_failures += 1;
+                            let st = if cap.consecutive_failures >= 3 {
+                                "down"
+                            } else {
+                                "degraded"
+                            };
+                            let note = sanitize_public_error(None, Some(&err_str), None);
+                            push_health_sample(&mut cap.history, st, None, None, note);
                         }
                     }
                 }
@@ -2348,6 +3093,7 @@ impl GatewayState {
                 {
                     let _ = state.sasmex_tx.send(sasmex_hb);
                 }
+                state.record_client_count_sample();
             }
         });
     }
@@ -2398,7 +3144,11 @@ impl GatewayState {
                 .map(|d| ((now - d).num_milliseconds().max(0) as f64) / 1000.0);
             json!({
                 "endpoint": firestore_url,
-                "connected": fs.last_error.is_none() && fs.last_http_status == Some(200),
+                "transportMode": fs.transport_mode,
+                "connected": fs.connected && fs.last_error.is_none(),
+                "streamSessions": fs.stream_sessions,
+                "framesReceived": fs.frames_received,
+                "latencyMs": fs.last_latency_ms,
                 "successfulPolls": fs.accepted_updates + fs.duplicate_contents + if fs.baseline_initialized { 1 } else { 0 },
                 "changes": fs.accepted_updates,
                 "unchangedPolls": fs.duplicate_contents,
@@ -2411,7 +3161,7 @@ impl GatewayState {
                 "retryDelaySeconds": fs.retry_delay_seconds,
                 "nextAttemptAtUtc": fs.next_attempt_at,
                 "lastSuccessAgeSeconds": fs_age.map(|a| (a * 1000.0).round() / 1000.0),
-                "healthy": fs.last_error.is_none() && fs_age.map(|a| a < 90.0).unwrap_or(false),
+                "healthy": fs.connected && fs.last_error.is_none() && fs_age.map(|a| a < 90.0).unwrap_or(false),
             })
         };
 

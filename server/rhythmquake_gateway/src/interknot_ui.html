@@ -17,8 +17,12 @@
       --zzz-blue-bot: #0066cc;
       --zzz-orange-top: #ff5520;
       --zzz-orange-bot: #c82200;
-      --zzz-green: #38e54d;
+      --zzz-green: #22c55e;
+      --zzz-warn: #f59e0b;
+      --zzz-warn-bright: #fbbf24;
       --zzz-red: #ff3b5c;
+      --zzz-red-bright: #ff6b81;
+      --zzz-paused: #64748b;
       --text-white: #f2f4f7;
       --text-gray: #9a9fa8;
       --text-muted: #666b75;
@@ -70,7 +74,7 @@
     }
 
     /* =========================================================================
-       TOP HEADER BAR (100% Capsule / Pill Geometry from Authentic Screenshot)
+       TOP HEADER BAR (Rounded Capsule / Pill Geometry)
        ========================================================================= */
     .top-bar {
       display: flex;
@@ -88,7 +92,6 @@
       flex-wrap: wrap;
     }
 
-    /* Top-left Red/Orange oval capsule button with thick dark inner ring */
     .return-pill-btn {
       width: 62px;
       height: 42px;
@@ -117,7 +120,6 @@
       fill: #0d0e11;
     }
 
-    /* Top-left Dark Capsule Status Pill (Circular Avatar + Name + Blue Progress Bar + Number/LEVEL) */
     .status-capsule {
       display: flex;
       align-items: center;
@@ -170,9 +172,21 @@
     .blue-bar-fill {
       height: 100%;
       width: 90%;
-      background: linear-gradient(90deg, #0077ff 0%, #19b5ff 100%);
+      background: linear-gradient(90deg, #16a34a 0%, #38e54d 100%);
       border-radius: 999px;
-      transition: width 0.3s ease;
+      transition: width 0.3s ease, background 0.3s ease;
+    }
+
+    .blue-bar-fill.ok {
+      background: linear-gradient(90deg, #16a34a 0%, #38e54d 100%);
+    }
+
+    .blue-bar-fill.degraded {
+      background: linear-gradient(90deg, #d97706 0%, #fbbf24 100%);
+    }
+
+    .blue-bar-fill.down {
+      background: linear-gradient(90deg, #dc2626 0%, #ff3b5c 100%);
     }
 
     .blue-bar-text {
@@ -210,7 +224,6 @@
       margin-top: 2px;
     }
 
-    /* Top-right Main Pill Switcher (Solid Lime Pill Active State + Grey Rim Track) */
     .main-switcher {
       display: flex;
       align-items: center;
@@ -242,7 +255,6 @@
       color: #0b0c0e;
     }
 
-    /* Comic NEW! Sticker on Top-Left of Pills and Top-Right of Cards */
     .new-sticker {
       position: absolute;
       top: -8px;
@@ -260,7 +272,7 @@
       box-shadow: 0 2px 4px rgba(0, 0, 0, 0.85);
     }
 
-    /* Second Row Sub-Filter Pill Bar (Aligned under Main Switcher) */
+    /* Second Row Sub-Filter Pill Bar */
     .sub-bar-row {
       display: flex;
       justify-content: space-between;
@@ -290,15 +302,38 @@
       padding: 5px 14px;
     }
 
+    .mini-status-pill.state-ok {
+      border-color: rgba(34, 197, 94, 0.5);
+      color: #86efac;
+    }
+
+    .mini-status-pill.state-degraded {
+      border-color: rgba(245, 158, 11, 0.85);
+      color: #fde68a;
+      background: rgba(245, 158, 11, 0.14);
+    }
+
+    .mini-status-pill.state-down {
+      border-color: rgba(255, 59, 92, 0.88);
+      color: #fecdd3;
+      background: rgba(255, 59, 92, 0.16);
+    }
+
     .dot {
       width: 8px;
       height: 8px;
       border-radius: 50%;
       background: var(--zzz-green);
       box-shadow: 0 0 8px var(--zzz-green);
+      display: inline-block;
     }
 
-    .dot.warn {
+    .dot.degraded {
+      background: var(--zzz-warn);
+      box-shadow: 0 0 8px var(--zzz-warn);
+    }
+
+    .dot.down {
       background: var(--zzz-red);
       box-shadow: 0 0 8px var(--zzz-red);
     }
@@ -333,7 +368,7 @@
     }
 
     /* =========================================================================
-       4-COLUMN ROUNDED CARD WATERFALL GRID (Matches Authentic Screenshot)
+       4-COLUMN ROUNDED CARD WATERFALL GRID (Dynamic Column Count)
        ========================================================================= */
     .view-panel {
       display: none;
@@ -378,6 +413,35 @@
 
     .post-card:hover {
       transform: translateY(-4px);
+    }
+
+    /* Status-driven outer ring */
+    .post-card.state-ok {
+      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.75), 0 0 0 1.5px rgba(34, 197, 94, 0.38);
+    }
+    .post-card.state-ok:hover {
+      box-shadow: 0 14px 30px rgba(0, 0, 0, 0.9), 0 0 0 2px var(--zzz-lime);
+    }
+    .post-card.state-degraded {
+      box-shadow: 0 10px 26px rgba(245, 158, 11, 0.22), 0 0 0 2.5px var(--zzz-warn);
+    }
+    .post-card.state-degraded:hover {
+      box-shadow: 0 14px 32px rgba(245, 158, 11, 0.36), 0 0 0 3px var(--zzz-warn-bright);
+    }
+    .post-card.state-down {
+      box-shadow: 0 10px 26px rgba(255, 59, 92, 0.26), 0 0 0 2.5px var(--zzz-red);
+    }
+    .post-card.state-down:hover {
+      box-shadow: 0 14px 32px rgba(255, 59, 92, 0.40), 0 0 0 3px var(--zzz-red-bright);
+    }
+    .post-card.state-paused {
+      box-shadow: 0 8px 18px rgba(0, 0, 0, 0.65), 0 0 0 1.5px rgba(100, 116, 139, 0.45);
+      opacity: 0.76;
+    }
+    .post-card.state-info {
+      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.78);
+    }
+    .post-card.state-info:hover {
       box-shadow: 0 14px 30px rgba(0, 0, 0, 0.9), 0 0 0 2px var(--zzz-lime);
     }
 
@@ -387,7 +451,6 @@
       background: var(--card-bg);
     }
 
-    /* Top-right NEW! sticker overlapping card corner */
     .card-new-sticker {
       position: absolute;
       top: -8px;
@@ -395,7 +458,7 @@
       z-index: 6;
       background: #08090b;
       color: var(--zzz-lime-bright);
-      font-size: 13px;
+      font-size: 12px;
       font-weight: 900;
       font-style: italic;
       padding: 1px 7px;
@@ -403,13 +466,21 @@
       box-shadow: 0 2px 6px rgba(0, 0, 0, 0.85);
       pointer-events: none;
     }
+    .card-new-sticker.degraded {
+      background: var(--zzz-warn);
+      color: #1a0d00;
+    }
+    .card-new-sticker.down {
+      background: var(--zzz-red);
+      color: #ffffff;
+    }
 
-    /* Card Cover Graphic Area (Varying heights like the screenshot) */
+    /* Card Cover Graphic Area */
     .card-cover {
       position: relative;
       width: 100%;
       min-height: 156px;
-      padding: 14px;
+      padding: 16px 14px 26px;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
@@ -417,50 +488,54 @@
     }
 
     .card-cover.tall {
-      min-height: 225px;
+      min-height: 222px;
     }
 
     .card-cover.medium {
-      min-height: 190px;
+      min-height: 188px;
     }
 
-    .card-cover.theme-kma {
+    /* Status-driven Cover Gradients */
+    .card-cover.cover-ok {
       background:
-        radial-gradient(circle at 75% 28%, rgba(0, 195, 255, 0.38), transparent 62%),
-        linear-gradient(145deg, #102542 0%, #17375e 52%, #0d131c 100%);
+        radial-gradient(circle at 78% 24%, rgba(34, 197, 94, 0.38), transparent 62%),
+        linear-gradient(145deg, #0d2b1d 0%, #133b29 52%, #0f1517 100%);
     }
-
-    .card-cover.theme-sasmex {
+    .card-cover.cover-degraded {
       background:
-        radial-gradient(circle at 28% 32%, rgba(255, 165, 0, 0.36), rgba(0, 230, 180, 0.18) 55%, transparent 72%),
-        linear-gradient(145deg, #142824 0%, #1a332e 55%, #101518 100%);
+        radial-gradient(circle at 75% 24%, rgba(251, 191, 36, 0.52), rgba(234, 88, 12, 0.28) 54%, transparent 74%),
+        linear-gradient(145deg, #3f2104 0%, #572905 52%, #1b120b 100%);
     }
-
-    .card-cover.theme-core {
+    .card-cover.cover-down {
       background:
-        radial-gradient(circle at 50% 25%, rgba(130, 100, 255, 0.45), rgba(40, 200, 255, 0.22) 58%, transparent 78%),
-        linear-gradient(160deg, #1d183b 0%, #152744 60%, #10131a 100%);
+        radial-gradient(circle at 75% 26%, rgba(255, 59, 92, 0.58), transparent 64%),
+        linear-gradient(145deg, #450c19 0%, #5c1023 52%, #1c0d12 100%);
     }
-
-    .card-cover.theme-matrix {
+    .card-cover.cover-paused {
       background:
-        radial-gradient(circle at 70% 35%, rgba(56, 229, 77, 0.28), transparent 60%),
-        linear-gradient(140deg, #132421 0%, #18302c 55%, #101419 100%);
+        radial-gradient(circle at 72% 30%, rgba(100, 116, 139, 0.28), transparent 60%),
+        linear-gradient(145deg, #1b1f27 0%, #242934 55%, #121419 100%);
     }
-
-    .card-cover.theme-alert {
+    .card-cover.cover-info {
       background:
-        radial-gradient(circle at 50% 38%, rgba(255, 65, 108, 0.45), transparent 65%),
-        linear-gradient(135deg, #3b101c 0%, #1d0c12 100%);
+        radial-gradient(circle at 55% 25%, rgba(43, 159, 255, 0.42), transparent 65%),
+        linear-gradient(155deg, #132542 0%, #17345a 58%, #10131a 100%);
     }
 
-    /* Glossy Blue Pill Tag in Top-Left of Cover */
+    .cover-top-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 8px;
+      z-index: 2;
+    }
+
     .cover-pill-tag {
       align-self: flex-start;
       display: inline-flex;
       align-items: center;
-      gap: 6px;
-      padding: 4px 14px;
+      gap: 5px;
+      padding: 4px 13px;
       border-radius: 999px;
       background: linear-gradient(180deg, var(--zzz-blue-top) 0%, var(--zzz-blue-bot) 100%);
       border: 1.5px solid rgba(255, 255, 255, 0.45);
@@ -469,41 +544,24 @@
       font-size: 12px;
       font-weight: 900;
       letter-spacing: 0.3px;
-      z-index: 2;
+      flex-shrink: 0;
     }
 
-    .cover-pill-tag.orange {
-      background: linear-gradient(180deg, #ff7b29 0%, #d43800 100%);
-    }
-
-    .cover-pill-tag.green {
+    .cover-pill-tag.ok, .cover-pill-tag.green {
       background: linear-gradient(180deg, #2fd65b 0%, #0b8f2f 100%);
     }
 
-    /* Telemetry Graphic Display Inside Cover */
-    .cover-graphic-info {
-      margin: 16px 0 24px;
-      display: flex;
-      align-items: flex-end;
-      justify-content: space-between;
-      gap: 10px;
-      z-index: 2;
+    .cover-pill-tag.degraded {
+      background: linear-gradient(180deg, #fbbf24 0%, #d97706 100%);
+      color: #190c00;
     }
 
-    .cover-metric-val {
-      font-size: 32px;
-      font-weight: 900;
-      font-family: "Consolas", "JetBrains Mono", monospace;
-      color: #ffffff;
-      line-height: 1;
-      text-shadow: 0 4px 12px rgba(0, 0, 0, 0.75);
+    .cover-pill-tag.down, .cover-pill-tag.orange {
+      background: linear-gradient(180deg, #ff5272 0%, #c8102e 100%);
     }
 
-    .cover-metric-val small {
-      font-size: 12px;
-      font-weight: 800;
-      color: rgba(255, 255, 255, 0.75);
-      margin-left: 4px;
+    .cover-pill-tag.paused {
+      background: linear-gradient(180deg, #64748b 0%, #334155 100%);
     }
 
     .cover-sub-chips {
@@ -512,18 +570,93 @@
       align-items: flex-end;
       gap: 4px;
       font-family: "Consolas", monospace;
-      font-size: 11px;
-      color: rgba(255, 255, 255, 0.9);
+      font-size: 10.5px;
+      color: rgba(255, 255, 255, 0.92);
     }
 
     .cover-sub-chips span {
-      background: rgba(0, 0, 0, 0.5);
-      padding: 2px 8px;
+      background: rgba(0, 0, 0, 0.50);
+      padding: 2px 7px;
       border-radius: 6px;
       border: 1px solid rgba(255, 255, 255, 0.14);
+      white-space: nowrap;
     }
 
-    /* Card Bottom Section: Overlapping Circular Avatar + Publisher Name + [!] Title + Summary */
+    .cover-graphic-info {
+      margin-top: 18px;
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 14px;
+      z-index: 2;
+    }
+
+    .cover-metric-val {
+      font-size: 31px;
+      font-weight: 900;
+      font-family: "Consolas", "JetBrains Mono", monospace;
+      color: #ffffff;
+      line-height: 1;
+      text-shadow: 0 4px 12px rgba(0, 0, 0, 0.75);
+      flex-shrink: 0;
+    }
+
+    .cover-metric-val small {
+      font-size: 11.5px;
+      font-weight: 800;
+      color: rgba(255, 255, 255, 0.78);
+      margin-left: 3px;
+    }
+
+    .cover-right-visual {
+      flex: 1;
+      min-width: 110px;
+      display: flex;
+      align-items: flex-end;
+      justify-content: flex-end;
+    }
+
+    /* Frameless Adaptive Vertical Status Bars */
+    .uptime-bars {
+      display: flex;
+      align-items: flex-end;
+      gap: 2px;
+      width: 100%;
+      height: 28px;
+    }
+
+    .u-bar {
+      flex: 1;
+      height: 100%;
+      border-radius: 1.5px;
+      transition: transform 0.1s ease, filter 0.1s ease;
+    }
+
+    .u-bar:hover {
+      transform: scaleY(1.25);
+      filter: brightness(1.3);
+    }
+
+    .u-bar.ok { background: #38e54d; }
+    .u-bar.degraded { background: #fbbf24; }
+    .u-bar.down { background: #ff3b5c; }
+    .u-bar.empty { background: rgba(255, 255, 255, 0.16); }
+
+    /* Frameless Smooth Auto-Scaling Connection Curve */
+    .sparkline-wrap {
+      position: relative;
+      width: 100%;
+      height: 82px;
+    }
+
+    .sparkline-svg {
+      display: block;
+      width: 100%;
+      height: 100%;
+      overflow: visible;
+    }
+
+    /* Card Bottom Section (Original Design Preserved) */
     .card-body {
       padding: 0 16px 16px;
       position: relative;
@@ -556,21 +689,25 @@
       flex-shrink: 0;
     }
 
-    .publisher-avatar.av-core {
-      background: linear-gradient(135deg, #ff7eb3, #ff758c);
-      color: #14050a;
+    .publisher-avatar.av-ok {
+      background: linear-gradient(135deg, #4ade80, #16a34a);
+      color: #051b0c;
     }
-    .publisher-avatar.av-kma {
+    .publisher-avatar.av-degraded {
+      background: linear-gradient(135deg, #fde047, #f59e0b);
+      color: #1c0d00;
+    }
+    .publisher-avatar.av-down {
+      background: linear-gradient(135deg, #ff758c, #e11d48);
+      color: #ffffff;
+    }
+    .publisher-avatar.av-paused {
+      background: linear-gradient(135deg, #94a3b8, #475569);
+      color: #090a0c;
+    }
+    .publisher-avatar.av-info {
       background: linear-gradient(135deg, #4facfe, #00f2fe);
       color: #05121c;
-    }
-    .publisher-avatar.av-sasmex {
-      background: linear-gradient(135deg, #f6d365, #fda085);
-      color: #1c0c02;
-    }
-    .publisher-avatar.av-proxy {
-      background: linear-gradient(135deg, #a8ff78, #78ffd6);
-      color: #081812;
     }
 
     .publisher-name {
@@ -594,15 +731,11 @@
       gap: 6px;
     }
 
-    .card-title.blue-text {
-      color: #2da2ff;
-    }
+    .card-title.title-ok, .card-title.title-info { color: #2da2ff; }
+    .card-title.title-degraded { color: #fbbf24; }
+    .card-title.title-down { color: #ff6b81; }
+    .card-title.title-paused { color: #94a3b8; }
 
-    .card-title.orange-text {
-      color: #ff7b3a;
-    }
-
-    /* Authentic Blue Rounded Square [!] Icon */
     .bang-box {
       display: inline-flex;
       align-items: center;
@@ -610,8 +743,6 @@
       width: 18px;
       height: 18px;
       border-radius: 4px;
-      background: #2498ff;
-      color: #101216;
       font-weight: 900;
       font-size: 13px;
       font-style: normal;
@@ -619,9 +750,11 @@
       margin-top: 2px;
     }
 
-    .bang-box.orange {
-      background: #ff6a2b;
-    }
+    .bang-box.ok { background: #22c55e; color: #051b0c; }
+    .bang-box.degraded { background: #f59e0b; color: #1a0d00; }
+    .bang-box.down { background: #ff3b5c; color: #ffffff; }
+    .bang-box.paused { background: #64748b; color: #0b0c0e; }
+    .bang-box.info { background: #2498ff; color: #101216; }
 
     .card-summary {
       font-size: 13px;
@@ -632,6 +765,9 @@
       -webkit-box-orient: vertical;
       overflow: hidden;
     }
+
+    .card-summary.warn-text { color: #fde68a; font-weight: 700; }
+    .card-summary.down-text { color: #fecdd3; font-weight: 700; }
 
     /* =========================================================================
        CARD DETAIL MODAL POPUP (Rounded Split Window)
@@ -869,7 +1005,6 @@
       font-size: 11px;
     }
 
-    /* Bottom-right UID & Signal bars matching screenshot */
     .uid-footer {
       position: fixed;
       right: 18px;
@@ -933,31 +1068,28 @@
     <!-- TOP BAR -->
     <header class="top-bar">
       <div class="top-left">
-        <!-- Top-left Red/Orange oval capsule button -->
         <button class="return-pill-btn" title="刷新实时状态" onclick="refreshAll()">
           <svg viewBox="0 0 24 24">
             <path d="M12 5V2L7 6l5 4V7c3.31 0 6 2.69 6 6 0 2.97-2.16 5.43-5 5.91v2.02c3.95-.49 7-3.85 7-7.93 0-4.42-3.58-8-8-8zm-6 8c0-1.65.67-3.15 1.76-4.24L6.34 7.34C4.9 8.79 4 10.79 4 13c0 4.08 3.05 7.44 7 7.93v-2.02c-2.84-.48-5-2.94-5-5.91z"/>
           </svg>
         </button>
 
-        <!-- Dark Status Capsule (Avatar + Name + Blue Progress Bar + Level/Nodes) -->
         <div class="status-capsule">
           <div class="capsule-avatar">RQ</div>
           <div class="capsule-mid">
             <div class="capsule-title">RhythmQuake</div>
             <div class="blue-bar-track">
-              <div class="blue-bar-fill" id="xp-bar-fill"></div>
-              <div class="blue-bar-text" id="xp-bar-text">0 / 265</div>
+              <div class="blue-bar-fill ok" id="xp-bar-fill"></div>
+              <div class="blue-bar-text" id="xp-bar-text">-- / -- ONLINE</div>
             </div>
           </div>
           <div class="capsule-right">
-            <span class="num" id="level-num">11</span>
-            <span class="lbl">NODES</span>
+            <span class="num" id="level-num">0</span>
+            <span class="lbl">ONLINE</span>
           </div>
         </div>
       </div>
 
-      <!-- Top-Right Main Pill Switcher: Public Feed vs Authenticated Console -->
       <div class="main-switcher">
         <button class="main-tab active" id="main-tab-feed" onclick="switchMainView('feed')">
           <span class="new-sticker">NEW!</span>
@@ -976,7 +1108,7 @@
     <section id="view-feed" class="view-panel active">
       <div class="sub-bar-row">
         <div class="telemetry-pills">
-          <div class="mini-status-pill">
+          <div class="mini-status-pill" id="core-health-pill">
             <span class="dot" id="core-health-dot"></span>
             <span id="core-health-label">正在同步节点状态...</span>
           </div>
@@ -1009,7 +1141,7 @@
         </div>
       </div>
 
-      <!-- 4-Column Rounded Card Waterfall -->
+      <!-- 4-Column Responsive Rounded Card Waterfall -->
       <div class="masonry-grid">
         <div class="masonry-col" id="mcol-0"></div>
         <div class="masonry-col" id="mcol-1"></div>
@@ -1022,7 +1154,6 @@
          VIEW 2: AUTHENTICATED ADMIN CONSOLE (SEPARATED BY LOGIN GATE)
          ===================================================================== -->
     <section id="view-admin" class="view-panel">
-      <!-- 2A. Login Gate (Shown when NOT logged in) -->
       <div id="admin-login-gate" class="login-gate-wrapper">
         <div class="dialog-card">
           <div class="dialog-head">
@@ -1033,7 +1164,7 @@
           </div>
           <div class="dialog-body">
             <p style="font-size:13px; color:var(--text-gray); line-height:1.6; margin-bottom:18px;">
-              「推送」状态面板无需登录即可公开浏览；进入「管理台」修改轮询参数、切换主备数据源、注册新节点或管理客户端连接需要验证管理员密钥。
+              「推送」状态面板无需登录即可公开浏览对外 API 状态；进入「管理台」查看内部中转数据源、修改参数、切换主备数据源、注册新节点或管理客户端连接需要验证管理员密钥。
             </p>
             <div class="field" style="margin-bottom:16px;">
               <label>管理员密钥 (RQ_ADMIN_TOKEN)</label>
@@ -1056,7 +1187,6 @@
         </div>
       </div>
 
-      <!-- 2B. Unlocked Admin Console (Shown ONLY after login) -->
       <div id="admin-console-content" style="display:none;">
         <div class="dialog-card">
           <div class="dialog-head">
@@ -1073,12 +1203,11 @@
         </div>
 
         <div class="admin-grid">
-          <!-- Hot Runtime Config -->
           <div class="dialog-card">
             <div class="dialog-head">
               <div class="dialog-title">
                 <span class="cover-pill-tag">实时参数调优</span>
-                <span>零停机热切换数据源与轮询策略</span>
+                <span>零停机热切换数据源与采集策略</span>
               </div>
             </div>
             <div class="dialog-body">
@@ -1100,7 +1229,7 @@
                 <div class="field">
                   <label>SASMEX APP 主数据源</label>
                   <select id="cfg-sasmex-primary" class="pill-select">
-                    <option value="firestore">SASNO Firestore (主源)</option>
+                    <option value="firestore">SASNO Firestore (Listen 长连接)</option>
                     <option value="socket-io">Sidesis Socket.IO (网页源)</option>
                   </select>
                 </div>
@@ -1112,7 +1241,7 @@
                   </select>
                 </div>
                 <div class="field">
-                  <label>Firestore 轮询周期 (秒)</label>
+                  <label>Firestore 重连退避基准 (秒)</label>
                   <input type="number" step="0.5" id="cfg-sasno-poll" class="pill-input" value="5" />
                 </div>
                 <div class="field">
@@ -1143,7 +1272,6 @@
             </div>
           </div>
 
-          <!-- Register Custom Source -->
           <div class="dialog-card">
             <div class="dialog-head">
               <div class="dialog-title">
@@ -1192,7 +1320,6 @@
           </div>
         </div>
 
-        <!-- Upstream Proxy Node Switch List -->
         <div class="dialog-card">
           <div class="dialog-head">
             <div class="dialog-title">
@@ -1218,7 +1345,6 @@
           </div>
         </div>
 
-        <!-- Active WebSocket Clients -->
         <div class="dialog-card">
           <div class="dialog-head">
             <div class="dialog-title">
@@ -1270,7 +1396,6 @@
     </div>
   </div>
 
-  <!-- Bottom Right UID Footer -->
   <div class="uid-footer">
     <span>UID: <strong style="color:#fff;">RQ-20260200</strong></span>
     <span class="signal-bars"><i></i><i></i><i></i></span>
@@ -1285,6 +1410,16 @@
     let lastStatusData = null;
     let currentCardsMap = {};
     let configInitialized = false;
+    let lastColBucket = 0;
+
+    // Register proxy toggle delegation ONCE at startup
+    document.getElementById('admin-proxy-table-body').addEventListener('click', (ev) => {
+      const btn = ev.target.closest('.js-proxy-toggle');
+      if (!btn) return;
+      const nodeId = btn.dataset.nodeId;
+      const nextEnabled = btn.dataset.nextEnabled === 'true';
+      if (nodeId) toggleProxyNode(nodeId, nextEnabled);
+    });
 
     function showToast(msg) {
       const el = document.getElementById('toast-box');
@@ -1312,6 +1447,40 @@
       return `${m}m ${s}s`;
     }
 
+    function normalizeState(rawStatus, enabled = true) {
+      if (!enabled) return 'paused';
+      if (rawStatus === 'ok') return 'ok';
+      if (rawStatus === 'down') return 'down';
+      return 'degraded';
+    }
+
+    function formatRetryHint(nextAttemptUtc, fallbackDelaySecs) {
+      if (nextAttemptUtc) {
+        const remain = Math.ceil((Date.parse(nextAttemptUtc) - Date.now()) / 1000);
+        if (Number.isFinite(remain) && remain > 0) return `${remain}s 后重试`;
+      }
+      if (typeof fallbackDelaySecs === 'number' && fallbackDelaySecs > 0) {
+        return `${Math.round(fallbackDelaySecs)}s 退避`;
+      }
+      return '重连中';
+    }
+
+    function computeUptimeFromHistory(history, fallbackStatus) {
+      if (Array.isArray(history) && history.length > 0) {
+        const okCount = history.filter(h => h && h.status === 'ok').length;
+        return Number(((okCount / history.length) * 100).toFixed(1));
+      }
+      return fallbackStatus === 'ok' ? 100.0 : 0.0;
+    }
+
+    function getVisibleColCount() {
+      const w = window.innerWidth;
+      if (w <= 600) return 1;
+      if (w <= 940) return 2;
+      if (w <= 1280) return 3;
+      return 4;
+    }
+
     function switchMainView(view) {
       document.getElementById('view-feed').classList.toggle('active', view === 'feed');
       document.getElementById('view-admin').classList.toggle('active', view === 'admin');
@@ -1329,8 +1498,9 @@
     function openCardModal(cardId) {
       const card = currentCardsMap[cardId];
       if (!card) return;
-      document.getElementById('modal-badge').textContent = card.badgeText;
-      document.getElementById('modal-badge').className = 'cover-pill-tag ' + (card.badgeClass || '');
+      const badge = document.getElementById('modal-badge');
+      badge.textContent = card.pillLabel || '详情';
+      badge.className = 'cover-pill-tag ' + (card.status || '');
       document.getElementById('modal-title').textContent = card.title;
       document.getElementById('modal-desc').textContent = card.desc;
       document.getElementById('modal-kvs').innerHTML = (card.kvs || []).map(([k, v]) => `
@@ -1370,15 +1540,7 @@
       localStorage.removeItem('rq_gateway_admin_token');
       document.getElementById('admin-token-input').value = '';
       configInitialized = false;
-      document.getElementById('admin-proxy-table-body').addEventListener('click', (ev) => {
-      const btn = ev.target.closest('.js-proxy-toggle');
-      if (!btn) return;
-      const nodeId = btn.dataset.nodeId;
-      const nextEnabled = btn.dataset.nextEnabled === 'true';
-      if (nodeId) toggleProxyNode(nodeId, nextEnabled);
-    });
-
-    refreshAll();
+      refreshAll();
       showToast('已退出管理登录');
     }
 
@@ -1390,7 +1552,6 @@
         if (!resp.ok) return;
         const data = await resp.json();
         lastStatusData = data;
-        updateTopStatus(data);
         renderWaterfall(data);
         updateAdminView(data);
       } catch (e) {
@@ -1398,19 +1559,678 @@
       }
     }
 
-    function updateTopStatus(data) {
+    function renderFramelessBars(history) {
+      if (!Array.isArray(history)) return '';
+      const slots = 28;
+      const recent = history.slice(-slots);
+      const padCount = Math.max(0, slots - recent.length);
+      let html = '';
+      for (let i = 0; i < padCount; i++) {
+        html += '<span class="u-bar empty" title="等待采样"></span>';
+      }
+      recent.forEach((h) => {
+        const st = h && (h.status === 'ok' || h.status === 'degraded' || h.status === 'down') ? h.status : 'empty';
+        const timeStr = (h?.ts || '').slice(11, 19);
+        const codeStr = h?.code ? ` · HTTP ${h.code}` : '';
+        const latStr = typeof h?.latency_ms === 'number' ? ` · ${Math.round(h.latency_ms)}ms` : '';
+        const noteStr = h?.note ? ` · ${h.note}` : '';
+        const tip = `${timeStr ? timeStr + ' UTC · ' : ''}${st === 'ok' ? '正常' : (st === 'down' ? '异常' : '波动')}${codeStr}${latStr}${noteStr}`;
+        html += `<span class="u-bar ${st}" title="${escapeHtml(tip)}"></span>`;
+      });
+      return `<div class="uptime-bars">${html}</div>`;
+    }
+
+    function renderSparklineCurve(series) {
+      if (!Array.isArray(series) || series.length === 0) return '';
+      const samples = series.length === 1 ? [series[0], series[0]] : series.slice(-30);
+      const w = 220, h = 82, padX = 4, padY = 8;
+      const rawMax = Math.max(...samples);
+      const rawMin = Math.min(...samples);
+
+      let yMin, yMax;
+      if (rawMax === rawMin) {
+        const half = Math.max(1, Math.abs(rawMax) * 0.25);
+        yMin = Math.max(0, rawMin - half);
+        yMax = rawMax + half;
+      } else {
+        const margin = (rawMax - rawMin) * 0.10;
+        yMin = Math.max(0, rawMin - margin);
+        yMax = rawMax + margin;
+      }
+      const span = Math.max(1e-6, yMax - yMin);
+      const usableW = w - padX * 2;
+      const usableH = h - padY * 2;
+
+      const pts = samples.map((v, idx) => {
+        const x = padX + (idx / (samples.length - 1)) * usableW;
+        const y = h - padY - ((v - yMin) / span) * usableH;
+        return [Number(x.toFixed(1)), Number(y.toFixed(1))];
+      });
+
+      let lineD = `M ${pts[0][0]} ${pts[0][1]}`;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const p0 = pts[Math.max(0, i - 1)];
+        const p1 = pts[i];
+        const p2 = pts[i + 1];
+        const p3 = pts[Math.min(pts.length - 1, i + 2)];
+        const cp1x = (p1[0] + (p2[0] - p0[0]) / 6).toFixed(1);
+        const cp1y = Math.max(padY, Math.min(h - padY, p1[1] + (p2[1] - p0[1]) / 6)).toFixed(1);
+        const cp2x = (p2[0] - (p3[0] - p1[0]) / 6).toFixed(1);
+        const cp2y = Math.max(padY, Math.min(h - padY, p2[1] - (p3[1] - p1[1]) / 6)).toFixed(1);
+        lineD += ` C ${cp1x} ${cp1y}, ${cp2x} ${cp2y}, ${p2[0]} ${p2[1]}`;
+      }
+      const last = pts[pts.length - 1];
+      const areaD = `${lineD} L ${last[0]} ${h} L ${pts[0][0]} ${h} Z`;
+      const gradId = 'connGrad-live';
+      const tip = `连接数趋势（自适应缩放）：最低 ${rawMin} · 最高 ${rawMax} · 当前 ${samples[samples.length - 1]}`;
+
+      return `
+        <div class="sparkline-wrap" title="${escapeHtml(tip)}">
+          <svg class="sparkline-svg" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+            <defs>
+              <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.45" />
+                <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.02" />
+              </linearGradient>
+            </defs>
+            <path d="${areaD}" fill="url(#${gradId})" />
+            <path d="${lineD}" fill="none" stroke="#38bdf8" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" />
+          </svg>
+        </div>
+      `;
+    }
+
+    function buildCards(data) {
+      const isAdmin = Boolean(data.isAdmin);
       const kma = data.kmaHealth || {};
       const sasmex = data.sasmexHealth || {};
+      const fs = data.sasnoFirestore || {};
+      const io = data.sidesisIo || {};
+      const cap = kma.sasmexCap || {};
       const proxy = data.proxyMatrix || {};
-      const healthy = kma.status === 'ok' && sasmex.status === 'ok';
+      const nodes = proxy.nodes || [];
+      const counts = data.channelCounts || {};
+      const feed = data.commissionFeed || [];
+      const archives = data.recentArchives || [];
+      const clientHistoryRaw = Array.isArray(data.clientHistory) ? data.clientHistory : [];
 
-      const apiSummary = proxy.apiSummary || proxy;
-      document.getElementById('core-health-dot').className = 'dot' + (healthy ? '' : ' warn');
-      document.getElementById('core-health-label').textContent = healthy
-        ? (data.isAdmin
-            ? `核心中继运行稳定 · KMA ${kma.stationCount ?? 0} 站 · 代理源 ${proxy.healthy ?? 0}/${proxy.enabled ?? 0}`
-            : `核心 API 运行稳定 · API 网关 ${apiSummary.healthy ?? 0}/${apiSummary.enabled ?? 0} 在线`)
-        : `注意：部分中继处于降级或校时中`;
+      const apiProxyNodes = nodes.filter(n => (n.config?.kind || ((n.config?.category || '').includes('AUTH') ? 'api' : 'relay_source')) === 'api');
+      const dataSourceNodes = nodes.filter(n => (n.config?.kind || ((n.config?.category || '').includes('AUTH') ? 'api' : 'relay_source')) !== 'api');
+
+      // =====================================================================
+      // SECTION 2: API 网关服务 (Publicly visible, strictly no internal source names for guests)
+      // =====================================================================
+      const apiCards = [];
+
+      // 2.1 KMA PEWS API
+      const kmaSt = normalizeState(kma.status);
+      const kmaUptime = typeof kma.uptimePercent === 'number'
+        ? kma.uptimePercent
+        : computeUptimeFromHistory(kma.history, kmaSt);
+      const kmaRtt = typeof kma.clockRoundTripMs === 'number' && kma.clockRoundTripMs > 0
+        ? Math.round(kma.clockRoundTripMs)
+        : null;
+      apiCards.push({
+        id: 'api-kma-station',
+        category: 'api',
+        status: kmaSt,
+        uptimeVal: kmaUptime,
+        latencyMs: kmaSt === 'ok' ? kmaRtt : null,
+        sticker: kmaSt === 'ok' ? 'LIVE' : (kmaSt === 'down' ? 'FAULT' : '波动'),
+        heightClass: '',
+        pillLabel: kmaSt === 'ok' ? 'API 网关 · 正常' : (kmaSt === 'down' ? 'API 网关 · 异常' : 'API 网关 · 波动'),
+        bigMetric: kmaSt === 'ok'
+          ? (kmaRtt !== null ? `${kmaRtt}<small>ms</small>` : `${kma.stationCount ?? 0}<small>STN</small>`)
+          : `${kma.lastOfficialHttpStatus || 'ERR'}<small>${kmaSt === 'down' ? '异常' : '降级'}</small>`,
+        chips: [
+          `${kmaUptime.toFixed(1)}% · ${kma.stationCount ?? 0} 站`,
+          `HTTP ${kma.lastOfficialHttpStatus ?? '--'}`
+        ],
+        history: Array.isArray(kma.history) ? kma.history : [],
+        avatarText: 'KMA',
+        author: 'wss://ws.yuelinrhythm.top/kma-station',
+        title: '[API] KMA PEWS 实时测站流 & 速报',
+        desc: kmaSt === 'ok'
+          ? `韩国气象厅 ${kma.stationCount ?? 0} 测站实时 MMI 与二进制速报帧推送正常，帧龄 ${kma.lastFrameAgeSeconds ?? '--'}s。`
+          : (kma.statusSummary || kma.lastError || '测站帧同步延迟或时钟校验中，正在自动重试。'),
+        kvs: isAdmin
+          ? [
+              ['测站 WebSocket', '/kma-station (兼容 /ws)'],
+              ['速报 WebSocket', '/kma-eew (pews_binary 原始帧)'],
+              ['健康与快照', '/health & /snapshot'],
+              ['测站数 / 帧龄', `${kma.stationCount ?? 0} 站 / ${kma.lastFrameAgeSeconds ?? '--'}s`],
+              ['KMA-ST 延迟', `${kma.clockRoundTripMs ?? '--'} ms`],
+              ['可用率', `${kmaUptime.toFixed(1)}%`],
+              ['完整帧 MD5', data.kmaMd5 || '--']
+            ]
+          : [
+              ['测站 WebSocket', '/kma-station'],
+              ['速报 WebSocket', '/kma-eew'],
+              ['健康与快照', '/health & /snapshot'],
+              ['状态 / 延迟', `${kmaSt.toUpperCase()} / ${kma.clockRoundTripMs ?? '--'} ms`],
+              ['在线测站', `${kma.stationCount ?? 0} 站`],
+              ['可用率', `${kmaUptime.toFixed(1)}%`]
+            ],
+        json: kma
+      });
+
+      // 2.2 SASMEX EEW API
+      const sasSt = normalizeState(sasmex.status);
+      const sasIs429 = sasmex.httpStatus === 429;
+      const sasUptime = typeof sasmex.uptimePercent === 'number'
+        ? sasmex.uptimePercent
+        : computeUptimeFromHistory(sasmex.history, sasSt);
+      const sasLat = typeof sasmex.latencyMs === 'number' && sasmex.latencyMs > 0
+        ? Math.round(sasmex.latencyMs)
+        : null;
+      const sasRetryHint = formatRetryHint(sasmex.nextAttemptAtUtc, sasmex.retryDelaySeconds);
+      apiCards.push({
+        id: 'api-sasmex-eew',
+        category: 'api',
+        status: sasSt,
+        uptimeVal: sasUptime,
+        latencyMs: sasSt === 'ok' ? sasLat : null,
+        sticker: sasIs429 ? 'HTTP 429' : (sasSt === 'down' ? 'FAULT' : (sasSt === 'ok' ? 'LIVE' : '波动')),
+        heightClass: 'medium',
+        pillLabel: sasSt === 'ok'
+          ? 'API 网关 · 正常'
+          : (sasIs429 ? 'API 网关 · 429 限流' : (sasSt === 'down' ? 'API 网关 · 异常' : 'API 网关 · 波动')),
+        bigMetric: sasIs429
+          ? `429<small>限流</small>`
+          : (sasSt === 'ok'
+              ? (sasLat !== null ? `${sasLat}<small>ms</small>` : `OK<small>在线</small>`)
+              : `${sasmex.httpStatus || 'ERR'}<small>${sasSt === 'down' ? '异常' : '降级'}</small>`),
+        chips: sasSt === 'ok'
+          ? [`${sasUptime.toFixed(1)}% · 实时推送`, '/sasmex-eew']
+          : [`${sasUptime.toFixed(1)}% · ${sasIs429 ? '退避中' : '重连中'}`, sasRetryHint],
+        history: Array.isArray(sasmex.history) ? sasmex.history : [],
+        avatarText: 'SAS',
+        author: 'wss://ws.yuelinrhythm.top/sasmex-eew',
+        title: '[API] SASMEX 墨西哥地震预警实时通道',
+        desc: sasSt === 'ok'
+          ? `对外 SASMEX 实时地震预警通道运行正常，最近同步龄 ${sasmex.lastPollAgeSeconds ?? '--'}s。`
+          : (sasmex.statusSummary || (sasIs429 ? `上游触发限流 (HTTP 429)，已进入指数退避（${sasRetryHint}）。` : `通道连接波动，正在自动重连（${sasRetryHint}）。`)),
+        kvs: isAdmin
+          ? [
+              ['预警 WebSocket', '/sasmex-eew'],
+              ['健康与快照', '/sasmex/health & /sasmex/snapshot'],
+              ['主源协议', sasmex.transportMode || sasmex.primaryTransport || 'firestore-listen'],
+              ['HTTP 状态码', String(sasmex.httpStatus ?? '--')],
+              ['最近同步龄', `${sasmex.lastPollAgeSeconds ?? '--'} s`],
+              ['可用率', `${sasUptime.toFixed(1)}%`],
+              ['最新观测事件 ID', fs.latestObservedEventId || cap.latestEventId || '--']
+            ]
+          : [
+              ['预警 WebSocket', '/sasmex-eew'],
+              ['健康与快照', '/sasmex/health & /sasmex/snapshot'],
+              ['通道状态', sasIs429 ? 'HTTP 429 限流退避' : sasSt.toUpperCase()],
+              ['HTTP 状态码', String(sasmex.httpStatus ?? '--')],
+              ['最近同步龄', `${sasmex.lastPollAgeSeconds ?? '--'} s`],
+              ['可用率', `${sasUptime.toFixed(1)}%`]
+            ],
+        json: sasmex
+      });
+
+      // 2.3 Public API Proxy Gateways (Jian Auth, WAuth, etc.)
+      apiProxyNodes.forEach((n) => {
+        const cfg = n.config || {};
+        const st = normalizeState(n.status || (n.healthy ? 'ok' : 'down'), cfg.enabled);
+        const is429 = n.last_status_code === 429;
+        const up = typeof n.uptime_percent === 'number'
+          ? n.uptime_percent
+          : computeUptimeFromHistory(n.history, st);
+        const lat = typeof n.last_latency_ms === 'number' ? Math.round(n.last_latency_ms) : null;
+
+        apiCards.push({
+          id: 'api-node-' + cfg.id,
+          category: 'api',
+          status: st,
+          uptimeVal: up,
+          latencyMs: st === 'ok' ? lat : null,
+          sticker: is429 ? 'HTTP 429' : (st === 'down' ? `HTTP ${n.last_status_code || 'ERR'}` : ''),
+          heightClass: '',
+          pillLabel: st === 'paused'
+            ? 'API 网关 · 暂停'
+            : (st === 'ok' ? 'API 网关 · 正常' : (is429 ? 'API 网关 · 429' : 'API 网关 · 异常')),
+          bigMetric: st === 'paused'
+            ? `--<small>PAUSED</small>`
+            : (st === 'ok'
+                ? `${lat ?? '--'}<small>ms</small>`
+                : `${n.last_status_code || 'ERR'}<small>${is429 ? '限流' : '异常'}</small>`),
+          chips: st === 'paused'
+            ? ['探测已暂停']
+            : [`${up.toFixed(1)}% · HTTP ${n.last_status_code || '--'}`],
+          history: Array.isArray(n.history) ? n.history : [],
+          avatarText: 'API',
+          author: cfg.route || '/api/*',
+          title: `[API] ${cfg.name}`,
+          desc: st === 'ok'
+            ? `对外 API 网关响应正常（${lat ?? '--'} ms），路由 ${cfg.route}。`
+            : (st === 'paused' ? '管理员已手动暂停该 API 节点探测。' : `探测异常：${n.last_error || '上游无响应'}。`),
+          kvs: isAdmin
+            ? [
+                ['API 节点 ID', cfg.id],
+                ['网关路由', cfg.route],
+                ['上游端点', cfg.upstream_url],
+                ['最近 HTTP 状态码', String(n.last_status_code ?? '--')],
+                ['探测成功率', `${n.total_success} / ${n.total_checks} (${up.toFixed(1)}%)`]
+              ]
+            : [
+                ['API 节点 ID', cfg.id],
+                ['网关路由', cfg.route],
+                ['最近 HTTP 状态码', String(n.last_status_code ?? '--')],
+                ['探测成功率', `${n.total_success} / ${n.total_checks} (${up.toFixed(1)}%)`]
+              ],
+          json: n
+        });
+      });
+
+      // =====================================================================
+      // SECTION 3: 中转数据源 (STRICTLY ADMIN ONLY)
+      // =====================================================================
+      const sourceCards = [];
+      if (isAdmin) {
+        // 3.1 SASNO Firestore Listen Stream
+        const fsSt = normalizeState(fs.status);
+        const fs429 = fs.httpStatus === 429;
+        const fsUp = typeof fs.uptimePercent === 'number' ? fs.uptimePercent : computeUptimeFromHistory(fs.history, fsSt);
+        const fsLat = typeof fs.latencyMs === 'number' ? Math.round(fs.latencyMs) : null;
+        const fsRetry = formatRetryHint(fs.nextAttemptAtUtc, fs.retryDelaySeconds);
+        sourceCards.push({
+          id: 'source-sasno-fs',
+          category: 'source',
+          status: fsSt,
+          uptimeVal: fsUp,
+          latencyMs: fsSt === 'ok' ? fsLat : null,
+          sticker: fs429 ? 'HTTP 429' : (fsSt === 'ok' ? 'LISTEN' : (fsSt === 'down' ? 'FAULT' : '波动')),
+          heightClass: '',
+          pillLabel: fsSt === 'ok' ? '中转数据源 · 正常' : (fs429 ? '中转数据源 · 429' : '中转数据源 · 异常'),
+          bigMetric: fs429
+            ? `429<small>退避</small>`
+            : (fsSt === 'ok' ? (fsLat !== null ? `${fsLat}<small>ms</small>` : `LIVE<small>PUSH</small>`) : `${fs.httpStatus || 'ERR'}<small>异常</small>`),
+          chips: fsSt === 'ok'
+            ? [`${fsUp.toFixed(1)}% · Listen`, `帧 ${fs.framesReceived ?? 0}`]
+            : [`${fsUp.toFixed(1)}% · 失败 ${fs.consecutiveFailures ?? 0}`, fsRetry],
+          history: Array.isArray(fs.history) ? fs.history : [],
+          avatarText: 'FS',
+          author: 'Firestore Listen · app/events',
+          title: '[中转数据源] SASNO Firestore 实时推送流',
+          desc: fsSt === 'ok'
+            ? `WebChannel Listen 长连接在线（空闲 0 读取，generate_204 延迟 ${fsLat ?? '--'} ms）。`
+            : `${fs.lastError || 'Firestore 长连接异常'}（${fsRetry}）。`,
+          kvs: [
+            ['传输模式', fs.transportMode || 'firestore-listen'],
+            ['连接状态', fs.connected ? '已连接' : '未连接'],
+            ['HTTP 状态码', String(fs.httpStatus ?? '--')],
+            ['generate_204 延迟', `${fs.latencyMs ?? '--'} ms`],
+            ['累计会话 / 帧数', `${fs.streamSessions ?? 0} / ${fs.framesReceived ?? 0}`],
+            ['最近错误', fs.lastError || '无']
+          ],
+          json: fs
+        });
+
+        // 3.2 Sidesis Socket.IO
+        const ioSt = normalizeState(io.status || (io.connected ? 'ok' : 'degraded'));
+        const ioUp = typeof io.uptimePercent === 'number' ? io.uptimePercent : computeUptimeFromHistory(io.history, ioSt);
+        sourceCards.push({
+          id: 'source-sidesis-io',
+          category: 'source',
+          status: ioSt,
+          uptimeVal: ioUp,
+          latencyMs: null,
+          sticker: ioSt === 'ok' ? '' : 'OFFLINE',
+          heightClass: 'medium',
+          pillLabel: ioSt === 'ok' ? '中转数据源 · 正常' : '中转数据源 · 断开',
+          bigMetric: io.connected ? `WSS<small>在线</small>` : `OFF<small>重连</small>`,
+          chips: [`${ioUp.toFixed(1)}% · 帧 ${io.frames ?? 0}`, `重连 ${io.attempts ?? 0}`],
+          history: Array.isArray(io.history) ? io.history : [],
+          avatarText: 'IO',
+          author: 'wss://sidesis.iigea.org/socket.io/',
+          title: '[中转数据源] Sidesis Socket.IO 网页源',
+          desc: io.connected
+            ? `Engine.IO v4 长连接心跳在线（累计 ${io.frames ?? 0} 帧，业务 ${io.business_frames ?? 0} 帧）。`
+            : `WebSocket 断开：${io.last_error || '正在自动重连'}。`,
+          kvs: [
+            ['连接状态', io.connected ? '已连接' : '已断开'],
+            ['尝试连接次数', String(io.attempts ?? 0)],
+            ['累计帧 / 业务帧', `${io.frames ?? 0} / ${io.business_frames ?? 0}`],
+            ['最近错误', io.last_error || '无']
+          ],
+          json: io
+        });
+
+        // 3.3 SASMEX CAP Feed
+        const capSt = normalizeState(cap.status);
+        const capUp = typeof cap.uptimePercent === 'number' ? cap.uptimePercent : computeUptimeFromHistory(cap.history, capSt);
+        sourceCards.push({
+          id: 'source-sasmex-cap',
+          category: 'source',
+          status: capSt,
+          uptimeVal: capUp,
+          latencyMs: null,
+          sticker: capSt === 'ok' ? '' : 'WARN',
+          heightClass: '',
+          pillLabel: capSt === 'ok' ? '中转数据源 · 正常' : '中转数据源 · 异常',
+          bigMetric: `${cap.alertIndexCount ?? 0}<small>ALERTS</small>`,
+          chips: [`${capUp.toFixed(1)}% · CAP XML`],
+          history: Array.isArray(cap.history) ? cap.history : [],
+          avatarText: 'CAP',
+          author: 'https://rss.sasmex.net/api/v1/alerts/',
+          title: '[中转数据源] SASMEX CAP 官方警报源',
+          desc: capSt === 'ok'
+            ? `官方 CAP 警报索引轮询正常，当前缓存 ${cap.alertIndexCount ?? 0} 条记录。`
+            : `CAP 轮询异常：${cap.lastError || '等待下次轮询'}。`,
+          kvs: [
+            ['索引数量', `${cap.alertIndexCount ?? 0} 条`],
+            ['最近轮询龄', `${cap.lastPollAgeSeconds ?? '--'} s`],
+            ['最近错误', cap.lastError || '无']
+          ],
+          json: cap
+        });
+
+        // 3.4 Relay Upstream Proxy Sources (P-Alert, NIED, JMA, CMA, etc.)
+        dataSourceNodes.forEach((n, idx) => {
+          const cfg = n.config || {};
+          const st = normalizeState(n.status || (n.healthy ? 'ok' : 'down'), cfg.enabled);
+          const is429 = n.last_status_code === 429;
+          const up = typeof n.uptime_percent === 'number'
+            ? n.uptime_percent
+            : computeUptimeFromHistory(n.history, st);
+          const lat = typeof n.last_latency_ms === 'number' ? Math.round(n.last_latency_ms) : null;
+          const heightClass = idx % 3 === 1 ? 'medium' : (idx % 3 === 2 ? 'tall' : '');
+
+          sourceCards.push({
+            id: 'source-' + cfg.id,
+            category: 'source',
+            status: st,
+            uptimeVal: up,
+            latencyMs: st === 'ok' ? lat : null,
+            sticker: is429 ? 'HTTP 429' : (st === 'down' ? 'FAULT' : ''),
+            heightClass,
+            pillLabel: st === 'paused'
+              ? '中转数据源 · 暂停'
+              : (st === 'ok' ? '中转数据源 · 正常' : (is429 ? '中转数据源 · 429' : '中转数据源 · 异常')),
+            bigMetric: st === 'paused'
+              ? `--<small>PAUSED</small>`
+              : (st === 'ok'
+                  ? `${lat ?? '--'}<small>ms</small>`
+                  : `${n.last_status_code || 'ERR'}<small>${is429 ? '限流' : '异常'}</small>`),
+            chips: [
+              cfg.category || 'DATA SOURCE',
+              st === 'paused' ? '手动暂停' : `${up.toFixed(1)}% · HTTP ${n.last_status_code || '--'}`
+            ],
+            history: Array.isArray(n.history) ? n.history : [],
+            avatarText: String(idx + 1).padStart(2, '0'),
+            author: cfg.route || '/api/*',
+            title: `[中转数据源] ${cfg.name}`,
+            desc: st === 'ok'
+              ? `数据源连通正常（${lat ?? '--'} ms），上游 ${cfg.upstream_url}。`
+              : (st === 'paused' ? '管理员已手动暂停该数据源的定时健康探测。' : `探测异常：${n.last_error || '上游连接失败'}。`),
+            kvs: [
+              ['数据源 ID', cfg.id],
+              ['分类', cfg.category],
+              ['反代路由', cfg.route],
+              ['上游地址', cfg.upstream_url],
+              ['最近状态码', String(n.last_status_code ?? '--')],
+              ['探测成功率', `${n.total_success} / ${n.total_checks} (${up.toFixed(1)}%)`],
+              ['最近检测 UTC', n.last_checked_utc || '--']
+            ],
+            json: n
+          });
+        });
+      }
+
+      // =====================================================================
+      // SECTION 1: 综合数据 (4 Distinct Non-Overlapping Aggregate Overview Cards)
+      // =====================================================================
+      const activeApis = apiCards.filter(c => c.status !== 'paused');
+      const apiOk = activeApis.filter(c => c.status === 'ok').length;
+      const apiDeg = activeApis.filter(c => c.status === 'degraded').length;
+      const apiDown = activeApis.filter(c => c.status === 'down').length;
+      const apiUptime = activeApis.length
+        ? (activeApis.reduce((acc, c) => acc + c.uptimeVal, 0) / activeApis.length)
+        : 100.0;
+      const apiState = apiDown > 0 ? 'down' : (apiDeg > 0 ? 'degraded' : 'ok');
+
+      const activeSrcs = sourceCards.filter(c => c.status !== 'paused');
+      const srcOk = activeSrcs.filter(c => c.status === 'ok').length;
+      const srcDeg = activeSrcs.filter(c => c.status === 'degraded').length;
+      const srcDown = activeSrcs.filter(c => c.status === 'down').length;
+
+      // Global composite 28-slot bar across public APIs (never double-counting Mexico)
+      const compositeHistory = [];
+      const maxHistLen = Math.max(0, ...activeApis.map(c => (c.history || []).length));
+      const barCount = Math.min(28, maxHistLen);
+      for (let i = 0; i < barCount; i++) {
+        let worst = 'ok';
+        let ts = '';
+        for (const c of activeApis) {
+          const h = c.history || [];
+          const idx = h.length - barCount + i;
+          if (idx < 0 || !h[idx]) continue;
+          if (!ts && h[idx].ts) ts = h[idx].ts;
+          if (h[idx].status === 'down') { worst = 'down'; break; }
+          if (h[idx].status === 'degraded') worst = 'degraded';
+        }
+        compositeHistory.push({
+          ts,
+          status: worst,
+          note: worst === 'ok' ? '对外 API 全部正常' : (worst === 'down' ? '存在 API 故障' : '存在 API 限流/波动')
+        });
+      }
+
+      // Aggregated real latency across all healthy visible nodes
+      const latPool = (isAdmin ? [...activeApis, ...activeSrcs] : activeApis)
+        .map(c => c.latencyMs)
+        .filter(v => typeof v === 'number' && v > 0);
+      const avgLat = latPool.length ? Math.round(latPool.reduce((a, b) => a + b, 0) / latPool.length) : null;
+      const minLat = latPool.length ? Math.min(...latPool) : null;
+      const maxLat = latPool.length ? Math.max(...latPool) : null;
+      const latState = avgLat === null ? 'degraded' : (avgLat > 500 ? 'degraded' : 'ok');
+
+      // Real WebSocket connection curve series
+      const totalClients = data.totalClients ?? 0;
+      const clientSeries = clientHistoryRaw.length > 0
+        ? clientHistoryRaw.map(p => Number(p.total ?? 0))
+        : [totalClients];
+      const peakClients = Math.max(...clientSeries, totalClients);
+
+      const overviewCards = [
+        {
+          id: 'overview-uptime',
+          category: 'overview',
+          status: apiState,
+          sticker: apiState === 'ok' ? 'OK' : (apiState === 'degraded' ? '波动' : '异常'),
+          heightClass: '',
+          pillLabel: '◉ 综合数据',
+          bigMetric: `${apiUptime.toFixed(1)}<small>%</small>`,
+          chips: [`运行 ${formatUptime(data.uptimeSeconds ?? 0)}`],
+          history: compositeHistory,
+          avatarText: 'SLA',
+          author: '全网 API 综合可用率',
+          title: '[综合] 整体服务可用率',
+          desc: `近期滚动探测窗口内，对外 API 综合可用率 ${apiUptime.toFixed(1)}%（${apiState === 'ok' ? '运行稳定' : (apiState === 'down' ? '存在异常' : '存在限流波动')}）。`,
+          kvs: [
+            ['对外 API 可用率', `${apiUptime.toFixed(1)}%`],
+            ['全局状态', apiState.toUpperCase()],
+            ['连续运行时长', formatUptime(data.uptimeSeconds ?? 0)],
+            ['网关启动 UTC', data.startedAtUtc || '--']
+          ],
+          json: {
+            apiUptimePercent: Number(apiUptime.toFixed(1)),
+            globalState: apiState,
+            uptimeSeconds: data.uptimeSeconds
+          }
+        },
+        {
+          id: 'overview-health-count',
+          category: 'overview',
+          status: (apiDown + (isAdmin ? srcDown : 0)) > 0
+            ? 'down'
+            : ((apiDeg + (isAdmin ? srcDeg : 0)) > 0 ? 'degraded' : 'ok'),
+          sticker: (apiDeg + apiDown) > 0 ? `${apiDeg + apiDown} 异常` : '',
+          heightClass: 'medium',
+          pillLabel: '◉ 综合数据',
+          bigMetric: `${apiOk}<small>/ ${activeApis.length} API</small>`,
+          chips: isAdmin
+            ? [`API 波动 ${apiDeg} · 故障 ${apiDown}`, `中转源 ${srcOk}/${activeSrcs.length} 正常`]
+            : [`正常 ${apiOk}`, `波动 ${apiDeg} · 故障 ${apiDown}`],
+          history: null,
+          avatarText: 'SVC',
+          author: '实时服务健康计数',
+          title: '[综合] 在线与异常服务统计',
+          desc: isAdmin
+            ? `对外 API ${apiOk}/${activeApis.length} 正常（${apiDeg} 波动 / ${apiDown} 故障），中转数据源 ${srcOk}/${activeSrcs.length} 正常。`
+            : `对外 API ${apiOk}/${activeApis.length} 正常，当前 ${apiDeg} 项波动、${apiDown} 项故障。`,
+          kvs: isAdmin
+            ? [
+                ['对外 API 正常', `${apiOk} / ${activeApis.length}`],
+                ['对外 API 波动 / 故障', `${apiDeg} / ${apiDown}`],
+                ['中转数据源正常', `${srcOk} / ${activeSrcs.length}`],
+                ['中转数据源波动 / 故障', `${srcDeg} / ${srcDown}`]
+              ]
+            : [
+                ['对外 API 正常', `${apiOk} / ${activeApis.length}`],
+                ['当前波动 / 限流', String(apiDeg)],
+                ['当前故障 / 离线', String(apiDown)]
+              ],
+          json: isAdmin
+            ? { apiOnline: apiOk, apiTotal: activeApis.length, apiDegraded: apiDeg, apiDown, sourceOnline: srcOk, sourceTotal: activeSrcs.length }
+            : { apiOnline: apiOk, apiTotal: activeApis.length, apiDegraded: apiDeg, apiDown }
+        },
+        {
+          id: 'overview-latency',
+          category: 'overview',
+          status: latState,
+          sticker: '',
+          heightClass: '',
+          pillLabel: '◉ 综合数据',
+          bigMetric: `${avgLat ?? '--'}<small>ms</small>`,
+          chips: latPool.length
+            ? [`最快 ${minLat}ms`, `最慢 ${maxLat}ms`]
+            : ['等待采样'],
+          history: null,
+          avatarText: 'RTT',
+          author: '全网响应耗时统计',
+          title: '[综合] 全网平均响应延迟',
+          desc: latPool.length
+            ? `汇总当前 ${latPool.length} 项在线服务最近一次实测往返延迟，均值 ${avgLat} ms（区间 ${minLat} ~ ${maxLat} ms）。`
+            : '正在等待首轮探针返回各节点实测延迟。',
+          kvs: [
+            ['全网平均延迟', `${avgLat ?? '--'} ms`],
+            ['最快响应', `${minLat ?? '--'} ms`],
+            ['最慢响应', `${maxLat ?? '--'} ms`],
+            ['参与统计节点', `${latPool.length} 项`]
+          ],
+          json: { avgLatencyMs: avgLat, minLatencyMs: minLat, maxLatencyMs: maxLat, sampledNodes: latPool.length }
+        },
+        {
+          id: 'overview-ws-clients',
+          category: 'overview',
+          status: 'info',
+          sticker: totalClients > 0 ? 'NEW!' : '',
+          heightClass: 'tall',
+          pillLabel: '◉ 综合数据',
+          bigMetric: `${totalClients}<small>CLIENTS</small>`,
+          chips: [
+            `KMA: ${counts['kma-station'] ?? 0} · EEW: ${counts['kma-eew'] ?? 0}`,
+            `SASMEX: ${counts['sasmex-eew'] ?? 0}`
+          ],
+          history: null,
+          sparkline: clientSeries,
+          avatarText: 'WS',
+          author: 'Tokio_高并发广播矩阵',
+          title: '[综合] 实时在线连接数与趋势曲线',
+          desc: `当前共有 ${totalClients} 个实时订阅连接在线（近期峰值 ${peakClients}），网关已连续稳定运行 ${formatUptime(data.uptimeSeconds ?? 0)}。`,
+          kvs: [
+            ['当前在线连接', String(totalClients)],
+            ['近期峰值连接', String(peakClients)],
+            ['/kma-station 频道', `${counts['kma-station'] ?? 0} 个`],
+            ['/kma-eew 频道', `${counts['kma-eew'] ?? 0} 个`],
+            ['/sasmex-eew 频道', `${counts['sasmex-eew'] ?? 0} 个`]
+          ],
+          json: { totalClients, peakClients, channelCounts: counts, historyPoints: clientSeries.length }
+        }
+      ];
+
+      // =====================================================================
+      // SECTION 4: 最新动态 (Backend already filters & redacts source names for guests)
+      // =====================================================================
+      const feedCards = [];
+      feed.slice(0, 8).forEach((post, idx) => {
+        const lvl = (post.level || 'INFO').toUpperCase();
+        const st = lvl === 'ERROR' || lvl === 'ALERT' ? 'down' : (lvl === 'WARN' ? 'degraded' : 'info');
+        feedCards.push({
+          id: 'feed-post-' + post.id,
+          category: 'feed',
+          status: st,
+          sticker: lvl === 'WARN' ? 'WARN' : (lvl === 'ERROR' || lvl === 'ALERT' ? lvl : (idx < 1 ? 'NEW!' : '')),
+          heightClass: '',
+          pillLabel: lvl === 'WARN' ? '限流 / 波动动态' : (lvl === 'ERROR' || lvl === 'ALERT' ? '告警动态' : '最新动态'),
+          bigMetric: `#${post.id}<small>${lvl}</small>`,
+          chips: [
+            post.channel || 'SYSTEM',
+            (post.timestamp_utc || '').slice(11, 19) + ' UTC'
+          ],
+          history: null,
+          avatarText: (post.channel || 'RQ').slice(0, 3),
+          author: `动态_${post.channel || 'SYSTEM'}`,
+          title: post.title,
+          desc: post.summary,
+          kvs: [
+            ['动态编号', '#' + post.id],
+            ['来源模块', post.channel],
+            ['事件级别', lvl],
+            ['发生时间', post.timestamp_utc]
+          ],
+          json: post.payload
+        });
+      });
+
+      if (isAdmin) {
+        archives.slice(0, 4).forEach((a, idx) => {
+          feedCards.push({
+            id: 'feed-arch-' + idx + '-' + a.fileName,
+            category: 'feed',
+            status: 'info',
+            sticker: idx === 0 ? 'ZIP' : '',
+            heightClass: '',
+            pillLabel: '归档动态',
+            bigMetric: `${(a.sizeBytes / 1024).toFixed(1)}<small>KiB</small>`,
+            chips: [
+              a.prefix || 'ARCHIVE',
+              (a.recordedAtUtc || '').slice(11, 19) + ' UTC'
+            ],
+            history: null,
+            avatarText: 'ZIP',
+            author: '归档队列_Outbox',
+            title: `[归档动态] ${a.fileName}`,
+            desc: `SHA-256: ${(a.sha256 || '').slice(0, 24)}... 已写入本地 outbox。`,
+            kvs: [
+              ['文件名', a.fileName],
+              ['字节大小', `${a.sizeBytes} Bytes`],
+              ['记录时间', a.recordedAtUtc]
+            ],
+            json: a.summary
+          });
+        });
+      }
+
+      // Update top status capsule & header bar from the same authoritative API totals
+      updateTopStatus(data, { apiState, apiOk, apiTotal: activeApis.length, apiDeg, apiDown, apiUptime });
+
+      return [...overviewCards, ...apiCards, ...sourceCards, ...feedCards];
+    }
+
+    function updateTopStatus(data, summary) {
+      const { apiState, apiOk, apiTotal, apiDeg, apiDown, apiUptime } = summary;
+      const topPill = document.getElementById('core-health-pill');
+      topPill.className = 'mini-status-pill state-' + apiState;
+      document.getElementById('core-health-dot').className = 'dot ' + apiState;
+      document.getElementById('core-health-label').textContent =
+        apiState === 'ok'
+          ? `对外 API 运行正常 (${apiOk}/${apiTotal}) · 可用率 ${apiUptime.toFixed(1)}%`
+          : `注意：${apiDown ? apiDown + ' 项故障 ' : ''}${apiDeg ? apiDeg + ' 项波动/限流' : ''} · 可用率 ${apiUptime.toFixed(1)}%`;
 
       const sourceTab = document.getElementById('sub-tab-source');
       if (sourceTab) {
@@ -1424,439 +2244,55 @@
       document.getElementById('top-ws-count').textContent = data.totalClients ?? 0;
       document.getElementById('top-uptime').textContent = formatUptime(data.uptimeSeconds ?? 0);
 
-      const accepted = kma.acceptedFrames ?? 0;
-      const stCount = kma.stationCount ?? 265;
-      const pct = Math.min(100, Math.max(15, Math.round(((proxy.healthy ?? 1) / Math.max(1, proxy.enabled ?? 1)) * 100)));
-      document.getElementById('xp-bar-fill').style.width = pct + '%';
-      document.getElementById('xp-bar-text').textContent = `${accepted} / ${stCount}`;
-      document.getElementById('level-num').textContent = proxy.healthy ?? 0;
+      const pct = Math.min(100, Math.max(12, Math.round((apiOk / Math.max(1, apiTotal)) * 100)));
+      const fillEl = document.getElementById('xp-bar-fill');
+      fillEl.style.width = pct + '%';
+      fillEl.className = 'blue-bar-fill ' + apiState;
+      document.getElementById('xp-bar-text').textContent = `${apiOk} / ${apiTotal} API OK`;
+      document.getElementById('level-num').textContent = apiOk;
 
       const topAuthBadge = document.getElementById('admin-new-badge');
       topAuthBadge.textContent = data.isAdmin ? 'OPEN' : 'AUTH';
     }
 
-    function buildCards(data) {
-      const isAdmin = Boolean(data.isAdmin);
-      const cards = [];
-      const kma = data.kmaHealth || {};
-      const sasmex = data.sasmexHealth || {};
-      const fs = data.sasnoFirestore || {};
-      const io = data.sidesisIo || {};
-      const cap = kma.sasmexCap || {};
-      const proxy = data.proxyMatrix || {};
-      const nodes = proxy.nodes || [];
-      const counts = data.channelCounts || {};
-      const feed = data.commissionFeed || [];
-      const archives = data.recentArchives || [];
+    function renderCardHtml(card) {
+      const chipsHtml = (card.chips || []).map(t => `<span>${escapeHtml(t)}</span>`).join('');
+      const stickerHtml = card.sticker
+        ? `<span class="card-new-sticker ${escapeHtml(card.status)}">${escapeHtml(card.sticker)}</span>`
+        : '';
+      const sumClass = card.status === 'degraded' ? 'warn-text' : (card.status === 'down' ? 'down-text' : '');
+      const rightVisual = card.sparkline
+        ? renderSparklineCurve(card.sparkline)
+        : (card.history ? renderFramelessBars(card.history) : '');
 
-      const healthyCount = proxy.healthy ?? 0;
-      const enabledCount = proxy.enabled ?? 0;
-      const totalSavedArchives =
-        (kma.anomalyArchive?.savedSinceStart ?? 0) +
-        (kma.sasmexArchive?.savedSinceStart ?? 0) +
-        (data.compareArchive?.savedSinceStart ?? 0);
-      const totalQueuedArchives =
-        (kma.anomalyArchive?.queued ?? 0) +
-        (kma.sasmexArchive?.queued ?? 0) +
-        (data.compareArchive?.queued ?? 0);
-
-      // =====================================================================
-      // SECTION 1: 综合数据 (游客仅见对外 API 与终端概览；管理员可见全量)
-      // =====================================================================
-      cards.push({
-        id: 'overview-system',
-        category: 'overview',
-        isNew: true,
-        coverTheme: 'theme-core',
-        badgeText: '◉ 综合数据',
-        badgeClass: '',
-        bigMetric: `${healthyCount}/${enabledCount}<small>${isAdmin ? 'HEALTHY' : 'API OK'}</small>`,
-        miniTags: [
-          `运行: ${formatUptime(data.uptimeSeconds ?? 0)}`,
-          `KMA API: ${(kma.status || 'init').toUpperCase()}`,
-          `SASMEX API: ${(sasmex.status || 'init').toUpperCase()}`
-        ],
-        avatarClass: 'av-core',
-        avatarText: 'ALL',
-        author: '网关全局健康总览',
-        bangClass: '',
-        titleClass: 'blue-text',
-        title: isAdmin ? `[综合] 核心中继与全网探针运行总览` : `[综合] 对外 API 网关运行状态总览`,
-        desc: isAdmin
-          ? `网关已连续运行 ${formatUptime(data.uptimeSeconds ?? 0)}，${healthyCount}/${enabledCount} 个上游节点响应正常，KMA ${kma.stationCount ?? 0} 个测站实时在线。`
-          : `网关已连续运行 ${formatUptime(data.uptimeSeconds ?? 0)}，${healthyCount}/${enabledCount} 个公开 API 网关响应正常，实时推送通道在线。`,
-        kvs: [
-          ['网关启动时间', data.startedAtUtc || '--'],
-          ['连续运行时长', formatUptime(data.uptimeSeconds ?? 0)],
-          ['KMA API 状态', kma.status || '--'],
-          ['SASMEX API 状态', sasmex.status || '--'],
-          [isAdmin ? '反代探针健康率' : '公开 API 健康率', `${healthyCount} / ${enabledCount} (总计 ${proxy.total ?? 0})`]
-        ],
-        json: {
-          startedAtUtc: data.startedAtUtc,
-          uptimeSeconds: data.uptimeSeconds,
-          kmaStatus: kma.status,
-          sasmexStatus: sasmex.status,
-          healthy: healthyCount,
-          enabled: enabledCount
-        }
-      });
-
-      cards.push({
-        id: 'overview-ws-clients',
-        category: 'overview',
-        isNew: (data.totalClients ?? 0) > 0,
-        coverTheme: 'theme-core tall',
-        badgeText: '◉ 综合数据',
-        badgeClass: '',
-        bigMetric: `${data.totalClients ?? 0}<small>CLIENTS</small>`,
-        miniTags: [
-          `KMA: ${counts['kma-station'] ?? 0}`,
-          `EEW: ${counts['kma-eew'] ?? 0}`,
-          `SASMEX: ${counts['sasmex-eew'] ?? 0}`
-        ],
-        avatarClass: 'av-kma',
-        avatarText: 'WS',
-        author: 'Tokio_高并发广播矩阵',
-        bangClass: '',
-        titleClass: 'blue-text',
-        title: `[综合] 活跃 WebSocket 订阅终端与频道分布`,
-        desc: `当前共有 ${data.totalClients ?? 0} 个实时订阅连接在线。采用单次序列化广播与每客户端独立背压队列，零阻塞分发。`,
-        kvs: [
-          ['在线连接总数', String(data.totalClients ?? 0)],
-          ['/kma-station 频道', `${counts['kma-station'] ?? 0} 个客户端`],
-          ['/kma-eew 频道', `${counts['kma-eew'] ?? 0} 个客户端`],
-          ['/sasmex-eew 频道', `${counts['sasmex-eew'] ?? 0} 个客户端`]
-        ],
-        json: counts
-      });
-
-      if (isAdmin) {
-        cards.push({
-          id: 'overview-throughput',
-          category: 'overview',
-          isNew: true,
-          coverTheme: 'theme-kma medium',
-          badgeText: '◉ 综合数据',
-          badgeClass: '',
-          bigMetric: `${(kma.acceptedFrames ?? 0).toLocaleString()}<small>FRAMES</small>`,
-          miniTags: [
-            `KMA RTT: ${kma.clockRoundTripMs ?? '--'} ms`,
-            `FS 更新: ${fs.acceptedUpdates ?? 0}`,
-            `IO 帧数: ${io.frames ?? 0}`
-          ],
-          avatarClass: 'av-kma',
-          avatarText: 'FPS',
-          author: '实时吞吐与时钟基准统计',
-          bangClass: '',
-          titleClass: 'blue-text',
-          title: `[综合] 实时帧吞吐量与远端时钟同步统计`,
-          desc: `累计接收并校验 KMA 测站帧 ${(kma.acceptedFrames ?? 0).toLocaleString()} 帧（最新帧龄 ${kma.lastFrameAgeSeconds ?? '--'}s），Sidesis 累计接收 ${io.frames ?? 0} 帧。`,
-          kvs: [
-            ['KMA 累计有效帧', String(kma.acceptedFrames ?? 0)],
-            ['KMA-ST 往返延迟', `${kma.clockRoundTripMs ?? '--'} ms`],
-            ['KMA 最新帧龄', `${kma.lastFrameAgeSeconds ?? '--'} s`],
-            ['Firestore 累计更新', `${fs.acceptedUpdates ?? 0} 次 (去重 ${fs.duplicateContents ?? 0})`],
-            ['Socket.IO 累计帧', `${io.frames ?? 0} 帧 (业务帧 ${io.business_frames ?? 0})`]
-          ],
-          json: {
-            kmaAcceptedFrames: kma.acceptedFrames,
-            kmaClockRoundTripMs: kma.clockRoundTripMs,
-            kmaLastFrameAgeSeconds: kma.lastFrameAgeSeconds,
-            firestoreAcceptedUpdates: fs.acceptedUpdates,
-            firestoreDuplicates: fs.duplicateContents,
-            socketIoFrames: io.frames,
-            socketIoBusinessFrames: io.business_frames
-          }
-        });
-
-        cards.push({
-          id: 'overview-archive-vault',
-          category: 'overview',
-          isNew: totalSavedArchives > 0,
-          coverTheme: 'theme-sasmex',
-          badgeText: '◉ 综合数据',
-          badgeClass: '',
-          bigMetric: `${totalSavedArchives}<small>ARCHIVES</small>`,
-          miniTags: [
-            `KMA 异常: ${kma.anomalyArchive?.savedSinceStart ?? 0}`,
-            `SASMEX: ${kma.sasmexArchive?.savedSinceStart ?? 0}`,
-            `对照包: ${data.compareArchive?.savedSinceStart ?? 0}`
-          ],
-          avatarClass: 'av-sasmex',
-          avatarText: 'ZIP',
-          author: '原文证据包与归档汇总',
-          bangClass: '',
-          titleClass: 'blue-text',
-          title: `[综合] 原文 ZIP 证据归档与云盘待传状态`,
-          desc: `本次运行已生成 ${totalSavedArchives} 份 ZIP 证据归档包（当前待写入队列 ${totalQueuedArchives}），后台独立线程原子写盘。`,
-          kvs: [
-            ['KMA 异常归档累计', `${kma.anomalyArchive?.savedSinceStart ?? 0} 份 (失败 ${kma.anomalyArchive?.failedSinceStart ?? 0})`],
-            ['SASMEX 主源归档累计', `${kma.sasmexArchive?.savedSinceStart ?? 0} 份 (失败 ${kma.sasmexArchive?.failedSinceStart ?? 0})`],
-            ['SASMEX 双连接对照累计', `${data.compareArchive?.savedSinceStart ?? 0} 份 (失败 ${data.compareArchive?.failedSinceStart ?? 0})`],
-            ['当前写盘队列长度', String(totalQueuedArchives)]
-          ],
-          json: {
-            kmaAnomalyArchive: kma.anomalyArchive,
-            sasmexArchive: kma.sasmexArchive,
-            compareArchive: data.compareArchive
-          }
-        });
-      }
-
-      // =====================================================================
-      // SECTION 2: API 网关服务 (Gateway API Endpoints & Auth Gateways)
-      // =====================================================================
-      cards.push({
-        id: 'api-kma-station',
-        category: 'api',
-        isNew: kma.status === 'ok',
-        coverTheme: 'theme-kma',
-        badgeText: 'API 网关',
-        badgeClass: '',
-        bigMetric: `${kma.stationCount ?? 0}<small>STATIONS</small>`,
-        miniTags: [
-          `WS: /kma-station`,
-          `HTTP: ${kma.lastOfficialHttpStatus ?? '--'}`,
-          `Phase ${data.kmaDiagnostics?.phase ?? '--'}`
-        ],
-        avatarClass: 'av-core',
-        avatarText: 'API',
-        author: 'wss://ws.yuelinrhythm.top/kma-station',
-        bangClass: '',
-        titleClass: 'blue-text',
-        title: `[API] KMA PEWS 实时测站流 & 二进制速报 (/kma-eew)`,
-        desc: `提供韩国气象厅 265 测站实时 MMI 强度流与原始二进制速报帧透传，帧 MD5: ${(data.kmaMd5 || '--').slice(0, 16)}...`,
-        kvs: [
-          ['测站 WebSocket', '/kma-station (兼容 /ws)'],
-          ['速报 WebSocket', '/kma-eew (pews_binary 原始帧)'],
-          ['健康检查与快照', '/health & /snapshot'],
-          ['当前事件编号', `#${data.kmaDiagnostics?.eventId ?? '--'} (Phase ${data.kmaDiagnostics?.phase ?? '--'})`],
-          ['最新帧 UTC 时间', kma.lastFrameUtc || '--'],
-          ['完整帧 MD5', data.kmaMd5 || '--']
-        ],
-        json: kma
-      });
-
-      cards.push({
-        id: 'api-sasmex-eew',
-        category: 'api',
-        isNew: sasmex.status === 'ok',
-        coverTheme: 'theme-sasmex medium',
-        badgeText: 'API 网关',
-        badgeClass: '',
-        bigMetric: `${(sasmex.status || 'INIT').toUpperCase()}`,
-        miniTags: isAdmin
-          ? [`WS: /sasmex-eew`, `主源: ${sasmex.primaryTransport || 'firestore'}`, `CAP: ${cap.alertIndexCount ?? 0} 条`]
-          : [`WS: /sasmex-eew`, `HTTP: /sasmex/health`, `龄: ${sasmex.lastPollAgeSeconds ?? '--'}s`],
-        avatarClass: 'av-sasmex',
-        avatarText: 'API',
-        author: 'wss://ws.yuelinrhythm.top/sasmex-eew',
-        bangClass: '',
-        titleClass: 'blue-text',
-        title: `[API] SASMEX 墨西哥地震预警实时通道 (/sasmex-eew)`,
-        desc: isAdmin
-          ? `当前主推送源为 ${sasmex.primaryTransport || 'firestore'}（轮询龄 ${fs.lastPollAgeSeconds ?? '--'}s），后台保持双源对照。`
-          : `对外 SASMEX 实时预警推送通道当前状态 ${(sasmex.status || 'init').toUpperCase()}，支持 /sasmex-eew 与 /sasmex/health。`,
-        kvs: isAdmin
-          ? [
-              ['预警 WebSocket', '/sasmex-eew'],
-              ['健康检查与快照', '/sasmex/health & /sasmex/snapshot'],
-              ['当前主源协议', sasmex.primaryTransport || 'firestore'],
-              ['最新观测事件 ID', fs.latestObservedEventId || cap.latestEventId || '--'],
-              ['Sidesis 连接状态', io.connected ? `已连接 (重连 ${io.attempts ?? 1} 次)` : '未连接']
-            ]
-          : [
-              ['预警 WebSocket', '/sasmex-eew'],
-              ['健康检查与快照', '/sasmex/health & /sasmex/snapshot'],
-              ['通道状态', sasmex.status || '--'],
-              ['最近同步龄', `${sasmex.lastPollAgeSeconds ?? '--'} s`]
-            ],
-        json: isAdmin ? { sasmexHealth: sasmex, sidesisIo: io } : sasmex
-      });
-
-      // Split proxy nodes into public API gateways vs admin-only relay data sources
-      const apiProxyNodes = nodes.filter(n => (n.config?.kind || ((n.config?.category || '').includes('AUTH') ? 'api' : 'relay_source')) === 'api');
-      const dataSourceNodes = nodes.filter(n => (n.config?.kind || ((n.config?.category || '').includes('AUTH') ? 'api' : 'relay_source')) !== 'api');
-
-      apiProxyNodes.forEach((n) => {
-        const cfg = n.config || {};
-        const ok = cfg.enabled && n.healthy;
-        cards.push({
-          id: 'api-node-' + cfg.id,
-          category: 'api',
-          isNew: !ok && cfg.enabled,
-          coverTheme: !cfg.enabled ? 'theme-core' : (ok ? 'theme-core' : 'theme-alert'),
-          badgeText: 'API 网关',
-          badgeClass: !cfg.enabled ? '' : (ok ? '' : 'orange'),
-          bigMetric: `${n.last_latency_ms ?? '--'}<small>ms</small>`,
-          miniTags: [
-            cfg.route || '/api/*',
-            !cfg.enabled ? 'PAUSED' : (ok ? `HTTP ${n.last_status_code || 200}` : 'FAULT')
-          ],
-          avatarClass: 'av-kma',
-          avatarText: 'API',
-          author: cfg.route || '/api/*',
-          bangClass: ok ? '' : 'orange',
-          titleClass: ok ? 'blue-text' : 'orange-text',
-          title: `[API] ${cfg.name}`,
-          desc: ok
-            ? `对外 API 网关响应正常 (${n.last_latency_ms ?? '--'} ms)，路由 ${cfg.route}`
-            : `探测异常: ${n.last_error || (cfg.enabled ? '等待探测' : '已暂停探测')}`,
-          kvs: isAdmin
-            ? [
-                ['API 节点 ID', cfg.id],
-                ['网关路由', cfg.route],
-                ['上游端点', cfg.upstream_url],
-                ['最近 HTTP 状态码', String(n.last_status_code ?? '--')],
-                ['探测成功率', `${n.total_success} / ${n.total_checks}`]
-              ]
-            : [
-                ['API 节点 ID', cfg.id],
-                ['网关路由', cfg.route],
-                ['最近 HTTP 状态码', String(n.last_status_code ?? '--')],
-                ['探测成功率', `${n.total_success} / ${n.total_checks}`]
-              ],
-          json: n
-        });
-      });
-
-      // =====================================================================
-      // SECTION 3: 中转数据源 (仅管理员登录后可见，游客不可见)
-      // =====================================================================
-      if (isAdmin) {
-        cards.push({
-          id: 'source-sasno-realtime',
-          category: 'source',
-          isNew: false,
-          coverTheme: 'theme-sasmex',
-          badgeText: '中转数据源',
-          badgeClass: '',
-          bigMetric: `${fs.httpStatus ?? '--'}<small>FS / IO</small>`,
-          miniTags: [
-            `主源: ${sasmex.primaryTransport || 'firestore'}`,
-            `IO: ${io.connected ? 'CONNECTED' : 'OFF'}`,
-            `CAP: ${cap.alertIndexCount ?? 0}`
-          ],
-          avatarClass: 'av-sasmex',
-          avatarText: 'SAS',
-          author: 'SASNO Firestore / Sidesis / CAP',
-          bangClass: '',
-          titleClass: 'blue-text',
-          title: `[中转数据源] SASMEX 多源上游采集引擎`,
-          desc: `Firestore 轮询 HTTP ${fs.httpStatus ?? '--'}（去重 ${fs.duplicateContents ?? 0}），Sidesis Socket.IO ${io.connected ? '在线' : '断开'}，CAP 索引 ${cap.alertIndexCount ?? 0} 条。`,
-          kvs: [
-            ['主源协议', sasmex.primaryTransport || 'firestore'],
-            ['Firestore 端点', sasmex.primarySource || '--'],
-            ['Sidesis IO 帧数', `${io.frames ?? 0} (业务 ${io.business_frames ?? 0})`],
-            ['CAP 警报索引', `${cap.alertIndexCount ?? 0} 条`]
-          ],
-          json: { sasnoFirestore: fs, sidesisIo: io, sasmexCap: cap }
-        });
-
-        dataSourceNodes.forEach((n, idx) => {
-          const cfg = n.config || {};
-          const ok = cfg.enabled && n.healthy;
-          const heightClass = idx % 3 === 1 ? 'medium' : (idx % 3 === 2 ? 'tall' : '');
-          cards.push({
-            id: 'source-' + cfg.id,
-            category: 'source',
-            isNew: !ok && cfg.enabled,
-            coverTheme: (!cfg.enabled ? 'theme-core ' : (ok ? 'theme-matrix ' : 'theme-alert ')) + heightClass,
-            badgeText: '中转数据源',
-            badgeClass: !cfg.enabled ? '' : (ok ? '' : 'orange'),
-            bigMetric: `${n.last_latency_ms ?? '--'}<small>ms</small>`,
-            miniTags: [
-              cfg.category || 'DATA SOURCE',
-              !cfg.enabled ? 'PAUSED' : (ok ? `HTTP ${n.last_status_code || 200}` : 'FAULT'),
-              `成功 ${n.total_success}/${n.total_checks}`
-            ],
-            avatarClass: 'av-proxy',
-            avatarText: String(idx + 1).padStart(2, '0'),
-            author: cfg.route || '/api/*',
-            bangClass: ok ? '' : 'orange',
-            titleClass: ok ? 'blue-text' : 'orange-text',
-            title: `[中转数据源] ${cfg.name}`,
-            desc: ok
-              ? `数据源连通正常 (${n.last_latency_ms ?? '--'} ms)，上游地址 ${cfg.upstream_url}`
-              : `探测状态: ${n.last_error || (cfg.enabled ? '等待探测' : '已暂停探测')}`,
-            kvs: [
-              ['数据源 ID', cfg.id],
-              ['分类', cfg.category],
-              ['反代路由', cfg.route],
-              ['上游地址', cfg.upstream_url],
-              ['最近状态码', String(n.last_status_code ?? '--')],
-              ['最近检测 UTC', n.last_checked_utc || '--']
-            ],
-            json: n
-          });
-        });
-      }
-
-      // =====================================================================
-      // SECTION 4: 最新动态 (Recent Broadcast Events & Evidence Archives)
-      // =====================================================================
-      feed.slice(0, 8).forEach((post, idx) => {
-        const isAlert = post.level === 'ALERT' || post.level === 'ERROR' || post.level === 'WARN';
-        cards.push({
-          id: 'feed-post-' + post.id,
-          category: 'feed',
-          isNew: idx < 2,
-          coverTheme: isAlert ? 'theme-alert' : 'theme-core',
-          badgeText: isAlert ? '告警动态' : '最新动态',
-          badgeClass: isAlert ? 'orange' : '',
-          bigMetric: `#${post.id}<small>${post.level}</small>`,
-          miniTags: [
-            post.channel,
-            (post.timestamp_utc || '').slice(11, 19) + ' UTC'
-          ],
-          avatarClass: isAlert ? 'av-sasmex' : 'av-kma',
-          avatarText: (post.channel || 'RQ').slice(0, 3),
-          author: `动态_${post.channel}`,
-          bangClass: isAlert ? 'orange' : '',
-          titleClass: isAlert ? 'orange-text' : 'blue-text',
-          title: post.title,
-          desc: post.summary,
-          kvs: [
-            ['动态编号', '#' + post.id],
-            ['来源模块', post.channel],
-            ['事件级别', post.level],
-            ['发生时间', post.timestamp_utc]
-          ],
-          json: post.payload
-        });
-      });
-
-      if (isAdmin) archives.slice(0, 6).forEach((a, idx) => {
-        cards.push({
-          id: 'feed-arch-' + idx + '-' + a.fileName,
-          category: 'feed',
-          isNew: idx === 0,
-          coverTheme: 'theme-sasmex',
-          badgeText: '归档动态',
-          badgeClass: 'orange',
-          bigMetric: `${(a.sizeBytes / 1024).toFixed(1)}<small>KiB</small>`,
-          miniTags: [
-            a.prefix,
-            (a.recordedAtUtc || '').slice(11, 19) + ' UTC'
-          ],
-          avatarClass: 'av-sasmex',
-          avatarText: 'ZIP',
-          author: '归档队列_Outbox',
-          bangClass: 'orange',
-          titleClass: 'orange-text',
-          title: `[归档动态] ${a.fileName}`,
-          desc: `SHA-256: ${(a.sha256 || '').slice(0, 24)}... 已写入本地 outbox 等待校验上传。`,
-          kvs: [
-            ['文件名', a.fileName],
-            ['字节大小', `${a.sizeBytes} Bytes`],
-            ['记录时间', a.recordedAtUtc]
-          ],
-          json: a.summary
-        });
-      });
-
-      return cards;
+      return `
+        <article class="post-card state-${escapeHtml(card.status)}" onclick="openCardModal('${escapeHtml(card.id)}')">
+          ${stickerHtml}
+          <div class="card-inner-clip">
+            <div class="card-cover cover-${escapeHtml(card.status)} ${escapeHtml(card.heightClass || '')}">
+              <div class="cover-top-row">
+                <span class="cover-pill-tag ${escapeHtml(card.status)}">${escapeHtml(card.pillLabel)}</span>
+                <div class="cover-sub-chips">${chipsHtml}</div>
+              </div>
+              <div class="cover-graphic-info">
+                <div class="cover-metric-val">${card.bigMetric}</div>
+                <div class="cover-right-visual">${rightVisual}</div>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="publisher-row">
+                <div class="publisher-avatar av-${escapeHtml(card.status)}">${escapeHtml(card.avatarText)}</div>
+                <div class="publisher-name">${escapeHtml(card.author)}</div>
+              </div>
+              <h3 class="card-title title-${escapeHtml(card.status)}">
+                <i class="bang-box ${escapeHtml(card.status)}">!</i>
+                <span>${escapeHtml(card.title)}</span>
+              </h3>
+              <p class="card-summary ${sumClass}">${escapeHtml(card.desc)}</p>
+            </div>
+          </div>
+        </article>
+      `;
     }
 
     function renderWaterfall(data) {
@@ -1867,10 +2303,9 @@
       const feedCount = allCards.filter(c => c.category === 'feed').length;
       document.getElementById('badge-alert-new').style.display = feedCount > 0 ? 'inline-block' : 'none';
 
-      const filtered = allCards.filter(c => {
-        if (currentFilter === 'all') return true;
-        return c.category === currentFilter;
-      });
+      const filtered = allCards.filter(c => currentFilter === 'all' || c.category === currentFilter);
+      const colCount = getVisibleColCount();
+      lastColBucket = colCount;
 
       const cols = [
         document.getElementById('mcol-0'),
@@ -1879,42 +2314,21 @@
         document.getElementById('mcol-3')
       ];
       const colHtml = ['', '', '', ''];
-
       filtered.forEach((card, i) => {
-        const colIdx = i % 4;
-        const miniTagsHtml = (card.miniTags || []).map(t => `<span>${escapeHtml(t)}</span>`).join('');
-
-        colHtml[colIdx] += `
-          <article class="post-card" onclick="openCardModal('${escapeHtml(card.id)}')">
-            ${card.isNew ? '<span class="card-new-sticker">NEW!</span>' : ''}
-            <div class="card-inner-clip">
-              <div class="card-cover ${escapeHtml(card.coverTheme)}">
-                <span class="cover-pill-tag ${escapeHtml(card.badgeClass)}">${escapeHtml(card.badgeText)}</span>
-                <div class="cover-graphic-info">
-                  <div class="cover-metric-val">${card.bigMetric}</div>
-                  <div class="cover-sub-chips">${miniTagsHtml}</div>
-                </div>
-              </div>
-              <div class="card-body">
-                <div class="publisher-row">
-                  <div class="publisher-avatar ${escapeHtml(card.avatarClass)}">${escapeHtml(card.avatarText)}</div>
-                  <div class="publisher-name">${escapeHtml(card.author)}</div>
-                </div>
-                <h3 class="card-title ${escapeHtml(card.titleClass)}">
-                  <i class="bang-box ${escapeHtml(card.bangClass)}">!</i>
-                  <span>${escapeHtml(card.title)}</span>
-                </h3>
-                <p class="card-summary">${escapeHtml(card.desc)}</p>
-              </div>
-            </div>
-          </article>
-        `;
+        colHtml[i % colCount] += renderCardHtml(card);
       });
-
       cols.forEach((col, idx) => {
-        col.innerHTML = colHtml[idx];
+        col.style.display = idx < colCount ? 'flex' : 'none';
+        col.innerHTML = idx < colCount ? colHtml[idx] : '';
       });
     }
+
+    window.addEventListener('resize', () => {
+      const bucket = getVisibleColCount();
+      if (bucket !== lastColBucket && lastStatusData) {
+        renderWaterfall(lastStatusData);
+      }
+    });
 
     function updateAdminView(data) {
       const loginGate = document.getElementById('admin-login-gate');
@@ -1932,15 +2346,17 @@
       const nodes = data.proxyMatrix?.nodes || [];
       document.getElementById('admin-proxy-table-body').innerHTML = nodes.map(n => {
         const cfg = n.config || {};
-        const ok = cfg.enabled && n.healthy;
+        const st = normalizeState(n.status || (n.healthy ? 'ok' : 'down'), cfg.enabled);
         const isApi = cfg.kind === 'api';
+        const pillCls = st === 'ok' ? 'ok' : (st === 'degraded' ? 'degraded' : (st === 'down' ? 'down' : 'paused'));
+        const pillText = st === 'paused' ? 'PAUSED' : (st === 'ok' ? 'HEALTHY' : (n.last_status_code === 429 ? 'HTTP 429' : 'FAULT'));
         return `
           <tr>
             <td>${escapeHtml(cfg.id)}</td>
-            <td><span class="cover-pill-tag ${isApi ? '' : 'orange'}">${isApi ? 'API 源' : '中转数据源'}</span></td>
+            <td><span class="cover-pill-tag ${isApi ? '' : 'degraded'}">${isApi ? 'API 源' : '中转数据源'}</span></td>
             <td>${escapeHtml(cfg.name)}</td>
             <td>${escapeHtml(cfg.route)}</td>
-            <td><span class="cover-pill-tag ${!cfg.enabled ? '' : (ok ? 'green' : 'orange')}">${!cfg.enabled ? 'PAUSED' : (ok ? 'HEALTHY' : 'FAULT')}</span></td>
+            <td><span class="cover-pill-tag ${pillCls}">${pillText}</span></td>
             <td>${n.last_latency_ms ?? '--'} ms</td>
             <td>
               <button class="pill-btn ${cfg.enabled ? 'dark' : ''} js-proxy-toggle" style="padding:4px 14px; font-size:11px;"
