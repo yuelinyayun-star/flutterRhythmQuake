@@ -135,8 +135,9 @@
       width: 44px;
       height: 44px;
       border-radius: 50%;
-      background: radial-gradient(circle at 35% 30%, #ffe066, #ff6b00 68%, #2e1100);
+      background: #101216;
       border: 2px solid #2b2e36;
+      overflow: hidden;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -1072,6 +1073,13 @@
     .signal-bars i:nth-child(1) { height: 4px; }
     .signal-bars i:nth-child(2) { height: 7px; }
     .signal-bars i:nth-child(3) { height: 11px; }
+    .signal-bars.warn i:nth-child(1),
+    .signal-bars.warn i:nth-child(2) { background: #f59e0b; }
+    .signal-bars.warn i:nth-child(3) { background: #2c303a; }
+    .signal-bars.bad i:nth-child(1) { background: #ef4444; }
+    .signal-bars.bad i:nth-child(2),
+    .signal-bars.bad i:nth-child(3) { background: #2c303a; }
+    .signal-bars.off i { background: #2c303a; }
 
     .toast {
       position: fixed;
@@ -1109,7 +1117,7 @@
         </button>
 
         <div class="status-capsule">
-          <div class="capsule-avatar">RQ</div>
+          <div class="capsule-avatar"><img src="/interknot/app-icon.png" alt="RhythmQuake" style="width:100%;height:100%;object-fit:cover;display:block;" /></div>
           <div class="capsule-mid">
             <div class="capsule-title">RhythmQuake</div>
             <div class="blue-bar-track">
@@ -1434,9 +1442,11 @@
     </div>
   </div>
 
-  <div class="uid-footer">
-    <span>UID: <strong style="color:#fff;">RQ-20260200</strong></span>
-    <span class="signal-bars"><i></i><i></i><i></i></span>
+  <div class="uid-footer" id="visitor-rtt-footer" title="当前浏览器到本网关的真实往返延迟 (RTT)">
+    <span id="footer-api-name">RhythmQuake API</span>
+    <span>·</span>
+    <strong id="footer-rtt" style="color:#fff;">-- ms</strong>
+    <span class="signal-bars off" id="footer-signal-bars"><i></i><i></i><i></i></span>
   </div>
 
   <div class="toast" id="toast-box">操作已完成</div>
@@ -2801,8 +2811,40 @@
       switchMainView('admin');
     }
 
+    async function measureVisitorRtt() {
+      const nameEl = document.getElementById('footer-api-name');
+      const rttEl = document.getElementById('footer-rtt');
+      const barsEl = document.getElementById('footer-signal-bars');
+      if (nameEl) {
+        nameEl.textContent = location.host || 'ws.yuelinrhythm.top';
+      }
+      const t0 = performance.now();
+      try {
+        const resp = await fetch('/interknot/ping?_=' + Date.now(), { cache: 'no-store' });
+        const rtt = Math.max(1, Math.round(performance.now() - t0));
+        if (!resp.ok && resp.status !== 204) throw new Error('HTTP ' + resp.status);
+        if (rttEl) {
+          rttEl.textContent = `${rtt} ms`;
+          rttEl.style.color = rtt <= 120 ? '#d8ff00' : (rtt <= 300 ? '#f59e0b' : '#ef4444');
+        }
+        if (barsEl) {
+          barsEl.className = 'signal-bars' + (rtt <= 120 ? '' : (rtt <= 300 ? ' warn' : ' bad'));
+        }
+      } catch (e) {
+        if (rttEl) {
+          rttEl.textContent = '离线';
+          rttEl.style.color = '#ef4444';
+        }
+        if (barsEl) {
+          barsEl.className = 'signal-bars off';
+        }
+      }
+    }
+
     refreshAll();
     setInterval(refreshAll, 2500);
+    measureVisitorRtt();
+    setInterval(measureVisitorRtt, 5000);
     connectLiveStream();
   </script>
 </body>

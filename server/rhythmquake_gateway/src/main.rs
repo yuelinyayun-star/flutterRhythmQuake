@@ -32,6 +32,7 @@ use crate::proxy_monitor::{validate_custom_probe_url, ProxyNodeConfig};
 use crate::state::{ClientInfo, GatewayState, RuntimeConfig};
 
 const INTERKNOT_HTML: &str = include_str!("interknot_ui.html");
+const APP_ICON_PNG: &[u8] = include_bytes!("app_icon.png");
 const MAX_INTERKNOT_WS_CLIENTS: usize = 64;
 static INTERKNOT_WS_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -619,6 +620,24 @@ async fn handle_interknot_ui() -> impl IntoResponse {
     )
 }
 
+async fn handle_interknot_ping() -> impl IntoResponse {
+    (
+        StatusCode::NO_CONTENT,
+        [("Cache-Control", "no-store, no-cache, must-revalidate")],
+    )
+}
+
+async fn handle_interknot_app_icon() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            ("Content-Type", "image/png"),
+            ("Cache-Control", "public, max-age=86400"),
+        ],
+        APP_ICON_PNG,
+    )
+}
+
 async fn handle_interknot_ws(
     ws: WebSocketUpgrade,
     State(state): State<Arc<GatewayState>>,
@@ -1156,6 +1175,8 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/interknot", get(handle_interknot_ui))
         .route("/interknot/", get(handle_interknot_ui))
         .route("/interknot/admin", get(handle_interknot_ui))
+        .route("/interknot/app-icon.png", get(handle_interknot_app_icon))
+        .route("/interknot/ping", get(handle_interknot_ping))
         .route("/status", get(handle_interknot_ui))
         .route("/admin", get(handle_interknot_ui))
         .route("/interknot/ws", get(handle_interknot_ws))
