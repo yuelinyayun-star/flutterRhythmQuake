@@ -10,6 +10,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
+import '../../core/app_edition.dart';
 import '../../core/source_estimation/palert_source_profile.dart';
 import '../../core/source_estimation/source_estimation_models.dart';
 import 'palert_detection.dart';
@@ -257,7 +258,7 @@ class PAlertService {
   PAlertPreparedSummary? get nativeSummary => _nativeRuntime.summary;
   List<SeismicActiveEvent> get nativeSourceEvents => _nativeRuntime.events;
   // P-Alert retains its KA PGA/PGV scale; do not feed it to NIED SREV HYP.
-  static const bool sourceEstimationAvailable = false;
+  static const bool sourceEstimationAvailable = AppEdition.hasPAlertStations;
   bool _nativeInferenceEnabled = false;
   void setInferenceEnabled(bool enabled) {
     enabled = enabled && sourceEstimationAvailable;

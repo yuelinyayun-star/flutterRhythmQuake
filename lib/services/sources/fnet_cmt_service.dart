@@ -65,6 +65,8 @@ class FnetCmtService {
     _generation++;
     _timer?.cancel();
     _timer = null;
+    _initialized = false;
+    _fetching = false;
   }
 
   bool get initialized => _initialized;
@@ -126,8 +128,10 @@ class FnetCmtService {
       // 清理不在当前列表中的旧 ID，避免缓存无限增长
       _detailCache.removeWhere((id, _) => !currentIds.contains(id));
 
-      onListUpdated?.call(list);
-      _initialized = true;
+      if (list.isNotEmpty) {
+        onListUpdated?.call(list);
+        _initialized = true;
+      }
       onStatusChanged?.call(true);
     } catch (e) {
       print('F-net CMT fetch error: $e');

@@ -37,6 +37,7 @@ class HinetAquaCmtService {
   Timer? _timer;
   bool _initialized = false;
   bool _fetching = false;
+  int _generation = 0;
 
   void start() {
     if (_timer?.isActive == true) return;
@@ -45,8 +46,11 @@ class HinetAquaCmtService {
   }
 
   void stop() {
+    _generation++;
     _timer?.cancel();
     _timer = null;
+    _initialized = false;
+    _fetching = false;
   }
 
   bool get initialized => _initialized;
@@ -54,6 +58,7 @@ class HinetAquaCmtService {
   Future<void> fetch() async {
     if (_fetching) return;
     _fetching = true;
+    final generation = _generation;
     try {
       final now = DateTime.now().toUtc();
       // 轮询当前月和上个月（跨月边界也能拿到最近事件）
@@ -65,6 +70,7 @@ class HinetAquaCmtService {
       final allItems = <Map<String, dynamic>>[];
       for (final month in months) {
         final items = await _fetchMonth(month.year, month.month);
+        if (generation != _generation) return;
         allItems.addAll(items);
       }
 
@@ -76,10 +82,14 @@ class HinetAquaCmtService {
       });
       if (allItems.length > 50) allItems.removeRange(50, allItems.length);
 
-      onListUpdated?.call(allItems);
-      _initialized = true;
+      if (generation != _generation) return;
+      if (allItems.isNotEmpty) {
+        onListUpdated?.call(allItems);
+        _initialized = true;
+      }
       onStatusChanged?.call(true);
     } catch (e) {
+      if (generation != _generation) return;
       print('Hi-net AQUA CMT fetch error: $e');
       onStatusChanged?.call(false);
     } finally {

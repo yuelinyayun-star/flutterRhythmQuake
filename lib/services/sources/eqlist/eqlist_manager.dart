@@ -381,6 +381,35 @@ class EqlistManager {
     cenc.start();
   }
 
+  /// 启动主 isolate 的 CMT 轮询。
+  ///
+  /// Android 前台服务停止后由设置页按现有开关恢复，避免主 isolate
+  /// 与前台服务同时请求同一组 CMT 端点。
+  void startCmtServices({
+    bool cencCmtEnabled = true,
+    bool usgsCmtEnabled = true,
+    bool jmaCmtEnabled = true,
+    bool fnetCmtEnabled = true,
+    bool hinetAquaCmtEnabled = true,
+  }) {
+    if (!_running) return;
+    if (cencCmtEnabled) cencCmt.start();
+    if (usgsCmtEnabled) usgsCmt.start();
+    if (jmaCmtEnabled) jmaCmt.start();
+    if (fnetCmtEnabled) fnetCmt.start();
+    if (hinetAquaCmtEnabled) hinetAquaCmt.start();
+  }
+
+  /// 停止主 isolate 的 CMT 轮询并清除首次加载状态。
+  void stopCmtServices() {
+    if (!_running) return;
+    cencCmt.stop();
+    usgsCmt.stop();
+    jmaCmt.stop();
+    fnetCmt.stop();
+    hinetAquaCmt.stop();
+  }
+
   /// Android 前台服务接管官方列表时停止主 isolate 的重复连接。
   void stopOfficialServices() {
     if (!_running) return;

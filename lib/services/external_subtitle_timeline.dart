@@ -41,7 +41,6 @@ class ExternalSubtitleTimeline {
   static const _infoPageMs = 4000;
   static const _infoTitleMs = _infoPageMs;
   static const _areaPageMs = 2800;
-  static const _openingMs = 500;
   static const _blinkMs = 1150;
   static const _visibleMs = 600;
 
@@ -197,25 +196,20 @@ class ExternalSubtitleTimeline {
 
   List<SubtitleLine> _eewFrame(_EewSubtitle track, int now) {
     final age = now - track.changedAt;
-    final opening = track.first && age < _openingMs;
-    if (opening) {
-      _wakeAt(track.changedAt + _openingMs);
-      return [track.lines.first];
-    }
     final lines = List<SubtitleLine>.of(track.lines);
     final areas = track.areaPages;
     if (areas.length > 1) {
-      final elapsed = age - (track.first ? _openingMs + 3 * _blinkMs : 0);
+      final elapsed = age;
       final page = elapsed < 0 ? 0 : elapsed ~/ _areaPageMs;
       lines[2] = _line(areas[page % areas.length], 'jmaAreas', japanese: true);
       _wakeAt(now - elapsed + (page + 1) * _areaPageMs);
     }
-    final blinkAge = age - (track.first ? _openingMs : 0);
-    final cycles = track.first ? 3 : 2;
-    if (blinkAge < cycles * _blinkMs) {
+    final blinkAge = age;
+    const cycles = 2;
+    if (!track.first && blinkAge < cycles * _blinkMs) {
       final phase = blinkAge % _blinkMs;
-      final threshold = track.first ? _visibleMs : _blinkMs - _visibleMs;
-      final hide = track.first ? phase >= threshold : phase < threshold;
+      final threshold = _blinkMs - _visibleMs;
+      final hide = phase < threshold;
       _wakeAt(now + (phase < threshold ? threshold - phase : _blinkMs - phase));
       if (hide) {
         for (final index in track.changed) {

@@ -1223,6 +1223,12 @@ impl Detector {
     }
     // JMA2001距離近似: %s %s %b %b
     pub(crate) fn p24(&mut self, a0: V, a1: V, a2: V, a3: V) {
+        if self.hyp_travel_model==crate::HypTravelModel::TaiwanWu2007 {
+            let (value,radius)=crate::taiwan_travel::evaluate(a0.num(),a1.num(),a2.truth(),a3.truth());
+            self.set_v(43,V::N(value));
+            self.set_v(35,V::N(radius));
+            return;
+        }
         self.set_v(43, lit!("0", 0.0, 0.0, false));
         self.set_v(35, lit!("1", 1.0, 1.0, true));
         for _ in 0..repeat_count(6.0) {
@@ -1771,7 +1777,7 @@ impl Detector {
         self.set_v(2, lit!("0", 0.0, 0.0, false));
         self.set_v(28, lit!("0", 0.0, 0.0, false));
         for _ in 0..repeat_count(self.lists[49].len() as f64) {
-            self.p19((&a0).clone(), (&a1).clone(), V::N((123.5 + nz(smod(nz(((self.item_scalar_ref(49, nz(((&self.vars[2]).num() + 1.0)))).num() - 1.0)), 23.0)))), V::N((23.5 + nz(math("floor", nz((nz(((self.item_scalar_ref(49, nz(((&self.vars[2]).num() + 1.0)))).num() - 1.0)) / 23.0)))))));
+            self.p19((&a0).clone(), (&a1).clone(), V::N((self.hyp_grid_lon_center + nz(smod(nz(((self.item_scalar_ref(49, nz(((&self.vars[2]).num() + 1.0)))).num() - 1.0)), 23.0)))), V::N((self.hyp_grid_lat_center + nz(math("floor", nz((nz(((self.item_scalar_ref(49, nz(((&self.vars[2]).num() + 1.0)))).num() - 1.0)) / 23.0)))))));
             if ((cmp(&(lit!("0", 0.0, 0.0, false)), self.item_ref(52, self.item_scalar_ref(49, nz(((&self.vars[2]).num() + 1.0))))) < 0) || (cmp(&self.vars[26], &V::N(((self.item_scalar_ref(18, 1.0)).num() + 130.0))) < 0)) {
                 self.set_v(50, V::N((nz(((&self.vars[2]).num() * self.grid_stride as f64)) + 1.0)));
                 { let mut iterations = 0usize;

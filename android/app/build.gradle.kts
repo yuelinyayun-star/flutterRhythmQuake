@@ -86,7 +86,7 @@ listOf("debug", "profile", "release").forEach { variant ->
             val targetDir = rustBuild.get().dir("cargo").asFile
             val library = targetDir.resolve("${target.rust}/$cargoProfile/librq_station_core.so")
             val packagedLibrary = jniDir.get().file("${target.abi}/librq_station_core.so").asFile
-            inputs.files(fileTree(rustRoot) { include("src/**/*.rs", "Cargo.toml", "Cargo.lock") })
+            inputs.files(fileTree(rustRoot) { include("src/**/*.rs", "vendor/**/*.rs", "vendor/**/*.json", "vendor/**/*.bin", "Cargo.toml", "Cargo.lock") })
             inputs.files(fileTree(rootProject.file("../assets/regions")) { include("*.bin") })
             inputs.property("ndkVersion", android.ndkVersion)
             inputs.property("minSdk", android.defaultConfig.minSdk!!)

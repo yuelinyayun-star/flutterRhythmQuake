@@ -41,6 +41,7 @@ class UsgsCmtService {
   Timer? _timer;
   bool _initialized = false;
   bool _fetching = false;
+  int _generation = 0;
 
   /// 启动轮询（5 分钟一次）
   void start() {
@@ -50,8 +51,11 @@ class UsgsCmtService {
   }
 
   void stop() {
+    _generation++;
     _timer?.cancel();
     _timer = null;
+    _initialized = false;
+    _fetching = false;
   }
 
   /// 标记是否已完成首次加载（首次只填充 eqlist 桶，不推送主 UI）
@@ -61,11 +65,13 @@ class UsgsCmtService {
   Future<void> fetch() async {
     if (_fetching) return;
     _fetching = true;
+    final generation = _generation;
     try {
       // Step 1: FDSN query 获取含 CMT 的事件列表
       final resp = await http
           .get(Uri.parse(_queryUrl))
           .timeout(const Duration(seconds: 15));
+      if (generation != _generation) return;
       if (resp.statusCode != 200) {
         onStatusChanged?.call(false);
         print('USGS CMT query HTTP ${resp.statusCode}');
@@ -79,10 +85,12 @@ class UsgsCmtService {
       // Step 2: 逐事件获取详情，提取 moment-tensor 产品
       final items = <Map<String, dynamic>>[];
       for (final feature in features) {
+        if (generation != _generation) return;
         final item = await _fetchDetail(feature);
         if (item != null) items.add(item);
       }
 
+      if (generation != _generation) return;
       if (items.isNotEmpty) {
         onListUpdated?.call(items);
         // 仅在有数据时标记已初始化，避免首次 fetch 为空时下次
@@ -90,6 +98,7 @@ class UsgsCmtService {
         _initialized = true;
       }
     } catch (e) {
+      if (generation != _generation) return;
       print('USGS CMT fetch error: $e');
       onStatusChanged?.call(false);
     } finally {

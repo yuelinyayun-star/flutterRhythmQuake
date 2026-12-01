@@ -886,6 +886,7 @@ class _SettingsPageState extends State<SettingsPage>
       if (BackgroundService().isAndroidConnectionHostedByForegroundService) {
         SourceManager().stopAll();
         EqlistManager().stopOfficialServices();
+        EqlistManager().stopCmtServices();
       }
     } else {
       // 先停止 Android 前台服务，再恢复主 isolate，避免两套连接同时运行。
@@ -898,6 +899,13 @@ class _SettingsPageState extends State<SettingsPage>
       // 关闭前台连接后恢复桌面/前台的主 isolate 连接路径。
       SourceManager().startAll();
       EqlistManager().startOfficialServices();
+      EqlistManager().startCmtServices(
+        cencCmtEnabled: _cencCmtEnabled,
+        usgsCmtEnabled: _usgsCmtEnabled,
+        jmaCmtEnabled: _jmaCmtEnabled,
+        fnetCmtEnabled: _fnetCmtEnabled,
+        hinetAquaCmtEnabled: _hinetAquaCmtEnabled,
+      );
     }
   }
 

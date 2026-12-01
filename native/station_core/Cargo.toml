@@ -7,6 +7,10 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["palert-wavefront-shadow"]
+palert-wavefront-shadow = []
+
 [dependencies]
 srev-detector = { path = "vendor/srev-detector" }
 image = { version = "=0.25.10", default-features = false, features = ["gif", "png", "bmp"] }

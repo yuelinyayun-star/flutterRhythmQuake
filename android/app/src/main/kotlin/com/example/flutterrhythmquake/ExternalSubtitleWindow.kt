@@ -6,6 +6,7 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.input.InputManager
 import android.net.Uri
@@ -72,6 +73,13 @@ internal class ExternalSubtitleWindow(
     private fun dp(value: Int) =
         (value * windowContext.resources.displayMetrics.density).roundToInt()
 
+    private fun roundedPanel(fill: Int, stroke: Int, radius: Int) =
+        GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = dp(radius).toFloat()
+            setStroke(dp(1), stroke)
+        }
+
     private fun present(lines: List<*>) {
         if (lines.isEmpty() || !Settings.canDrawOverlays(app)) {
             hide()
@@ -84,16 +92,24 @@ internal class ExternalSubtitleWindow(
         val eewContent = LinearLayout(windowContext).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedPanel(
+                Color.argb(185, 0, 0, 0),
+                Color.argb(130, 255, 255, 255),
+                18,
+            )
         }
         val infoContent = LinearLayout(windowContext).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.TOP or Gravity.LEFT
+            setPadding(dp(12), dp(8), dp(12), dp(8))
         }
+        val innerWidth = (width - dp(24)).coerceAtLeast(dp(80))
         content.addView(
             eewContent,
             FrameLayout.LayoutParams(
                 width,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
+                dp(196),
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL,
             ),
         )
@@ -116,7 +132,7 @@ internal class ExternalSubtitleWindow(
             val info = style == "infoTitle" || style == "info" || style == "infoDetail"
             val target = if (info) infoContent else eewContent
             if (style == "gap") {
-                target.addView(View(windowContext), LinearLayout.LayoutParams(width, dp(6)))
+                target.addView(View(windowContext), LinearLayout.LayoutParams(innerWidth, dp(6)))
                 continue
             }
             val value = row["text"] as? String ?: continue
@@ -125,16 +141,24 @@ internal class ExternalSubtitleWindow(
             val badge = row["badge"] as? String ?: ""
             val japanese = row["japanese"] == true
             val jmaIntensity = japanese && badge.isNotEmpty()
-            val jmaTextBlock = japanese && !title
+            val jmaTextBlock = japanese && style == "eewBody"
             val leftAligned = when (style) {
                 "info", "infoDetail" -> true
-                "eewBody", "jmaAreas", "eewDetail", "infoTitle" -> japanese
+                "eewBody", "jmaAreas", "eewDetail" -> true
+                "infoTitle" -> japanese
                 else -> false
             }
-            val lineWidth = if (jmaTextBlock) minOf(width, dp(418)) else width
+            val fullWidth = title || leftAligned
+            val lineWidth = if (jmaTextBlock) minOf(innerWidth, dp(418)) else innerWidth
             val caption = TextView(windowContext).apply {
                 text = if (badge.isEmpty() || jmaIntensity) value else "$badge　$value"
-                setTextColor(Color.WHITE)
+                setTextColor(
+                    if (row["hidden"] == true && !title) {
+                        Color.rgb(255, 64, 64)
+                    } else {
+                        Color.WHITE
+                    },
+                )
                 textSize = when (style) {
                     "eewTitle" -> 22f
                     "eewBody", "info" -> 18f
@@ -144,7 +168,11 @@ internal class ExternalSubtitleWindow(
                 gravity = if (leftAligned) Gravity.TOP or Gravity.LEFT else Gravity.CENTER
                 setPadding(if (jmaIntensity) dp(8) else dp(12), dp(2), dp(12), dp(3))
                 if (title) {
-                    setBackgroundColor(Color.rgb(219, 16, 23))
+                    background = roundedPanel(
+                        Color.argb(230, 219, 16, 23),
+                        Color.argb(180, 255, 255, 255),
+                        12,
+                    )
                 } else {
                     setShadowLayer(dp(3).toFloat(), 0f, 0f, Color.BLACK)
                 }
@@ -176,18 +204,30 @@ internal class ExternalSubtitleWindow(
             } else {
                 caption
             }
-            line.visibility = if (row["hidden"] == true) View.INVISIBLE else View.VISIBLE
-            val widthMode = if (leftAligned) View.MeasureSpec.EXACTLY else View.MeasureSpec.AT_MOST
+            line.visibility = View.VISIBLE
+            val widthMode = if (fullWidth) View.MeasureSpec.EXACTLY else View.MeasureSpec.AT_MOST
             val spec = View.MeasureSpec.makeMeasureSpec(lineWidth, widthMode)
             line.measure(spec, View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
             target.addView(line, LinearLayout.LayoutParams(
-                if (leftAligned) lineWidth else LinearLayout.LayoutParams.WRAP_CONTENT,
+                if (fullWidth) lineWidth else LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ))
             if (style == "eewTitle") {
                 val titleGap = (dp(eewBodyTop) - line.measuredHeight).coerceAtLeast(0)
                 target.addView(View(windowContext), LinearLayout.LayoutParams(width, titleGap))
             }
+        }
+        if (infoContent.childCount > 0) {
+            infoContent.background = roundedPanel(
+                Color.argb(170, 0, 0, 0),
+                Color.argb(110, 255, 255, 255),
+                16,
+            )
+        }
+        if (eewContent.childCount == 0) {
+            eewContent.background = null
+            (eewContent.layoutParams as FrameLayout.LayoutParams).height =
+                FrameLayout.LayoutParams.WRAP_CONTENT
         }
         if (root != null) return
 

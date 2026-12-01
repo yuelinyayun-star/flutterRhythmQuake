@@ -2698,6 +2698,9 @@ class QuakeProvider with ChangeNotifier {
     BackgroundService().connectionHostingNotifier.addListener(
       _syncChinaWeatherMode,
     );
+    BackgroundService().connectionHostingNotifier.addListener(
+      _resetForegroundCmtInitialization,
+    );
   }
 
   void _startUnifiedEventsAfterSourcePrefs() {
@@ -3196,6 +3199,10 @@ class QuakeProvider with ChangeNotifier {
           isFirstLoad: first,
         );
     }
+  }
+
+  void _resetForegroundCmtInitialization() {
+    _foregroundCmtInitialized.clear();
   }
 
   void _handleOfficialUsgsCurrent(Map<String, dynamic> data) {
@@ -7997,6 +8004,9 @@ class QuakeProvider with ChangeNotifier {
     _sourceStatusSubscription?.cancel();
     BackgroundService().connectionHostingNotifier.removeListener(
       _syncChinaWeatherMode,
+    );
+    BackgroundService().connectionHostingNotifier.removeListener(
+      _resetForegroundCmtInitialization,
     );
     _chinaWeatherService.stop();
     _typhoonService.stop();

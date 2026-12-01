@@ -51,6 +51,10 @@ mod field_log;
 mod nied_detection_state;
 mod srev_nied;
 mod palert_srev;
+#[cfg(any(test, feature = "palert-wavefront-shadow"))]
+pub mod palert_wavefront_hyp;
+#[cfg(any(test, feature = "palert-wavefront-shadow"))]
+mod palert_route_a;
 mod palert_hyp_gate;
 mod nied_gif_sample;
 mod nied_topology;

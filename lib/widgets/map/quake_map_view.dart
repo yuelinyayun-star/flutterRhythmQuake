@@ -8173,9 +8173,23 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                               context.read<MapStateProvider>(),
                               context.read<QuakeProvider>(),
                             ]),
-                            builder: (context, child) => MarkerLayer(
+                            builder: (context, child) {
+                              final palertSources = _visiblePAlertSources();
+                              if (palertSources.isEmpty) {
+                                return const SizedBox.shrink();
+                              }
+                              return Stack(
+                                children: [
+                                  for (final event in palertSources)
+                                    buildNiedEstimateMapLayers(
+                                      estimate: event.estimate!,
+                                      maxShindo: event.maxShindo,
+                                      accent: const Color(0xFFFFA000),
+                                      waveColor: const Color(0xFFFFA000),
+                                    ),
+                                  MarkerLayer(
                               markers: [
-                                for (final event in _visiblePAlertSources())
+                                for (final event in palertSources)
                                   Marker(
                                     width: 220,
                                     height: 56,
@@ -8206,6 +8220,9 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                                   ),
                               ],
                             ),
+                                ],
+                              );
+                            },
                           ),
                           Selector<MapStateProvider, bool>(
                             selector: (context, mapState) =>
@@ -8685,9 +8702,12 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     final currentErrorLevel = _metadataDouble(
       estimate.diagnostics['error_level'],
     );
+    final depthStatus = estimate.diagnostics['depth_status']?.toString();
     var detail = estimate.depthKm == null
         ? '--'
-        : '${estimate.depthKm!.round()}km';
+        : (estimate.method == 'palert_route_a_v1' && depthStatus == 'weak'
+              ? '约${estimate.depthKm!.round()}km(弱)'
+              : '${estimate.depthKm!.round()}km');
     if (currentErrorLevel != null) {
       detail += ' 误差${currentErrorLevel.toStringAsFixed(2)}';
     }
@@ -9054,9 +9074,12 @@ Widget buildNiedHypSourceMarkerLayer(
     final error = raw is num
         ? raw.toDouble()
         : double.tryParse(raw?.toString() ?? '');
+    final depthStatus = estimate.diagnostics['depth_status']?.toString();
     var detail = estimate.depthKm == null
         ? '--'
-        : '${estimate.depthKm!.round()}km';
+        : (estimate.method == 'palert_route_a_v1' && depthStatus == 'weak'
+              ? '约${estimate.depthKm!.round()}km(弱)'
+              : '${estimate.depthKm!.round()}km');
     if (error != null && error.isFinite)
       detail += ' 误差${error.toStringAsFixed(2)}';
     return detail;
@@ -9232,7 +9255,8 @@ Widget buildNiedEstimateMapLayers({
               ),
               visible:
                   estimate.method != 'nied_dart_hyp_v1' &&
-                  estimate.method != 'nied_srev_hyp_rust_v1',
+                  estimate.method != 'nied_srev_hyp_rust_v1' &&
+                  estimate.method != 'palert_route_a_v1',
             ),
           ),
         ],

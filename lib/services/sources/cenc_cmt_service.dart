@@ -36,6 +36,7 @@ class CencCmtService {
 
   Timer? _timer;
   bool _initialized = false;
+  int _generation = 0;
 
   /// 启动轮询（5 分钟一次）
   void start() {
@@ -45,8 +46,10 @@ class CencCmtService {
   }
 
   void stop() {
+    _generation++;
     _timer?.cancel();
     _timer = null;
+    _initialized = false;
   }
 
   /// 标记是否已完成首次加载（首次只填充 eqlist 桶，不推送主 UI）
@@ -54,6 +57,7 @@ class CencCmtService {
 
   /// 拉取并合并自动产出与人工复核两套目录
   Future<void> fetch() async {
+    final generation = _generation;
     try {
       final results = await Future.wait([
         _fetchCatalog('auto', 'automatic'),
@@ -73,6 +77,7 @@ class CencCmtService {
         if (id.isNotEmpty) merged[id] = item;
       }
 
+      if (generation != _generation) return;
       final list = merged.values.toList();
       if (list.isNotEmpty) {
         onListUpdated?.call(list);
@@ -80,8 +85,9 @@ class CencCmtService {
         // 有数据走增量推送（应走首次填充 eqlist 桶逻辑）
         _initialized = true;
       }
-      onStatusChanged?.call(true);
+      if (generation == _generation) onStatusChanged?.call(true);
     } catch (e) {
+      if (generation != _generation) return;
       print('CENC CMT fetch error: $e');
       onStatusChanged?.call(false);
     }

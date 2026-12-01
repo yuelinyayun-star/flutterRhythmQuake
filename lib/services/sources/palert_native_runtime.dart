@@ -174,6 +174,7 @@ class _PAlertNativeRuntime {
       'kind': 'palert',
       'nativeDisplay': true,
       'palertDetection': 'srev',
+      if (PAlertService.sourceEstimationAvailable) 'palertRouteA': true,
       'inference': owner._nativeInferenceEnabled,
       'sensitivity': owner._sensitivity,
       'pollMillis': owner._pollInterval.inMilliseconds,
@@ -238,27 +239,35 @@ class _PAlertNativeRuntime {
 }
 
 /// Binds final native source records to existing UI models.
-List<SeismicActiveEvent> bindPAlertNativeSourceViews(List<dynamic> rows) => [
-  for (final row in rows)
-    SeismicActiveEvent(
-      eventId: row[0] as String,
-      sourceId: 'palert',
-      startedAt: _PAlertNativeRuntime._date(row[1])!.toLocal(),
-      updatedAt: _PAlertNativeRuntime._date(row[2])!,
-      stageName: 'confirmed',
-      maxShindo: -1,
-      estimate: SourceEstimate(
-        latitude: (row[3][0] as num).toDouble(),
-        longitude: (row[3][1] as num).toDouble(),
-        depthKm: (row[3][2] as num).toDouble(),
-        magnitude: (row[4] as num?)?.toDouble(),
-        originTime: _PAlertNativeRuntime._date(row[1])?.toLocal(),
-        confidence: (row[5] as num).toDouble(),
-        method: 'palert_hyp_v1',
-        supportingStationCount: row[6] as int,
-        diagnostics:
-            _PAlertNativeRuntime._displayValue(row[7]) as Map<String, Object?>,
+List<SeismicActiveEvent> bindPAlertNativeSourceViews(List<dynamic> rows) {
+  final events = <SeismicActiveEvent>[];
+  for (final row in rows) {
+    final diagnostics =
+        _PAlertNativeRuntime._displayValue(row[7]) as Map<String, Object?>;
+    final routeA = diagnostics['palert_method'] == 'palert_route_a_v1';
+    if (routeA && diagnostics['horizontal_status'] != 'converged') continue;
+    events.add(
+      SeismicActiveEvent(
+        eventId: row[0] as String,
+        sourceId: 'palert',
+        startedAt: _PAlertNativeRuntime._date(row[1])!.toLocal(),
+        updatedAt: _PAlertNativeRuntime._date(row[2])!,
+        stageName: 'confirmed',
+        maxShindo: -1,
+        estimate: SourceEstimate(
+          latitude: (row[3][0] as num).toDouble(),
+          longitude: (row[3][1] as num).toDouble(),
+          depthKm: (row[3][2] as num?)?.toDouble(),
+          magnitude: (row[4] as num?)?.toDouble(),
+          originTime: _PAlertNativeRuntime._date(row[1])?.toLocal(),
+          confidence: (row[5] as num).toDouble(),
+          method: routeA ? 'palert_route_a_v1' : 'palert_hyp_v1',
+          supportingStationCount: row[6] as int,
+          diagnostics: diagnostics,
+        ),
+        metadata: {'palert_max_cwa_intensity_index': row[8]},
       ),
-      metadata: {'palert_max_cwa_intensity_index': row[8]},
-    ),
-];
+    );
+  }
+  return events;
+}

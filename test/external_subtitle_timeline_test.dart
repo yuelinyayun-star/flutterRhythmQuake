@@ -132,7 +132,7 @@ void main() {
           expect(visible.originTime, original.originTime);
           if (original.isEew) {
             expect(
-              rows.single['text'],
+              rows.singleWhere((row) => row['style'] == 'eewTitle')['text'],
               original.isJmaPlumEew ? '緊急地震速報（予報）（PLUM）' : '緊急地震速報（警報）',
             );
           } else {
@@ -227,7 +227,10 @@ void main() {
     () {
       final report = subtitleJmaEew.first;
       final timeline = ExternalSubtitleTimeline()..update([report], 0);
-      expect(timeline.frame(0).single.text, '緊急地震速報（警報）');
+      expect(
+        timeline.frame(0).firstWhere((row) => row.style == 'eewTitle').text,
+        '緊急地震速報（警報）',
+      );
       final complete = timeline.frame(4000);
       expect(complete.every((row) => row.japanese && !row.hidden), isTrue);
       expect(complete.map((row) => row.style), [
@@ -297,10 +300,16 @@ void main() {
     );
 
     final timeline = ExternalSubtitleTimeline()..update([kma], 0);
-    expect(timeline.frame(0).single.text, '韩国气象厅地震预警');
+    expect(
+      timeline.frame(0).firstWhere((row) => row.style == 'eewTitle').text,
+      '韩国气象厅地震预警',
+    );
 
     timeline.update([shakeAlert], 1000);
-    expect(timeline.frame(1000).single.text, '美国ShakeAlert地震预警');
+    expect(
+      timeline.frame(1000).firstWhere((row) => row.style == 'eewTitle').text,
+      '美国ShakeAlert地震预警',
+    );
   });
 
   test('captured PLUM forecasts label the assumption without parameters', () {

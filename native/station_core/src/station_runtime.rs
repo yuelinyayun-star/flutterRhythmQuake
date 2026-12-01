@@ -418,6 +418,8 @@ struct Engine {
 impl Engine {
     fn new(settings: &Value) -> Self {
         let mut palert = palert_state::PAlert::default();
+        // Explicit test build/runtime opt-in; ordinary P-Alert remains unchanged.
+        palert.route_a = cfg!(any(test,feature="palert-wavefront-shadow")) && settings["palertRouteA"] == true;
         palert.set_inference(settings["inference"] == true);
         palert.replay_mode = settings["sourceDisplayOnly"] == true;
         palert.use_srev = settings["palertDetection"] == "srev";
@@ -2671,6 +2673,49 @@ mod palert_hyp_audit {
         let b:Value=serde_json::from_slice(&shadow.palert.encoded_snapshot(first+300_000,true)).unwrap();
         assert_eq!(b["palertHypShadow"],json!([]));
         println!("209 raw PGA frames, {} candidate reports, default detection unchanged, reset cleared",got.len());
+    }
+    #[test]
+    fn route_a_live_raw_detector_parity() {
+        use super::Engine;
+        use serde_json::{Value,json};
+        let Ok(path)=std::env::var("RQ_ROUTE_A_LIVE_INPUT")else{return};
+        let cases:Value=serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut total=0;let mut publications=0;
+        for c in cases.as_array().unwrap(){
+            let name=c["source"].as_str().unwrap();
+            if !["1150076","1150077","1150086","20261125191853","20261126084347"].iter().any(|x|name.starts_with(x)){continue}
+            let mut ordinary=Engine::new(&json!({"kind":"palert","palertDetection":"srev"}));
+            let mut route=Engine::new(&json!({"kind":"palert","palertDetection":"srev","palertRouteA":true,"inference":true}));
+            let names=c["stations"].as_array().unwrap().iter().map(|s|s["id"].as_str().unwrap()).collect::<Vec<_>>();
+            let meta=json!({"data":{"stationList":{"staInfos":c["stations"].as_array().unwrap().iter().map(|s|json!({"station":s["id"],"lat":s["lat"],"lon":s["lon"]})).collect::<Vec<_>>()}}});
+            let first=c["frames"][0]["time"].as_i64().unwrap();
+            assert!(ordinary.palert.input(&meta,first,2));assert!(route.palert.input(&meta,first,2));
+            let mut n=0;let mut confirmed=0;
+            for f in c["frames"].as_array().unwrap(){
+                let t=f["time"].as_i64().unwrap();
+                let pga:serde_json::Map<String,Value>=names.iter().zip(f["pga"].as_array().unwrap()).filter(|(_,v)|v.is_number()).map(|(id,v)|(id.to_string(),v.clone())).collect();
+                if pga.is_empty(){continue}
+                let packet=json!({"data":{"pga":{"timestamp":super::iso(t),"dataVals":pga}}});
+                assert_eq!(ordinary.palert.input(&packet,t,2),route.palert.input(&packet,t,2));
+                let a:Value=serde_json::from_slice(&ordinary.palert.encoded_snapshot(t,true)).unwrap();
+                let b:Value=serde_json::from_slice(&route.palert.encoded_snapshot(t,true)).unwrap();
+                let a_ids:std::collections::BTreeSet<&str>=a["detectedStationIds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                let b_ids:std::collections::BTreeSet<&str>=b["detectedStationIds"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                assert!(a_ids.is_subset(&b_ids),"{name} {t}: route must never drop ordinary detections");
+                if a["detectedStationIds"].as_array().is_some_and(|x|!x.is_empty()){confirmed+=1;}
+                for row in route.palert.prepared(t,true).events{
+                    assert_eq!(row[7]["palert_method"],"palert_route_a_v1");
+                    assert_eq!(row[7]["horizontal_status"],"converged");
+                    assert!(row[3][2].as_f64().is_some_and(|d| d.is_finite() && d >= 0.0));
+                    n+=1;
+                }
+                total+=1;
+            }
+            route.palert.reset_detection();assert!(route.palert.prepared(first+300_000,true).events.is_empty());
+            println!("{name}: confirmed frames={confirmed}, route publications={n}");publications+=n;
+        }
+        println!("route live parity: {total} frames, {publications} publications");
+        assert!(total>0 && publications>0,"route must actually publish on real replay");
     }
     // Offline comparison only. Keep the live HYP gate disabled.
     #[test] fn compare_taiwan_hyp_on_archived_event(){

@@ -27,6 +27,9 @@ static EMPTY_REF:V=lit!("",0.,f64::NAN,false);
 mod static_texts;
 mod generated;
 mod hyp;
+mod taiwan_travel;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum HypTravelModel { Jma2001Original, TaiwanWu2007 }
 mod magnitude;
 pub use magnitude::MagnitudeEstimate;
 pub use hyp::HypEstimate;
@@ -94,6 +97,10 @@ fn join(a:V,b:V)->V{s(&(a.string()+&b.string()))}
 }
 pub struct Detector {
     pub grid_stride: usize,
+    // Grid ID -> cell-center transform. Default retains the original Japan grid.
+    pub hyp_grid_lon_center: f64,
+    pub hyp_grid_lat_center: f64,
+    pub hyp_travel_model: HypTravelModel,
     hyp_rng: std::cell::Cell<u32>,
     hyp_draws: std::cell::Cell<u64>,
     vars:Vec<V>, lists:Vec<Vec<V>>, var_names:Vec<String>,list_names:Vec<String>,
@@ -105,7 +112,7 @@ impl Detector {
     pub fn new()->Self{
         let j:serde_json::Value=serde_json::from_str(include_str!("state.json")).expect("generated state");
         let vs=j["variables"].as_array().unwrap();let ls=j["lists"].as_array().unwrap();
-        Self{grid_stride:70,hyp_rng:std::cell::Cell::new(1),hyp_draws:std::cell::Cell::new(0),vars:vs.iter().map(|x|V::json(&x[1])).collect(),lists:ls.iter().map(|x|x[1].as_array().unwrap().iter().map(V::json).collect()).collect(),var_names:vs.iter().map(|x|x[0].as_str().unwrap().into()).collect(),list_names:ls.iter().map(|x|x[0].as_str().unwrap().into()).collect(),timer:0.,days_since_2000:0.,keys:HashSet::new(),broadcasts:vec![]}
+        Self{grid_stride:70,hyp_grid_lon_center:123.5,hyp_grid_lat_center:23.5,hyp_travel_model:HypTravelModel::Jma2001Original,hyp_rng:std::cell::Cell::new(1),hyp_draws:std::cell::Cell::new(0),vars:vs.iter().map(|x|V::json(&x[1])).collect(),lists:ls.iter().map(|x|x[1].as_array().unwrap().iter().map(V::json).collect()).collect(),var_names:vs.iter().map(|x|x[0].as_str().unwrap().into()).collect(),list_names:ls.iter().map(|x|x[0].as_str().unwrap().into()).collect(),timer:0.,days_since_2000:0.,keys:HashSet::new(),broadcasts:vec![]}
     }
     #[inline] fn set_v(&mut self,i:usize,v:V){self.vars[i]=v;}
     #[inline] fn item_ref(&self,l:usize,i:&V)->&V{index(i,self.lists[l].len(),false).map(|i|&self.lists[l][i]).unwrap_or(&EMPTY_REF)}

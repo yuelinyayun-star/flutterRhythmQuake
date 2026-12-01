@@ -14,25 +14,37 @@ pub(crate) struct Levels {
     stations: Vec<History>,
 }
 
-pub(crate) fn level(pga: f64, pgv: f64) -> i32 {
-    if !pga.is_finite() || pga < 0.0 {
-        return -1;
-    }
-    if pga < 80.0 {
-        [
-            0.1, 0.14, 0.18, 0.25, 0.33, 0.44, 0.59, 0.8, 1.4, 2.5, 4.4, 8.0, 14.0, 25.0, 44.0,
-        ]
-        .iter()
-        .filter(|&&threshold| pga >= threshold)
-        .count() as i32
-    } else if !pgv.is_finite() || pgv < 0.0 {
-        15
-    } else {
-        15 + [15.0, 30.0, 50.0, 80.0, 140.0]
-            .iter()
-            .filter(|&&v| pgv >= v)
-            .count() as i32
-    }
+// Single source of truth: the existing KA bands, including all six
+// sub-zero marker bands. Estimate within each band in log amplitude, at
+// SREV's native 0.1-intensity resolution; never round across a map boundary.
+const PGA: [f64; 16] = [0.0,0.1,0.14,0.18,0.25,0.33,0.44,0.59,0.8,1.4,2.5,4.4,8.0,14.0,25.0,44.0];
+const PGV: [f64; 6] = [0.0,15.0,30.0,50.0,80.0,140.0];
+
+pub(crate) fn intensity(pga:f64,pgv:f64)->f64 {
+    if !pga.is_finite() || pga<0. {return f64::NAN}
+    let (k,x,lo,hi)=if pga<80. {
+        let k=PGA[1..].partition_point(|&t|pga>=t);
+        if k==0{return -3.}
+        (k,pga,PGA[k],PGA.get(k+1).copied().unwrap_or(80.))
+    }else{
+        if !pgv.is_finite()||pgv<0.{return 4.}
+        let k=PGV[1..].partition_point(|&t|pgv>=t);
+        if k==5{return 6.5}
+        (15+k,pgv,PGV[k],PGV[k+1])
+    };
+    let f=if lo>0.{(x/lo).ln()/(hi/lo).ln()}else{x/hi};
+    let lower=if k==1{-29}else{(k as i32-7)*5};
+    let upper=if k==1{-26}else{lower+4};
+    let q=lower+((f.clamp(0.,1.)*(upper-lower+1) as f64).floor() as i32).clamp(0,upper-lower);
+    q as f64/10.
+}
+pub(crate) fn level_from_intensity(v:f64)->i32{
+    if !v.is_finite()||v< -3.{return -1}
+    let q=(v*10.).round() as i32;
+    if q == -30 {0} else if q>=65{20}else{(q+35).div_euclid(5)}
+}
+pub(crate) fn level(pga:f64,pgv:f64)->i32 {
+    level_from_intensity(intensity(pga,pgv))
 }
 
 impl Levels {
@@ -64,19 +76,26 @@ impl Levels {
     }
 
     pub(crate) fn process(&mut self, time: i64, input: &[f64], output: &mut [i32]) {
+        let mut fine=vec![f64::NAN;self.stations.len()];
+        self.process_with_intensity(time,input,output,&mut fine);
+    }
+
+    pub(crate) fn process_with_intensity(&mut self,time:i64,input:&[f64],output:&mut [i32],fine:&mut [f64]){
         let cutoff = time.saturating_sub(3_000_000);
-        for ((history, row), out) in self
+        for (((history, row), out), value) in self
             .stations
             .iter_mut()
             .zip(input.chunks_exact(3))
-            .zip(output.chunks_exact_mut(2))
+            .zip(output.chunks_exact_mut(2)).zip(fine.iter_mut())
         {
             out.fill(-1);
+            *value=f64::NAN;
             // Missing PGA must not age or otherwise update this station's history.
             if row[0] == 0.0 {
                 continue;
             }
-            let current = level(row[1], row[2]);
+            *value=intensity(row[1],row[2]);
+            let current=level_from_intensity(*value);
             history.retain(|&(stamp, _)| stamp >= cutoff && stamp <= time);
             if current >= 0 {
                 history.push_back((time, current));
@@ -177,6 +196,31 @@ mod tests {
         assert_eq!(level(80.0, f64::NAN), 15);
         assert_eq!(level(80.0, 15.0), 16);
         assert_eq!(level(80.0, 140.0), 20);
+    }
+    #[test]
+    fn unified_intensity_preserves_all_legacy_bands() {
+        // Independent frozen old thresholds, not derived from the new implementation.
+        let pga=[0.1_f64,0.14,0.18,0.25,0.33,0.44,0.59,0.8,1.4,2.5,4.4,8.,14.,25.,44.];
+        let pgv=[15.0_f64,30.,50.,80.,140.];
+        let old=|p:f64,v:f64| if !p.is_finite()||p<0.{-1}else if p<80.{pga.iter().filter(|&&t|p>=t).count() as i32}else if !v.is_finite()||v<0.{15}else{15+pgv.iter().filter(|&&t|v>=t).count() as i32};
+        for p in [0.0_f64,0.1,0.14,0.18,0.25,0.33,0.44,0.59,0.8,1.4,2.5,4.4,8.,14.,25.,44.,80.,1000.] {
+            for v in [f64::NAN,-1.,0.,15.,30.,50.,80.,140.,1000.] {
+                for x in [p,f64::from_bits(p.to_bits().saturating_sub(1)),f64::from_bits(p.to_bits()+1)] {
+                    for y in [v,f64::from_bits(v.to_bits().saturating_sub(1)),f64::from_bits(v.to_bits()+1)] {
+                        let fine=intensity(x,y);
+                        let k=old(x,y);
+                        assert_eq!(level_from_intensity(fine),k);
+                        // SREV must retain exactly the same 0.1-unit observation.
+                        let (_,raw)=crate::srev_nied::observation(k as i64,fine);
+                        if k>=0{assert!((raw.num()-fine).abs()<1e-9);}
+                    }
+                }
+            }
+        }
+        assert_eq!(intensity(0.44,0.),-0.5);
+        assert_eq!(intensity(0.8,0.),0.5);
+        assert_eq!(intensity(80.,f64::NAN),4.);
+        assert!(intensity(f64::NAN,0.).is_nan());
     }
     #[test]
     fn inclusive_cutoff_missing_invalid_and_remap() {

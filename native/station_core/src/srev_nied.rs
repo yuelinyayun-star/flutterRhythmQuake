@@ -128,12 +128,22 @@ fn layout(xy:&[f64],names:&[String])->(Detector,Vec<Option<usize>>) {
 }
 // Isolated Taiwan detection catalogue. Do not append to Japan's stations or
 // inherit Japanese coastal extrapolation or station-specific thresholds.
-// Independent Taiwan station topology (HYP is disabled).
+// The original p25 uses pixel distance multiplied by 11 km. Project the
+// Taiwan station coordinates into that metric ONLY for the HYP shadow path.
+// Keeping this separate preserves the validated detection-only association.
+fn configure_taiwan_hyp_geometry(d:&mut Detector,xy:&[f64]){
+    d.hyp_travel_model=srev_detector::HypTravelModel::TaiwanWu2007;
+    *d.list_mut("dtc:Xpix").unwrap()=xy.chunks_exact(2).map(|p|V::N((p[1]-121.)*111.2*24_f64.to_radians().cos()/11.)).collect();
+    *d.list_mut("dtc:Ypix").unwrap()=xy.chunks_exact(2).map(|p|V::N((p[0]-24.)*111.2/11.)).collect();
+}
+// Independent Taiwan station topology. HYP remains disabled by default.
 fn taiwan_layout(xy:&[f64],names:&[String])->(Detector,Vec<Option<usize>>){
     assert_eq!(xy.len(),names.len()*2);
     assert!(names.len()>=8);
     let coords:Vec<_>=xy.chunks_exact(2).map(|p|(p[0],p[1])).collect();
     let mut d=fresh();
+    d.hyp_grid_lon_center=112.5;
+    d.hyp_grid_lat_center=16.5;
     let n=coords.len();
     for (name,values) in [
         ("d ten:x",coords.iter().map(|p|V::N(p.1)).collect()),
@@ -207,8 +217,14 @@ impl SrevNied{
         let count=names.len();
         Some(Self{detector,mapping,xy:xy.to_vec(),names:names.to_vec(),observations:vec![(0.,V::from(""));count],last:None,first:None,picks:vec![Pick::default();count],solve_enabled:false,taiwan:true})
     }
+    pub(crate) fn enable_taiwan_hyp(&mut self){
+        assert!(self.taiwan && self.last.is_none(), "Taiwan HYP must be enabled before replay starts");
+        configure_taiwan_hyp_geometry(&mut self.detector,&self.xy);
+        self.solve_enabled=true;
+    }
     pub fn reset(&mut self){
-        let (d,mapping)=if self.taiwan{taiwan_layout(&self.xy,&self.names)}else{layout(&self.xy,&self.names)};
+        let (mut d,mapping)=if self.taiwan{taiwan_layout(&self.xy,&self.names)}else{layout(&self.xy,&self.names)};
+        if self.taiwan && self.solve_enabled {configure_taiwan_hyp_geometry(&mut d,&self.xy);}
         self.detector=d;self.mapping=mapping;self.last=None;self.first=None;self.picks.fill(Pick::default());
     }
     pub fn process(&mut self,rows:&[i64],stamp_us:i64)->Result<&[Pick],()>{
@@ -315,6 +331,31 @@ mod tests{
         }
         let path=std::env::var("RQ_TAIWAN_CANDIDATE_OUTPUT").unwrap();
         std::fs::write(path,serde_json::to_string_pretty(&reports).unwrap()).unwrap();
+    }
+    #[test]
+    fn taiwan_hyp_geometry_is_scoped_and_survives_reset(){
+        let xy=(0..8).flat_map(|i|[23.1+i as f64*0.1,121.2+i as f64*0.1]).collect::<Vec<_>>();
+        let names=(0..8).map(|i|format!("s{i}")).collect::<Vec<_>>();
+        let mut a=SrevNied::new_taiwan(&xy,&names).unwrap();
+        assert!(!a.solve_enabled);
+        assert!(a.detector.list("dtc:Xpix").unwrap().iter().all(|v|v.num()==0.));
+        let grid=a.detector.list("dc ten:点からグリッド番号").unwrap()[0].num() as usize;
+        let lon=a.detector.hyp_grid_lon_center+((grid-1)%23) as f64;
+        let lat=a.detector.hyp_grid_lat_center+((grid-1)/23) as f64;
+        assert_eq!((lat,lon),(23.5,121.5));
+        assert_eq!(a.detector.hyp_travel_model,srev_detector::HypTravelModel::Jma2001Original);
+        a.enable_taiwan_hyp();
+        assert_eq!(a.detector.hyp_travel_model,srev_detector::HypTravelModel::TaiwanWu2007);
+        let px=a.detector.list("dtc:Xpix").unwrap().to_vec();
+        let py=a.detector.list("dtc:Ypix").unwrap().to_vec();
+        let km=(11.*(px[7].num()-px[0].num())).hypot(11.*(py[7].num()-py[0].num()));
+        assert!((km-distance((xy[0],xy[1]),(xy[14],xy[15]))).abs()<2.);
+        a.reset();
+        assert!(a.solve_enabled);
+        assert_eq!(a.detector.hyp_travel_model,srev_detector::HypTravelModel::TaiwanWu2007);
+        assert_eq!(a.detector.list("dtc:Xpix").unwrap(),px.as_slice());
+        assert_eq!(a.detector.list("dtc:Ypix").unwrap(),py.as_slice());
+        let japan=fresh();assert_eq!((japan.hyp_grid_lat_center,japan.hyp_grid_lon_center),(23.5,123.5));
     }
     #[test]
     fn ka_midpoint_bins(){

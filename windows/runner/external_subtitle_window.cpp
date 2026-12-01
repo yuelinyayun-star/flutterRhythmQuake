@@ -15,6 +15,29 @@ constexpr float kSubtitleWidth = 660.0f;
 constexpr float kInfoLeftMargin = 16.0f;
 constexpr float kSubtitleTopMargin = 38.0f;
 constexpr float kEewBottomMargin = 24.0f;
+constexpr float kEewCardPadding = 12.0f;
+constexpr float kEewCardRadius = 18.0f;
+constexpr float kEewCardHeight = 196.0f;
+
+void DrawRoundedPanel(Gdiplus::Graphics& graphics, const Gdiplus::RectF& rect,
+                      float radius, const Gdiplus::Color& fill,
+                      const Gdiplus::Color& border) {
+  using namespace Gdiplus;
+  const float diameter = radius * 2.0f;
+  GraphicsPath path;
+  path.AddArc(rect.X, rect.Y, diameter, diameter, 180.0f, 90.0f);
+  path.AddArc(rect.GetRight() - diameter, rect.Y, diameter, diameter, 270.0f,
+              90.0f);
+  path.AddArc(rect.GetRight() - diameter, rect.GetBottom() - diameter,
+              diameter, diameter, 0.0f, 90.0f);
+  path.AddArc(rect.X, rect.GetBottom() - diameter, diameter, diameter, 90.0f,
+              90.0f);
+  path.CloseFigure();
+  SolidBrush brush(fill);
+  graphics.FillPath(&brush, &path);
+  Pen pen(border, 1.0f);
+  graphics.DrawPath(&pen, &path);
+}
 
 const flutter::EncodableValue* Field(const flutter::EncodableMap& row,
                                      const char* name) {
@@ -57,8 +80,7 @@ float MeasureLineHeight(Gdiplus::Graphics& graphics,
   const bool title = style == "eewTitle";
   const bool info_title = style == "infoTitle";
   const bool japanese = Flag(row, "japanese");
-  const bool info = info_title || style == "info" || style == "infoDetail";
-  const bool eew_text_block = !title && !info;
+  const bool eew_text_block = style == "eewBody";
   const wchar_t* family_name = japanese ? L"Yu Gothic UI"
                                         : L"Microsoft YaHei UI";
   const float size = title ? 28.0f
@@ -101,8 +123,7 @@ void DrawLine(Gdiplus::Graphics& graphics, const flutter::EncodableMap& row,
   const bool info_title = style == "infoTitle";
   const bool japanese = Flag(row, "japanese");
   const bool jma_intensity = japanese && !badge.empty();
-  const bool info = info_title || style == "info" || style == "infoDetail";
-  const bool eew_text_block = !title && !info;
+  const bool eew_text_block = style == "eewBody";
   const bool left_aligned =
       info_title || style == "info" || style == "infoDetail" ||
       style == "eewBody" || style == "jmaAreas" || style == "eewDetail";
@@ -131,14 +152,16 @@ void DrawLine(Gdiplus::Graphics& graphics, const flutter::EncodableMap& row,
                          RectF(0, 0, text_width, 1024.0f), &format, &measured);
   const float single_line_height = std::ceil(size * 1.35f);
   const float height = std::max(single_line_height, std::ceil(measured.Height));
-  if (!Flag(row, "hidden")) {
+  {
     const RectF area(x, y + 4.0f, text_width, height + 4.0f);
     if (title) {
-      const float banner_width = std::min(width - 16.0f, measured.Width + 32.0f);
-      SolidBrush red(Color(255, 219, 16, 23));
-      graphics.FillRectangle(&red, content_left + (width - banner_width) / 2.0f,
-                             y,
-                             banner_width, height + 8.0f);
+      DrawRoundedPanel(
+          graphics,
+          RectF(content_left + kEewCardPadding, y,
+                width - kEewCardPadding * 2.0f, height + 8.0f),
+          12.0f,
+          Color(230, 219, 16, 23),
+          Color(180, 255, 255, 255));
     }
     if (!badge.empty()) {
       SolidBrush green(Color(255, 8, 134, 45));
@@ -163,8 +186,10 @@ void DrawLine(Gdiplus::Graphics& graphics, const flutter::EncodableMap& row,
       outline.SetLineJoin(LineJoinRound);
       graphics.DrawPath(&outline, &glyphs);
     }
-    SolidBrush white(Color(255, 255, 255, 255));
-    graphics.FillPath(&white, &glyphs);
+    const bool flash = Flag(row, "hidden") && !title;
+    SolidBrush text_brush(flash ? Color(255, 255, 64, 64)
+                               : Color(255, 255, 255, 255));
+    graphics.FillPath(&text_brush, &glyphs);
   }
   y += height + 8.0f;
 }
@@ -255,24 +280,38 @@ bool ExternalSubtitleWindow::Present(HWND main_window,
         std::min(kSubtitleWidth, work_width - kInfoLeftMargin * 2.0f);
     const float eew_left = work_left + (work_width - content_width) / 2.0f;
     const float info_left = work_left + kInfoLeftMargin;
-    float eew_body_height = 0.0f;
+    bool has_eew = false;
     for (const auto& encoded : lines) {
       const auto* row = std::get_if<flutter::EncodableMap>(&encoded);
       if (!row) continue;
       const auto style = Text(*row, "style");
       if (style == "belowEew" || style == "gap" || style == "eewTitle") {
+        if (style == "eewTitle") {
+          has_eew = true;
+        }
         continue;
       }
       if (style == "infoTitle" || style == "info" || style == "infoDetail") {
         continue;
       }
-      eew_body_height += MeasureLineHeight(graphics, *row, content_width);
+      has_eew = true;
     }
-    const float eew_body_top =
-        std::max(caption_top, work_bottom - kEewBottomMargin - eew_body_height);
-    float eew_y = caption_top;
+    const float eew_card_top = has_eew
+                                   ? std::max(
+                                         caption_top,
+                                         work_bottom - kEewBottomMargin -
+                                             kEewCardHeight)
+                                   : 0.0f;
+    if (has_eew) {
+      DrawRoundedPanel(
+          graphics,
+          Gdiplus::RectF(eew_left, eew_card_top, content_width, kEewCardHeight),
+          kEewCardRadius,
+          Gdiplus::Color(178, 0, 0, 0),
+          Gdiplus::Color(130, 255, 255, 255));
+    }
+    float eew_y = eew_card_top + kEewCardPadding;
     float info_y = caption_top;
-    bool eew_title_seen = false;
     for (const auto& encoded : lines) {
       const auto* row = std::get_if<flutter::EncodableMap>(&encoded);
       if (!row) continue;
@@ -286,10 +325,7 @@ bool ExternalSubtitleWindow::Present(HWND main_window,
                         style == "infoDetail";
       if (!info && style == "eewTitle") {
         DrawLine(graphics, *row, eew_left, content_width, eew_y);
-        eew_y = eew_body_top;
-        eew_title_seen = true;
       } else {
-        if (!info && !eew_title_seen) eew_y = eew_body_top;
         DrawLine(graphics, *row, info ? info_left : eew_left, content_width,
                  info ? info_y : eew_y);
       }

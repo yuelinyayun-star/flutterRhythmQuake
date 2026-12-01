@@ -18,11 +18,16 @@ typedef _Result = (int, List<SeismicActiveEvent>?);
 
 /// Persistent ordered session, isolated from both UI and NIED inference state.
 class PAlertSourceWorker {
-  PAlertSourceWorker() : _useNative = NativeStationRuntime.supported;
+  PAlertSourceWorker()
+      : _useNative = NativeStationRuntime.supported,
+        _allowLegacyDart = false;
 
   /// Frozen Dart reference for migration parity tests, never a Windows fallback.
-  PAlertSourceWorker.dartReferenceForTesting() : _useNative = false;
+  PAlertSourceWorker.dartReferenceForTesting()
+      : _useNative = false,
+        _allowLegacyDart = true;
   final bool _useNative;
+  final bool _allowLegacyDart;
   NativeStationRuntime? _native;
   Future<void> _nativeOrder = Future.value();
   Completer<List<SeismicActiveEvent>?>? _nativePending;
@@ -54,6 +59,8 @@ class PAlertSourceWorker {
               JsonUtf8Encoder().convert(snapshot),
           receivedAt,
         )
+      : (PAlertService.sourceEstimationAvailable && !_allowLegacyDart)
+      ? Future.value(const <SeismicActiveEvent>[])
       : _submitRecorded(
           snapshotSourcePayload(snapshot),
           receivedAt: receivedAt,
@@ -70,6 +77,8 @@ class PAlertSourceWorker {
               JsonUtf8Encoder().convert(snapshot),
           receivedAt,
         )
+      : (PAlertService.sourceEstimationAvailable && !_allowLegacyDart)
+      ? Future.value(const <SeismicActiveEvent>[])
       : _submitRecorded(snapshot, receivedAt: receivedAt);
 
   Future<List<SeismicActiveEvent>?> _submitNative(
@@ -101,6 +110,10 @@ class PAlertSourceWorker {
             'testing': true,
             'nativeDisplay': true,
             'sourceDisplayOnly': true,
+            if (PAlertService.sourceEstimationAvailable) ...{
+              'palertDetection': 'srev',
+              'palertRouteA': true,
+            },
             'inference': true,
             'sensitivity': _sensitivity,
           });
@@ -150,6 +163,9 @@ class PAlertSourceWorker {
       );
       payload['detectedStationIds'] = confirmedIds.toList(growable: false);
       return _submitNative(JsonUtf8Encoder().convert(payload), clock);
+    }
+    if (PAlertService.sourceEstimationAvailable && !_allowLegacyDart) {
+      return const [];
     }
     final frame = List<PAlertStation>.of(stations);
     final ids = Set<String>.of(confirmedIds);

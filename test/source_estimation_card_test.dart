@@ -7,6 +7,7 @@ import 'package:flutterrhythmquake/providers/map_state_provider.dart';
 import 'package:flutterrhythmquake/providers/quake_provider.dart';
 import 'package:flutterrhythmquake/services/sources/nied_monitor.dart';
 import 'package:flutterrhythmquake/services/sources/palert_source_state.dart';
+import 'package:flutterrhythmquake/services/sources/palert_service.dart';
 import 'package:flutterrhythmquake/core/cwa_intensity_prediction.dart';
 import 'package:flutterrhythmquake/widgets/ui/alert_module.dart';
 import 'package:flutterrhythmquake/services/epicenter_region_service.dart';
@@ -71,8 +72,8 @@ void main() {
       await tester.pump();
       expect(find.textContaining('SREV HYP'), findsNothing);
       expect(find.textContaining('M3.4'), findsOneWidget);
-      expect(find.textContaining('更新结束'), findsOneWidget);
-      expect(find.text('震源本地推算 第18报（更新结束）'), findsOneWidget);
+      expect(find.textContaining('最终报'), findsOneWidget);
+      expect(find.text('震源本地推算 第18报（最终报）'), findsOneWidget);
       tracker.currentNiedEvent.value = null;
       await tester.pump();
       expect(find.textContaining('SREV HYP'), findsNothing);
@@ -112,6 +113,58 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('Route A native rows never fabricate a depth or weak epicenter', (
+    tester,
+  ) async {
+    final time = DateTime.utc(2026, 11, 29).millisecondsSinceEpoch;
+    List<dynamic> row(String h, String d, Object? depth) => [
+      'palert-route-a-1',
+      time,
+      time,
+      [23.5, 121.0, depth],
+      null,
+      0.0,
+      8,
+      [
+        'palert_display_map_v1',
+        [
+          'palert_method',
+          'palert_route_a_v1',
+          'horizontal_status',
+          h,
+          'depth_status',
+          d,
+          'depth_range_km',
+          [
+            [44.08, 129.32],
+          ],
+          'wave_counts',
+          ['palert_display_map_v1', ['P', 5, 'S', 2, 'O', 1]],
+        ],
+      ],
+      null,
+    ];
+    expect(bindPAlertNativeSourceViews([row('weak', 'weak', 10)]), isEmpty);
+    List<SeismicActiveEvent> bind(String d, Object? depth) =>
+        bindPAlertNativeSourceViews([row('converged', d, depth)]);
+    PAlertSourceState.events.value = bind('range', 60);
+    addTearDown(() => PAlertSourceState.events.value = const []);
+    expect(PAlertSourceState.events.value.single.estimate!.depthKm, 60);
+    await _pumpAlertModule(tester);
+    await tester.pump();
+    expect(find.textContaining('44–129km'), findsOneWidget);
+    expect(find.textContaining('触发 8站 (P: 5 | S: 2 | O: 1)'), findsOneWidget);
+    PAlertSourceState.events.value = bind('weak', 200);
+    await tester.pump();
+    expect(PAlertSourceState.events.value.single.estimate!.depthKm, 200);
+    expect(find.textContaining('深度约 200km（弱约束）'), findsOneWidget);
+    expect(find.textContaining('200km'), findsOneWidget);
+    PAlertSourceState.events.value = bind('point', 70);
+    await tester.pump();
+    expect(find.textContaining('70km'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('P-Alert uses Taiwan forecast with its preliminary magnitude', (
     tester,

@@ -35,6 +35,7 @@ class JmaCmtService {
 
   Timer? _timer;
   bool _initialized = false;
+  int _generation = 0;
   final Map<String, Map<String, dynamic>> _detailCache = {};
 
   /// 启动轮询（5 分钟一次）
@@ -45,18 +46,22 @@ class JmaCmtService {
   }
 
   void stop() {
+    _generation++;
     _timer?.cancel();
     _timer = null;
+    _initialized = false;
   }
 
   /// 标记是否已完成首次加载
   bool get initialized => _initialized;
 
   Future<void> fetch() async {
+    final generation = _generation;
     try {
       final resp = await http
           .get(Uri.parse(_url))
           .timeout(const Duration(seconds: 15));
+      if (generation != _generation) return;
       if (resp.statusCode != 200) {
         onStatusChanged?.call(false);
         print('JMA CMT HTTP ${resp.statusCode}');
@@ -65,6 +70,7 @@ class JmaCmtService {
       final list = _parseHtml(resp.body);
       final currentDetailPaths = <String>{};
       for (final item in list) {
+        if (generation != _generation) return;
         final detailPath = item.remove('_detailPath')?.toString() ?? '';
         if (detailPath.isEmpty) continue;
         currentDetailPaths.add(detailPath);
@@ -80,12 +86,14 @@ class JmaCmtService {
         }
       }
       _detailCache.removeWhere((path, _) => !currentDetailPaths.contains(path));
+      if (generation != _generation) return;
       if (list.isNotEmpty) {
         onListUpdated?.call(list);
         _initialized = true;
       }
       onStatusChanged?.call(true);
     } catch (e) {
+      if (generation != _generation) return;
       print('JMA CMT fetch error: $e');
       onStatusChanged?.call(false);
     }

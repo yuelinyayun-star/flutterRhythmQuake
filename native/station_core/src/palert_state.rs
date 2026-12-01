@@ -135,6 +135,7 @@ fn km(a: (f64, f64), b: (f64, f64)) -> f64 {
 #[derive(Clone)]
 struct Station {
     row: Value,
+    fine: f64,
     history: Vec<i64>,
     result: ka_history::Output,
     previous: Option<i64>,
@@ -176,6 +177,7 @@ pub(super) struct PAlert {
     srev: Option<crate::palert_srev::PAlertSrev>,
     pub(super) use_srev: bool,
     pub(super) hyp_shadow: bool,
+    pub(super) route_a: bool,
     pub(super) last: Option<i64>,
     pub(super) received: Option<i64>,
     pub(super) status: String,
@@ -204,6 +206,7 @@ impl Default for PAlert {
             srev: None,
             use_srev: false,
             hyp_shadow: false,
+            route_a: false,
             last: None,
             received: None,
             status: "connecting".into(),
@@ -234,11 +237,19 @@ impl PAlert {
             return;
         }
         self.inference_enabled = enabled;
-        if enabled && !self.stations.is_empty() {
+        if enabled && !self.route_a && !self.stations.is_empty() {
             self.inference.configure(self.catalogue.clone());
         } else {
             self.inference = Inference::default();
         }
+    }
+    fn source_events(&self)->Vec<Value>{
+        if self.route_a{
+            #[cfg(any(test,feature="palert-wavefront-shadow"))]
+            if self.inference_enabled{return self.srev.as_ref().map(|d|d.route_a_events()).unwrap_or_default();}
+            return vec![];
+        }
+        self.inference.events.clone()
     }
     pub(super) fn deadline(&self) -> i64 {
         self.next_expire
@@ -332,7 +343,9 @@ impl PAlert {
         self.srev = if self.use_srev {
             let names=self.stations.iter().map(|s|s.row["id"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
             crate::palert_srev::PAlertSrev::new(&points,&names).map(|mut detector|{
-                if self.hyp_shadow{detector.enable_hyp_candidate(points.clone());}
+                if self.hyp_shadow && !self.route_a{detector.enable_hyp_candidate(points.clone());}
+                #[cfg(any(test,feature="palert-wavefront-shadow"))]
+                if self.route_a{detector.enable_route_a(&points);}
                 detector
             })
         }else{None};
@@ -364,6 +377,7 @@ impl PAlert {
                 }
                 rows.push(Station {
                     row,
+                    fine: f64::NAN,
                     history: vec![],
                     result: ka_history::Output {
                         level: -1,
@@ -402,7 +416,7 @@ impl PAlert {
                     })
                     .collect(),
             });
-            if self.inference_enabled {
+            if self.inference_enabled && !self.route_a {
                 self.inference.configure(self.catalogue.clone());
             }
             self.levels = Levels::default();
@@ -450,7 +464,8 @@ impl PAlert {
             return false;
         }
         let mut out = vec![-1; self.stations.len() * 2];
-        self.levels.process(stamp * 1000, &input, &mut out);
+        let mut fine=vec![f64::NAN;self.stations.len()];
+        self.levels.process_with_intensity(stamp * 1000, &input, &mut out,&mut fine);
         for (i, s) in self.stations.iter_mut().enumerate() {
             let row = &input[i * 3..i * 3 + 3];
             if row[0] == 0.0 && velocities[i].is_none() {
@@ -459,6 +474,7 @@ impl PAlert {
             let current = out[i * 2];
             let held = out[i * 2 + 1];
             if row[0] > 0.0 {
+                s.fine=fine[i];
                 s.row["pgaGal"] = wire_number(row[1]);
                 s.row["pgvCms"] = velocities[i].map(wire_number).unwrap_or(Value::Null);
                 s.row["heldLevel"] = json!(held);
@@ -485,7 +501,15 @@ impl PAlert {
         self.failures = 0;
         self.last_error = None;
         self.detect(clock, sensitivity);
-        if self.inference_enabled {
+        // Raw, current PGA only; no held display value or intensity gating.
+        #[cfg(any(test,feature="palert-wavefront-shadow"))]
+        if self.route_a{
+            if let Some(srev)=self.srev.as_mut(){
+                let raw=input.chunks_exact(3).map(|r|if r[0]>0. && r[1].is_finite() && r[1]>=0.{Some(r[1])}else{None}).collect::<Vec<_>>();
+                srev.route_a_frame(stamp,clock,&raw);
+            }
+        }
+        if self.inference_enabled && !self.route_a {
             let samples = self
                 .stations
                 .iter()
@@ -556,9 +580,13 @@ impl PAlert {
                 if let Some(stamp)=self.last{
                     let samples=self.stations.iter().map(|s|{
                         if time(&s.row["dataTime"])!=Some(stamp) || !time(&s.row["receivedAt"]).is_some_and(|t|clock-t<=6000){return None}
-                        Some((measurement(&s.row["pgaGal"])?,s.row["sampledLevel"].as_i64()?))
+                        let k=s.row["sampledLevel"].as_i64()?;
+                        // A legacy archive lacking a reconstructible observation must not silently use another intensity scale.
+                        if !s.fine.is_finite() || crate::palert_levels::level_from_intensity(s.fine) as i64!=k{return None}
+                        Some((measurement(&s.row["pgaGal"])?,k))
                     }).collect::<Vec<_>>();
-                    if let Some(indices)=srev.process(stamp,&samples,sensitivity){
+                    let fine=self.stations.iter().map(|s|s.fine).collect::<Vec<_>>();
+                    if let Some(indices)=srev.process_with_intensity(stamp,&samples,&fine,sensitivity){
                         for i in indices{
                             let s=&mut self.stations[i];
                             s.until=clock+10500;
@@ -772,7 +800,7 @@ impl PAlert {
             automation,
             data_changed,
             original: self.original.clone(),
-            events: self.inference.events.clone(),
+            events: self.source_events(),
             archive_tree: vec![],
         };
         frame.archive_tree = frame.pack_archive();
@@ -800,7 +828,7 @@ impl PAlert {
             automation: vec![],
             data_changed: true,
             original: Original::default(),
-            events: self.inference.events.clone(),
+            events: self.source_events(),
             archive_tree: vec![],
         }
     }
@@ -853,6 +881,7 @@ impl PAlert {
                 .iter()
                 .map(|row| Station {
                     row: (*row).clone(),
+                    fine: f64::NAN,
                     history: vec![],
                     result: ka_history::Output {
                         level: -1,
@@ -875,12 +904,14 @@ impl PAlert {
             })
         };
         let explicit = v.get("detectedStationIds");
-        if explicit.is_none() {
+        if explicit.is_none() || self.route_a {
             // Only the detector needs owned mutable rows. Canonical archives
             // already carry confirmed IDs: inference borrows their originals.
             for (station, row) in self.stations.iter_mut().zip(&values) {
                 station.row = (*row).clone();
                 station.row["sampledLevel"] = json!(level(row));
+                let fine=crate::palert_levels::intensity(measurement(&row["pgaGal"]).unwrap_or(f64::NAN),measurement(&row["pgvCms"]).unwrap_or(f64::NAN));
+                station.fine=if crate::palert_levels::level_from_intensity(fine) as i64==level(row){fine}else{f64::NAN};
             }
             self.last = time(&v["dataTime"]);
             self.detect(clock, sensitivity);
@@ -909,7 +940,26 @@ impl PAlert {
                 },
             })
             .collect::<Vec<_>>();
-        self.inference.update(&samples, clock);
+        #[cfg(any(test, feature = "palert-wavefront-shadow"))]
+        if self.route_a {
+            if let Some(srev) = self.srev.as_mut() {
+                let stamp = self.last.unwrap_or(clock);
+                let raw = values
+                    .iter()
+                    .map(|row| {
+                        let fresh_row = self.last.is_none() || time(&row["dataTime"]) == self.last;
+                        let pga = measurement(&row["pgaGal"]).unwrap_or(f64::NAN);
+                        if fresh_row && pga.is_finite() && pga >= 0.0 {
+                            Some(pga)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                srev.route_a_frame(stamp, clock, &raw);
+            }
+        }
+        if !self.route_a{self.inference.update(&samples, clock);}
         self.frames += 1;
         self.revision += 1;
         self.status = "connected".into();

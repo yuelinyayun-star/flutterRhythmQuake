@@ -484,8 +484,8 @@ class _AlertModuleState extends State<AlertModule> {
     );
     final srevFinished = estimate.diagnostics['srev_hyp_state'] == 'finished';
     final srevLabel = srevReport == null
-        ? (srevFinished ? '更新结束' : '')
-        : '第${srevReport}报${srevFinished ? '（更新结束）' : ''}';
+        ? (srevFinished ? '最终报' : '')
+        : '第${srevReport}报${srevFinished ? '（最终报）' : ''}';
 
     return UnifiedQuakeData(
       source: isPAlert
@@ -538,12 +538,43 @@ class _AlertModuleState extends State<AlertModule> {
     required int supportCount,
   }) {
     final magnitude = estimate.magnitude;
+    var depthText = estimate.depthKm == null
+        ? '深度 --'
+        : '深度 ${estimate.depthKm!.round()}km';
+    if (estimate.method == 'palert_route_a_v1') {
+      final status = estimate.diagnostics['depth_status'];
+      if (status == 'range') {
+        final intervals = estimate.diagnostics['depth_range_km'];
+        final ranges = <String>[];
+        if (intervals is List) {
+          for (final interval in intervals) {
+            if (interval is List &&
+                interval.length == 2 &&
+                interval[0] is num &&
+                interval[1] is num) {
+              final lo = interval[0] as num;
+              final hi = interval[1] as num;
+              if (lo.isFinite && hi.isFinite && lo >= 0 && hi >= lo) {
+                ranges.add('${lo.round()}–${hi.round()}');
+              }
+            }
+          }
+        }
+        depthText = ranges.isEmpty
+            ? (estimate.depthKm == null
+                ? '深度未知（弱约束）'
+                : '深度约 ${estimate.depthKm!.round()}km（弱约束）')
+            : '深度约 ${ranges.join(" / ")}km';
+      } else if (status != 'point') {
+        depthText = estimate.depthKm == null
+            ? '深度未知（弱约束）'
+            : '深度约 ${estimate.depthKm!.round()}km（弱约束）';
+      }
+    }
     return <String>[
       if (magnitude != null && magnitude.isFinite && magnitude >= 0)
         'M${magnitude.toStringAsFixed(1)}',
-      estimate.depthKm == null
-          ? '\u6df1\u5ea6 --'
-          : '\u6df1\u5ea6 ${estimate.depthKm!.round()}km',
+      depthText,
       '\u652f\u6301 $supportCount\u7ad9',
     ].join(' \u00b7 ');
   }
@@ -597,6 +628,21 @@ class _AlertModuleState extends State<AlertModule> {
   }
 
   String? _sourceDartHypResultText(SourceEstimate estimate) {
+    if (estimate.method == 'palert_route_a_v1') {
+      final p90 = _sourceDiagnosticDouble(estimate, 'route_a_p90_s');
+      final status = estimate.diagnostics['depth_status']?.toString();
+      final statusLabel = switch (status) {
+        'point' => '深度点解',
+        'range' => '范围深度',
+        'weak' => '深度弱约束',
+        _ => null,
+      };
+      final parts = <String>[
+        if (p90 != null) '残差 ${p90.toStringAsFixed(2)}s',
+        if (statusLabel != null) statusLabel,
+      ];
+      return parts.isEmpty ? null : parts.join(' · ');
+    }
     if (estimate.method == 'nied_srev_hyp_rust_v1') {
       final residual = _sourceDiagnosticDouble(estimate, 'srev_error');
       return residual == null ? null : '误差 ${residual.toStringAsFixed(2)}';
@@ -636,7 +682,8 @@ class _AlertModuleState extends State<AlertModule> {
     SourceEstimate estimate,
   ) {
     if (estimate.method == 'nied_dart_hyp_v1' ||
-        estimate.method == 'palert_hyp_v1') {
+        estimate.method == 'palert_hyp_v1' ||
+        estimate.method == 'palert_route_a_v1') {
       final waveCounts = estimate.diagnostics['wave_counts'];
       if (waveCounts is Map) {
         final p = _nonNegativeSourceCount(waveCounts['P']);
