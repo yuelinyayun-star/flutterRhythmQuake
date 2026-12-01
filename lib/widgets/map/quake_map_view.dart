@@ -6196,21 +6196,11 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     required bool force,
     required StationDetectionFocus focus,
   }) {
-    if (focus.points.isEmpty) return false;
-    mapState.smartMoveToPoints(
-      focus.points,
-      minZoom: focus.minZoom,
-      maxZoom: 8.5,
-      padding: _stationFocusPadding(focus.points.length),
-      viewportPadding: focus.isCombined
-          ? cencIrViewportPadding(context) ?? const EdgeInsets.all(50)
-          : null,
-      screenOffset: focus.isCombined ? Offset.zero : _stationFocusOffset(),
-      sourceTag: focus.sourceTag,
+    return focus.moveCamera(
+      mapState,
       force: force,
-      minInterval: const Duration(milliseconds: 2000),
+      combinedPadding: focus.isCombined ? cencIrViewportPadding(context) : null,
     );
-    return true;
   }
 
   String _cameraDatasetKey(QuakeProvider provider) {
@@ -6493,12 +6483,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     return 90.0;
   }
 
-  double _stationFocusPadding(int count) {
-    if (count <= 1) return 0.45;
-    if (count <= 3) return 0.65;
-    return 0.9;
-  }
-
   double _distanceKm(LatLng a, LatLng b) {
     const earthRadiusKm = 6371.0;
     final dLat = _toRadians(b.latitude - a.latitude);
@@ -6515,14 +6499,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   }
 
   double _toRadians(double degree) => degree * math.pi / 180.0;
-
-  Offset _stationFocusOffset() {
-    final size = MediaQuery.sizeOf(context);
-    return Offset(
-      (size.width * 0.13).clamp(100.0, 240.0),
-      -(size.height * 0.06).clamp(24.0, 70.0),
-    );
-  }
 
   Offset _eventFocusOffset() {
     return Offset.zero;
