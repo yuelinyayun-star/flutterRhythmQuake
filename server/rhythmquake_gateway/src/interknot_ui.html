@@ -854,6 +854,40 @@
       color: var(--text-gray);
     }
 
+    .modal-json-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 8px;
+      flex-wrap: wrap;
+    }
+
+    .modal-json-tabs {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .modal-json-tab {
+      background: #14161a;
+      color: var(--text-gray);
+      border: 1.5px solid #2b303a;
+      border-radius: 999px;
+      padding: 4px 11px;
+      font-size: 11px;
+      font-weight: 800;
+      cursor: pointer;
+      transition: all 0.12s ease;
+    }
+
+    .modal-json-tab.active {
+      background: var(--zzz-lime);
+      color: #090a0c;
+      border-color: #090a0c;
+    }
+
     .detail-json {
       background: #0b0c0f;
       border: 1.5px solid #252932;
@@ -1389,7 +1423,11 @@
           <div class="modal-kv-box" id="modal-kvs"></div>
         </div>
         <div>
-          <div style="font-size:11px; font-weight:800; color:var(--text-gray); margin-bottom:6px;">RAW TELEMETRY PAYLOAD (JSON)</div>
+          <div class="modal-json-head">
+            <div id="modal-json-title" style="font-size:11px; font-weight:800; color:var(--text-gray);">RAW TELEMETRY PAYLOAD (JSON)</div>
+            <button class="modal-json-tab" type="button" onclick="copyModalJson()">复制 JSON</button>
+          </div>
+          <div class="modal-json-tabs" id="modal-json-tabs" style="margin-bottom:8px; display:none;"></div>
           <pre class="detail-json" id="modal-json"></pre>
         </div>
       </div>
@@ -1495,6 +1533,27 @@
       if (lastStatusData) renderWaterfall(lastStatusData);
     }
 
+    let activeModalJsonTabs = [];
+
+    function selectModalJsonTab(idx) {
+      const item = activeModalJsonTabs[idx];
+      if (!item) return;
+      document.querySelectorAll('#modal-json-tabs .modal-json-tab').forEach((btn, i) => {
+        btn.classList.toggle('active', i === idx);
+      });
+      document.getElementById('modal-json').textContent = JSON.stringify(item.data ?? {}, null, 2);
+    }
+
+    async function copyModalJson() {
+      const text = document.getElementById('modal-json').textContent || '';
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast('已复制 JSON 到剪贴板');
+      } catch (e) {
+        showToast('复制失败，请手动选中复制');
+      }
+    }
+
     function openCardModal(cardId) {
       const card = currentCardsMap[cardId];
       if (!card) return;
@@ -1509,7 +1568,25 @@
           <span>${escapeHtml(v)}</span>
         </div>
       `).join('');
-      document.getElementById('modal-json').textContent = JSON.stringify(card.json || {}, null, 2);
+
+      const tabsEl = document.getElementById('modal-json-tabs');
+      const titleEl = document.getElementById('modal-json-title');
+      if (Array.isArray(card.jsonTabs) && card.jsonTabs.length > 0) {
+        activeModalJsonTabs = card.jsonTabs;
+        titleEl.textContent = 'LIVE PUSH PAYLOAD (推送 JSON 预览)';
+        tabsEl.style.display = 'flex';
+        tabsEl.innerHTML = card.jsonTabs.map((t, idx) => `
+          <button class="modal-json-tab ${idx === 0 ? 'active' : ''}" type="button" onclick="selectModalJsonTab(${idx})">${escapeHtml(t.label)}</button>
+        `).join('');
+        selectModalJsonTab(0);
+      } else {
+        activeModalJsonTabs = [];
+        titleEl.textContent = 'RAW TELEMETRY PAYLOAD (JSON)';
+        tabsEl.style.display = 'none';
+        tabsEl.innerHTML = '';
+        document.getElementById('modal-json').textContent = JSON.stringify(card.json || {}, null, 2);
+      }
+
       document.getElementById('card-modal').classList.add('active');
     }
 
@@ -1648,6 +1725,7 @@
       const io = data.sidesisIo || {};
       const cap = kma.sasmexCap || {};
       const proxy = data.proxyMatrix || {};
+      const latestPayloads = data.apiLatestPayloads || {};
       const nodes = proxy.nodes || [];
       const counts = data.channelCounts || {};
       const feed = data.commissionFeed || [];
@@ -1711,7 +1789,27 @@
               ['在线测站', `${kma.stationCount ?? 0} 站`],
               ['可用率', `${kmaUptime.toFixed(1)}%`]
             ],
-        json: kma
+        jsonTabs: (() => {
+          const kmaEewPayload = latestPayloads.kmaEew || {
+            info: '当前暂无触发的 KMA Phase 2/3 EEW 速报帧（正常无震状态下仅推送测站 MMI 帧）',
+            endpoint: '/kma-eew'
+          };
+          const kmaStationPayload = latestPayloads.kmaStation || {
+            info: '暂无最新测站推送帧',
+            endpoint: '/kma-station'
+          };
+          const tabs = [];
+          if (latestPayloads.kmaEew) {
+            tabs.push({ label: '最新 EEW 速报 (/kma-eew)', data: kmaEewPayload });
+            tabs.push({ label: '最新测站推送 (/kma-station)', data: kmaStationPayload });
+          } else {
+            tabs.push({ label: '最新测站推送 (/kma-station)', data: kmaStationPayload });
+            tabs.push({ label: '最新 EEW 速报 (/kma-eew)', data: kmaEewPayload });
+          }
+          tabs.push({ label: '网关健康状态', data: kma });
+          return tabs;
+        })(),
+        json: latestPayloads.kmaEew || latestPayloads.kmaStation || kma
       });
 
       // 2.2 SASMEX EEW API
@@ -1768,7 +1866,17 @@
               ['最近同步龄', `${sasmex.lastPollAgeSeconds ?? '--'} s`],
               ['可用率', `${sasUptime.toFixed(1)}%`]
             ],
-        json: sasmex
+        jsonTabs: [
+          {
+            label: '最新 EEW 推送 (/sasmex-eew)',
+            data: latestPayloads.sasmexEew || {
+              info: '本次启动以来暂未收到新的 SASMEX 地震预警事件',
+              endpoint: '/sasmex-eew'
+            }
+          },
+          { label: '通道健康状态', data: sasmex }
+        ],
+        json: latestPayloads.sasmexEew || sasmex
       });
 
       // 2.3 Public API Proxy Gateways (Jian Auth, WAuth, etc.)

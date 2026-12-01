@@ -794,6 +794,49 @@ async fn handle_interknot_status(
         })
     };
 
+    let api_latest_payloads = {
+        let (kma_station_push, kma_eew_push) = {
+            let kma = state.kma.read().unwrap();
+            let station_msg = if kma.latest_data.is_some() {
+                json!({
+                    "type": "update",
+                    "source": "kma-station",
+                    "Data": kma.latest_data,
+                    "md5": kma.latest_md5,
+                })
+            } else {
+                Value::Null
+            };
+            (station_msg, kma.latest_pews_event.clone().unwrap_or(Value::Null))
+        };
+
+        let active_sasmex = state.latest_sasmex_client_event();
+        let sasmex_ev = if !active_sasmex.is_null() {
+            Some(active_sasmex)
+        } else {
+            let primary = state.config.read().unwrap().sasno_primary_source.clone();
+            if primary == "firestore" {
+                state.sasno_fs.read().unwrap().latest_event.clone()
+            } else {
+                state.sidesis_io.read().unwrap().latest_event.clone()
+            }
+        };
+        let sasmex_push = match sasmex_ev {
+            Some(ev) if !ev.is_null() => json!({
+                "type": "update",
+                "source": "sasmex",
+                "Data": ev,
+            }),
+            _ => Value::Null,
+        };
+
+        json!({
+            "kmaStation": kma_station_push,
+            "kmaEew": kma_eew_push,
+            "sasmexEew": sasmex_push,
+        })
+    };
+
     let runtime_cfg = if is_admin {
         let mut cfg = state.config.read().unwrap().clone();
         cfg.admin_token = "***REDACTED***".to_string();
@@ -817,6 +860,7 @@ async fn handle_interknot_status(
             "sasnoFirestore": if is_admin { fs_stat } else { Value::Null },
             "compareArchive": if is_admin { state.compare_archive.status() } else { Value::Null },
             "proxyMatrix": state.proxy_monitor.summary_json(is_admin),
+            "apiLatestPayloads": api_latest_payloads,
             "totalClients": client_list.len(),
             "clientHistory": client_history,
             "channelCounts": channel_counts,
