@@ -524,6 +524,7 @@ pub struct GatewayState {
     pub started_at: DateTime<Utc>,
     pub started_instant: Instant,
     pub config: RwLock<RuntimeConfig>,
+    pub jma: Arc<crate::jma::JmaState>,
     pub kma: RwLock<KmaRuntimeState>,
     pub sasno_fs: RwLock<SasnoFirestoreState>,
     pub sidesis_io: RwLock<SidesisRealtimeState>,
@@ -586,6 +587,7 @@ impl GatewayState {
             started_at: Utc::now(),
             started_instant: Instant::now(),
             config: RwLock::new(cfg),
+            jma: crate::jma::JmaState::new(),
             kma: RwLock::new(KmaRuntimeState::default()),
             sasno_fs: RwLock::new(SasnoFirestoreState::default()),
             sidesis_io: RwLock::new(SidesisRealtimeState::default()),
@@ -1558,6 +1560,7 @@ impl GatewayState {
 
     pub fn spawn_all_loops(self: &Arc<Self>) {
         self.proxy_monitor.clone().spawn_background_loop();
+        self.jma.spawn();
         self.spawn_kma_poller();
         self.spawn_sasno_firestore_poller();
         self.spawn_sidesis_socketio_listener();

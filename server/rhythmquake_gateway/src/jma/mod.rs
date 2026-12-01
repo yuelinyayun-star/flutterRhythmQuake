@@ -1,0 +1,1003 @@
+use crate::state::GatewayState;
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Json,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use chrono::Utc;
+use flate2::read::GzDecoder;
+use futures_util::{SinkExt, StreamExt};
+use roxmltree::{Document, Node};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashSet, VecDeque},
+    io::Read,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use tokio::sync::{broadcast, Semaphore};
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest, protocol::WebSocketConfig, Message as UpMessage,
+};
+
+const MAX_WIRE: usize = 8 * 1024 * 1024;
+const MAX_XML: usize = 8 * 1024 * 1024;
+const SEEN_LIMIT: usize = 2048;
+const CHANNEL_COUNT: usize = 4;
+const CHANNEL_CAPACITY: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Channel {
+    Eew = 0,
+    Information = 1,
+    Tsunami = 2,
+    Advisory = 3,
+}
+
+impl Channel {
+    fn name(self) -> &'static str {
+        match self {
+            Channel::Eew => "jma-eew",
+            Channel::Information => "jma-information",
+            Channel::Tsunami => "jma-tsunami",
+            Channel::Advisory => "jma-advisory",
+        }
+    }
+}
+
+fn product_kind(product: &str) -> Option<(Channel, &'static str)> {
+    use Channel::*;
+    Some(match product {
+        "VXSE42" | "VXSE44" | "VXSE45" => (Eew, "eew"),
+        "VXSE51" => (Information, "intensity_report"),
+        "VXSE52" => (Information, "hypocenter"),
+        "VXSE53" => (Information, "earthquake"),
+        "VXSE56" => (Information, "earthquake_activity"),
+        "VXSE60" => (Information, "earthquake_count"),
+        "VXSE61" => (Information, "hypocenter_update"),
+        "VXSE62" => (Information, "lpgm"),
+        "IXAC41" => (Information, "intensity_grid"),
+        "VTSE41" | "VTSE42" => (Tsunami, "tsunami_forecast"),
+        "VTSE51" | "VTSE53" => (Tsunami, "tsunami_observation"),
+        "VTSE52" => (Tsunami, "tsunami_offshore"),
+        "WEPA60" => (Tsunami, "international_tsunami"),
+        "VYSE50" => (Advisory, "nankai_emergency"),
+        "VYSE51" | "VYSE52" => (Advisory, "nankai_commentary"),
+        "VYSE60" => (Advisory, "subsequent_earthquake_advisory"),
+        "VZSE40" => (Advisory, "notice"),
+        _ => return None,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DecodeError {
+    Invalid,
+    Unsupported,
+    UnsafeStatus,
+    TooLarge,
+}
+
+fn child<'a, 'i>(n: Node<'a, 'i>, name: &str) -> Option<Node<'a, 'i>> {
+    n.children()
+        .find(|x| x.is_element() && x.tag_name().name() == name)
+}
+fn field<'a, 'i>(n: Node<'a, 'i>, name: &str) -> Option<&'a str> {
+    child(n, name)
+        .and_then(|x| x.text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+fn number(s: Option<&str>) -> Option<f64> {
+    s?.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+// Preserve repeated elements, namespaces and attributes, without transmitting XML markup.
+// This is a versioned structured detail representation, not yet the final typed domain model.
+fn structured(n: Node<'_, '_>, depth: usize) -> Result<Value, DecodeError> {
+    if depth > 64 {
+        return Err(DecodeError::TooLarge);
+    }
+    let mut attrs = Map::new();
+    for a in n.attributes() {
+        let name = match a.namespace() {
+            Some(ns) => format!("{{{ns}}}{}", a.name()),
+            None => a.name().to_owned(),
+        };
+        attrs.insert(name, json!(a.value()));
+    }
+    let mut children = Map::new();
+    for c in n.children().filter(|x| x.is_element()) {
+        let name = c.tag_name().name();
+        let entry = children.entry(name.to_owned()).or_insert_with(|| json!([]));
+        entry
+            .as_array_mut()
+            .unwrap()
+            .push(structured(c, depth + 1)?);
+    }
+    let text: String = n
+        .children()
+        .filter(|x| x.is_text())
+        .filter_map(|x| x.text())
+        .collect();
+    Ok(
+        json!({"namespace": n.tag_name().namespace(), "attributes": attrs,
+        "text": if text.trim().is_empty() { None } else { Some(text.trim()) }, "children": children}),
+    )
+}
+
+fn coordinate(s: &str) -> Option<(f64, f64, Option<f64>)> {
+    let s = s.strip_suffix('/')?;
+    if !s.starts_with(['+', '-']) {
+        return None;
+    }
+    let idx: Vec<usize> = s
+        .char_indices()
+        .filter(|(_, c)| *c == '+' || *c == '-')
+        .map(|(i, _)| i)
+        .collect();
+    if !(2..=3).contains(&idx.len()) {
+        return None;
+    }
+    let lat = number(Some(&s[..idx[1]]))?;
+    let lon = number(Some(&s[idx[1]..idx.get(2).copied().unwrap_or(s.len())]))?;
+    if lat.abs() > 90.0 || lon.abs() > 180.0 {
+        return None;
+    }
+    let depth = idx
+        .get(2)
+        .and_then(|i| number(Some(&s[*i..])))
+        .map(|m| -m / 1000.0);
+    Some((lat, lon, depth))
+}
+
+fn hypocenter(eq: Node<'_, '_>) -> Value {
+    let area = child(eq, "Hypocenter").and_then(|n| child(n, "Area"));
+    let coords = area
+        .and_then(|n| child(n, "Coordinate"))
+        .and_then(|n| n.text())
+        .and_then(coordinate);
+    json!({
+        "name": area.and_then(|n| field(n, "Name")),
+        "code": area.and_then(|n| field(n, "Code")),
+        "latitude": coords.map(|x| x.0),
+        "longitude": coords.map(|x| x.1),
+        "depth": coords.and_then(|x| x.2),
+        "magnitude": number(field(eq, "Magnitude"))
+    })
+}
+
+fn named_rows(n: Node<'_, '_>, tag: &str) -> Vec<Value> {
+    n.descendants().filter(|c| c.is_element() && c.tag_name().name()==tag).map(|x| {
+        let parent_code = |name: &str| x.ancestors().skip(1).find(|a|a.is_element() && a.tag_name().name()==name).and_then(|a|field(a,"Code"));
+        let periods = |key: &str| -> Vec<Value> {
+            x.children().filter(|a|a.is_element() && a.tag_name().name()==key)
+                .map(|a|json!({"band":a.attribute("PeriodicBand").and_then(|s|s.parse::<u8>().ok()),"value":number(a.text()),"unit":a.attribute("unit")})).collect()
+        };
+        json!({"name":field(x,"Name"),"code":field(x,"Code"),
+            "prefectureCode":parent_code("Pref"),"areaCode":parent_code("Area"),"cityCode":parent_code("City"),
+            "intensity":field(x,"Int").or_else(||field(x,"MaxInt")),
+            "longPeriodClass":field(x,"LgInt").or_else(||field(x,"MaxLgInt")).and_then(|s|s.parse::<u8>().ok()).filter(|v|*v<=4),
+            "sva":number(field(x,"Sva")),"svaUnit":child(x,"Sva").and_then(|a|a.attribute("unit")),
+            "svaPerPeriod":periods("SvaPerPeriod"),"classPerPeriod":periods("LgIntPerPeriod")})
+    }).collect()
+}
+fn predicted_range(n: Option<Node<'_, '_>>) -> Value {
+    n.map(|x| json!({"from":field(x,"From"),"to":field(x,"To")}))
+        .unwrap_or(Value::Null)
+}
+fn kind_data(n: Option<Node<'_, '_>>) -> Value {
+    n.map(|x| json!({"code":field(x,"Code"),"name":field(x,"Name")}))
+        .unwrap_or(Value::Null)
+}
+fn forecast_areas(n: Node<'_, '_>) -> Vec<Value> {
+    n.descendants()
+        .filter(|x| x.is_element() && x.tag_name().name() == "Area")
+        .map(|a| {
+            let cat = child(a, "Category");
+            let kind = cat.and_then(|x| child(x, "Kind"));
+            json!({"code":field(a,"Code"),"name":field(a,"Name"),
+            "intensity":predicted_range(child(a,"ForecastInt")),
+            "longPeriodClass":predicted_range(child(a,"ForecastLgInt")),
+            "kind":kind_data(kind),"lastKind":kind_data(cat.and_then(|x|child(x,"LastKind"))),
+            "condition":field(a,"Condition"),"arrivalTime":field(a,"ArrivalTime")})
+        })
+        .collect()
+}
+fn tsunami_items(n: Node<'_, '_>) -> Vec<Value> {
+    n.children().filter(|x| x.is_element() && x.tag_name().name()=="Item").map(|item| {
+        let area=child(item,"Area");
+        let cat=child(item,"Category");
+        let first=child(item,"FirstHeight");
+        let height=child(item,"MaxHeight").and_then(|x|child(x,"TsunamiHeight"));
+        json!({"code":area.and_then(|x|field(x,"Code")),"name":area.and_then(|x|field(x,"Name")),
+            "kind":kind_data(cat.and_then(|x|child(x,"Kind"))),
+            "lastKind":kind_data(cat.and_then(|x|child(x,"LastKind"))),
+            "arrivalTime":first.and_then(|x|field(x,"ArrivalTime")),
+            "arrivalCondition":first.and_then(|x|field(x,"Condition")),
+            "maxHeight":height.map(|x|json!({"value":number(x.text()),"unit":x.attribute("unit"),"condition":x.attribute("condition"),"description":x.attribute("description")}))})
+    }).collect()
+}
+fn decode_xml(
+    product: &str,
+    test: bool,
+    xml: &str,
+    received: &str,
+) -> Result<(Channel, Value), DecodeError> {
+    let (channel, kind) = product_kind(product).ok_or(DecodeError::Unsupported)?;
+    let doc = Document::parse(xml).map_err(|_| DecodeError::Invalid)?;
+    if doc.descendants().take(100001).count() > 100000 {
+        return Err(DecodeError::TooLarge);
+    }
+    let root = doc.root_element();
+    if root.tag_name().name() != "Report" {
+        return Err(DecodeError::Invalid);
+    }
+    let control = child(root, "Control").ok_or(DecodeError::Invalid)?;
+    let head = child(root, "Head").ok_or(DecodeError::Invalid)?;
+    let body = child(root, "Body").ok_or(DecodeError::Invalid)?;
+    let status = field(control, "Status").ok_or(DecodeError::UnsafeStatus)?;
+    let (training, testing) = match status {
+        "通常" => (false, test || product == "VXSE42"),
+        "訓練" => (true, true),
+        "試験" => (false, true),
+        _ => return Err(DecodeError::UnsafeStatus),
+    };
+    let info_type = field(head, "InfoType");
+    let headline_warning = child(head, "Headline").is_some_and(|h| {
+        h.descendants().any(|k| {
+            k.is_element() && k.tag_name().name() == "Kind" && field(k, "Code") == Some("31")
+        })
+    });
+    let warning = if channel == Channel::Eew && product != "VXSE42" && info_type != Some("取消") {
+        if headline_warning {
+            Some(true)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let event = field(head, "EventID");
+    let serial = field(head, "Serial").and_then(|s| s.parse::<u64>().ok());
+    let eq = child(body, "Earthquake");
+    let observation = child(body, "Intensity").and_then(|n| child(n, "Observation"));
+    let forecast = child(body, "Intensity").and_then(|n| child(n, "Forecast"));
+    let tsunami = child(body, "Tsunami");
+    let tsunami_forecast = tsunami.and_then(|n| child(n, "Forecast"));
+    let is_final = if channel == Channel::Eew {
+        Some(
+            info_type == Some("取消")
+                || field(body, "NextAdvisory").is_some_and(|v| v.contains("最終報")),
+        )
+    } else {
+        None
+    };
+    let data = json!({
+        "title": field(head, "Title"),
+        "headline": child(head, "Headline").and_then(|n| field(n, "Text")),
+        "infoKind": field(head, "InfoKind"),
+        "infoKindVersion": field(head, "InfoKindVersion"),
+        "originTime": eq.and_then(|n| field(n, "OriginTime")),
+        "detectionTime": eq.and_then(|n| field(n, "ArrivalTime")),
+        "hypocenterCondition": eq.and_then(|n|field(n,"Condition")),
+        "isAssumedHypocenter": eq.map(|n|field(n,"Condition")==Some("仮定震源要素")),
+        "isWarning": warning,
+        "hypocenter": eq.map(hypocenter),
+        "maxIntensity": observation.and_then(|n| field(n, "MaxInt")),
+        "maxLongPeriodClass": observation.and_then(|n| field(n, "MaxLgInt")).and_then(|s| s.parse::<u8>().ok()),
+        "predictedIntensity": predicted_range(forecast.and_then(|n| child(n,"ForecastInt"))),
+        "predictedLongPeriodClass": predicted_range(forecast.and_then(|n| child(n,"ForecastLgInt"))),
+        "forecastAreas": forecast.map(forecast_areas).unwrap_or_default(),
+        "prefectures": observation.map(|n|named_rows(n,"Pref")).unwrap_or_default(),
+        "areas": observation.map(|n|named_rows(n,"Area")).unwrap_or_default(),
+        "cities": observation.map(|n|named_rows(n,"City")).unwrap_or_default(),
+        "stations": observation.map(|n|named_rows(n,"IntensityStation")).unwrap_or_default(),
+        "tsunamiForecastAreas": tsunami_forecast.map(tsunami_items).unwrap_or_default(),
+        "text": field(body,"Text"),
+        "nextAdvisory": field(body,"NextAdvisory"),
+        "forecastIntensity": forecast.map(|n| structured(n, 0)).transpose()?,
+        "headDetail": structured(head, 0)?,
+        "bodyDetail": structured(body, 0)?
+    });
+    Ok((
+        channel,
+        json!({
+            "type": kind, "source": "JMA", "schemaVersion": 1, "product": product,
+            "eventId": event, "serial": serial, "infoType": info_type,
+            "reportTime": field(head, "ReportDateTime"), "issuedAt": field(control, "DateTime"),
+            "receivedAt": received, "isTraining": training, "isTest": testing, "reportStatus": if training {"training"} else if testing {"test"} else {"normal"}, "isFinal": is_final,
+            "isCanceled": info_type == Some("取消"), "isSnapshot": false, "data": data
+        }),
+    ))
+}
+
+fn decode_frame(v: &Value) -> Result<(Channel, Value, String), DecodeError> {
+    if v.get("type").and_then(Value::as_str) != Some("data") {
+        return Err(DecodeError::Invalid);
+    }
+    let product = v
+        .pointer("/head/type")
+        .and_then(Value::as_str)
+        .ok_or(DecodeError::Invalid)?;
+    let (channel, _) = product_kind(product).ok_or(DecodeError::Unsupported)?;
+    let classification = v.get("classification").and_then(Value::as_str);
+    if classification
+        != Some(if channel == Channel::Eew {
+            "eew.forecast"
+        } else {
+            "telegram.earthquake"
+        })
+    {
+        return Err(DecodeError::Invalid);
+    }
+    if v.get("format").and_then(Value::as_str) != Some("xml") {
+        return Err(DecodeError::Unsupported);
+    }
+    let test = v
+        .pointer("/head/test")
+        .and_then(Value::as_bool)
+        .ok_or(DecodeError::UnsafeStatus)?;
+    let body = v
+        .get("body")
+        .and_then(Value::as_str)
+        .ok_or(DecodeError::Invalid)?;
+    if body.len() > MAX_WIRE {
+        return Err(DecodeError::TooLarge);
+    }
+    let bytes = match v.get("encoding").and_then(Value::as_str) {
+        Some("base64") => STANDARD.decode(body).map_err(|_| DecodeError::Invalid)?,
+        Some("utf-8") => body.as_bytes().to_vec(),
+        _ => return Err(DecodeError::Unsupported),
+    };
+    let mut raw = Vec::new();
+    match v.get("compression").and_then(Value::as_str) {
+        Some("gzip") => {
+            GzDecoder::new(bytes.as_slice())
+                .take((MAX_XML + 1) as u64)
+                .read_to_end(&mut raw)
+                .map_err(|_| DecodeError::Invalid)?;
+        }
+        None if v.get("compression").is_some_and(Value::is_null) => raw = bytes,
+        _ => return Err(DecodeError::Unsupported),
+    }
+    if raw.len() > MAX_XML {
+        return Err(DecodeError::TooLarge);
+    }
+    let xml = std::str::from_utf8(&raw).map_err(|_| DecodeError::Invalid)?;
+    let (channel, payload) = decode_xml(product, test, xml, &Utc::now().to_rfc3339())?;
+    let mut digest = Sha256::new();
+    digest.update(product.as_bytes());
+    digest.update([test as u8]);
+    digest.update(&raw);
+    let key = format!("{:x}", digest.finalize());
+    Ok((channel, payload, key))
+}
+
+struct Seen {
+    order: VecDeque<String>,
+    keys: HashSet<String>,
+}
+pub struct JmaState {
+    channels: [broadcast::Sender<Arc<str>>; CHANNEL_COUNT],
+    seen: Mutex<Seen>,
+    connected: AtomicBool,
+    enabled: AtomicBool,
+    received: AtomicU64,
+    published: AtomicU64,
+    duplicates: AtomicU64,
+    rejected: AtomicU64,
+    unsupported: AtomicU64,
+    last_frame: AtomicU64,
+    slots: Arc<Semaphore>,
+    access_token: Option<String>,
+}
+impl JmaState {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            channels: std::array::from_fn(|_| broadcast::channel(CHANNEL_CAPACITY).0),
+            seen: Mutex::new(Seen {
+                order: VecDeque::new(),
+                keys: HashSet::new(),
+            }),
+            connected: AtomicBool::new(false),
+            enabled: AtomicBool::new(false),
+            received: AtomicU64::new(0),
+            published: AtomicU64::new(0),
+            duplicates: AtomicU64::new(0),
+            rejected: AtomicU64::new(0),
+            unsupported: AtomicU64::new(0),
+            last_frame: AtomicU64::new(0),
+            slots: Arc::new(Semaphore::new(64)),
+            access_token: std::env::var("RQ_JMA_ACCESS_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty()),
+        })
+    }
+
+    fn serialize_bounded(mut payload: Value) -> Option<String> {
+        let text = serde_json::to_string(&payload).ok()?;
+        if text.len() <= MAX_WIRE {
+            return Some(text);
+        }
+        // Fallback for very large nationwide intensity reports: drop verbose XML-shaped
+        // detail trees while preserving all typed domain fields (stations, areas, hypocenter).
+        if let Some(data) = payload.get_mut("data").and_then(Value::as_object_mut) {
+            data.insert("bodyDetail".to_string(), Value::Null);
+            data.insert("headDetail".to_string(), Value::Null);
+            data.insert("forecastIntensity".to_string(), Value::Null);
+            data.insert("detailTrimmed".to_string(), json!(true));
+        }
+        let trimmed = serde_json::to_string(&payload).ok()?;
+        if trimmed.len() <= MAX_WIRE {
+            Some(trimmed)
+        } else {
+            None
+        }
+    }
+
+    fn ingest(&self, v: &Value) {
+        self.received.fetch_add(1, Ordering::Relaxed);
+        match decode_frame(v) {
+            Ok((channel, payload, key)) => {
+                let Some(text) = Self::serialize_bounded(payload) else {
+                    self.rejected.fetch_add(1, Ordering::Relaxed);
+                    return;
+                };
+                let mut seen = self.seen.lock().unwrap();
+                if !seen.keys.insert(key.clone()) {
+                    self.duplicates.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                seen.order.push_back(key);
+                if seen.order.len() > SEEN_LIMIT {
+                    if let Some(old) = seen.order.pop_front() {
+                        seen.keys.remove(&old);
+                    }
+                }
+                drop(seen);
+                self.published.fetch_add(1, Ordering::Relaxed);
+                let _ = self.channels[channel as usize].send(Arc::from(text));
+            }
+            Err(DecodeError::Unsupported) => {
+                self.unsupported.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {
+                self.rejected.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    pub fn health(&self) -> Value {
+        let load = |x: &AtomicU64| x.load(Ordering::Relaxed);
+        let enabled = self.enabled.load(Ordering::Relaxed);
+        let connected = self.connected.load(Ordering::Relaxed);
+        let last = load(&self.last_frame);
+        json!({"source":"JMA","status":if !enabled {"disabled"} else if connected {"ok"} else {"down"},
+            "connected":connected, "received":load(&self.received), "published":load(&self.published),
+            "duplicates":load(&self.duplicates), "rejected":load(&self.rejected), "unsupported":load(&self.unsupported),
+            "lastFrameEpochMs":if last==0 {None} else {Some(last)}})
+    }
+    pub fn health_public(&self) -> Value {
+        let enabled = self.enabled.load(Ordering::Relaxed);
+        let connected = self.connected.load(Ordering::Relaxed);
+        let last = self.last_frame.load(Ordering::Relaxed);
+        json!({
+            "source": "JMA",
+            "status": if !enabled { "disabled" } else if connected { "ok" } else { "down" },
+            "connected": connected,
+            "lastFrameEpochMs": if last == 0 { None } else { Some(last) }
+        })
+    }
+    fn authorized(&self, headers: &HeaderMap) -> bool {
+        let Some(expected) = self.access_token.as_deref() else {
+            return false;
+        };
+        let Some(actual) = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+        else {
+            return false;
+        };
+        // Fixed-length digest comparison avoids early return based on matching prefix.
+        let a = Sha256::digest(expected.as_bytes());
+        let b = Sha256::digest(actual.as_bytes());
+        a.iter()
+            .zip(b.iter())
+            .fold(0u8, |diff, (x, y)| diff | (x ^ y))
+            == 0
+    }
+    pub fn spawn(self: &Arc<Self>) {
+        if std::env::var("RQ_JMA_ENABLED").as_deref() != Ok("1") || self.access_token.is_none() {
+            return;
+        }
+        let Ok(key) = std::env::var("RQ_JMA_UPSTREAM_KEY") else {
+            return;
+        };
+        if key.trim().is_empty() || self.enabled.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let this = self.clone();
+        tokio::spawn(async move {
+            let client = match reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+            {
+                Ok(c) => c,
+                Err(_) => return,
+            };
+            let mut delay = 5u64;
+            loop {
+                let started = std::time::Instant::now();
+                let result = this.run_connection(&client, &key).await;
+                this.connected.store(false, Ordering::Relaxed);
+                let mut rate_limited = false;
+                if let Err(reason) = result {
+                    if reason == "ticket request rate limited (429)" {
+                        rate_limited = true;
+                    }
+                    tracing::warn!("JMA connection ended: {reason}");
+                }
+                if started.elapsed() >= Duration::from_secs(120) {
+                    delay = 5;
+                }
+                if rate_limited && delay < 60 {
+                    delay = 60;
+                }
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                delay = (delay * 2).min(300);
+            }
+        });
+    }
+    async fn close_upstream_socket(client: &reqwest::Client, key: &str, socket_id: &str) {
+        if socket_id.is_empty() || !socket_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return;
+        }
+        let delete_url = format!("https://api.dmdata.jp/v2/socket/{socket_id}");
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            client.delete(&delete_url).basic_auth(key, Some("")).send(),
+        )
+        .await;
+    }
+    async fn run_connection(
+        &self,
+        client: &reqwest::Client,
+        key: &str,
+    ) -> Result<(), &'static str> {
+        let resp = client.post("https://api.dmdata.jp/v2/socket").basic_auth(key, Some(""))
+            .json(&json!({"classifications":["telegram.earthquake","eew.forecast"],"test":"including","appName":"RhythmQuake Gateway","formatMode":"raw"}))
+            .send().await.map_err(|_| "ticket request failed")?;
+        if !resp.status().is_success() {
+            let code = resp.status().as_u16();
+            tracing::warn!("JMA ticket request rejected with HTTP {code}");
+            if code == 429 {
+                return Err("ticket request rate limited (429)");
+            }
+            return Err("ticket request rejected");
+        }
+        let ticket: Value = resp.json().await.map_err(|_| "invalid ticket response")?;
+        let socket_id = ticket.pointer("/socket/id").and_then(|v| {
+            v.as_u64()
+                .map(|n| n.to_string())
+                .or_else(|| v.as_str().map(str::to_owned))
+        });
+        let run_res = self.run_ws_session(&ticket).await;
+        if let Some(id) = socket_id.as_deref() {
+            Self::close_upstream_socket(client, key, id).await;
+        }
+        run_res
+    }
+    async fn run_ws_session(&self, ticket: &Value) -> Result<(), &'static str> {
+        let url = ticket
+            .pointer("/websocket/url")
+            .and_then(Value::as_str)
+            .ok_or("missing ticket URL")?;
+        let parsed = url::Url::parse(url).map_err(|_| "invalid ticket URL")?;
+        if parsed.scheme() != "wss"
+            || !parsed
+                .host_str()
+                .is_some_and(|h| h.ends_with(".api.dmdata.jp"))
+        {
+            return Err("invalid endpoint");
+        }
+        let mut request = url
+            .into_client_request()
+            .map_err(|_| "invalid WS request")?;
+        request
+            .headers_mut()
+            .insert("Sec-WebSocket-Protocol", "dmdata.v2".parse().unwrap());
+        let config = WebSocketConfig {
+            max_message_size: Some(MAX_WIRE),
+            max_frame_size: Some(MAX_WIRE),
+            ..Default::default()
+        };
+        let (mut ws, _) = tokio::time::timeout(
+            Duration::from_secs(20),
+            tokio_tungstenite::connect_async_with_config(request, Some(config), false),
+        )
+        .await
+        .map_err(|_| "WS connect timeout")?
+        .map_err(|_| "WS connect failed")?;
+        let mut started = false;
+        let start_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let msg = if started {
+                tokio::time::timeout(Duration::from_secs(125), ws.next()).await
+            } else {
+                tokio::time::timeout_at(start_deadline, ws.next()).await
+            }
+            .map_err(|_| "heartbeat timeout")?
+            .ok_or("WS closed")?
+            .map_err(|_| "WS read failed")?;
+            self.last_frame.store(
+                Utc::now().timestamp_millis().max(0) as u64,
+                Ordering::Relaxed,
+            );
+            let reply = match msg {
+                UpMessage::Text(text) => {
+                    let v: Value = serde_json::from_str(&text).map_err(|_| "invalid WS JSON")?;
+                    match v.get("type").and_then(Value::as_str) {
+                        Some("start") => {
+                            started = true;
+                            self.connected.store(true, Ordering::Relaxed);
+                            None
+                        }
+                        Some("ping") => Some(UpMessage::Text(
+                            json!({"type":"pong","pingId":v.get("pingId")}).to_string(),
+                        )),
+                        Some("data") if started => {
+                            self.ingest(&v);
+                            None
+                        }
+                        Some("error") => return Err("upstream protocol error"),
+                        _ => None,
+                    }
+                }
+                UpMessage::Ping(bytes) => Some(UpMessage::Pong(bytes)),
+                UpMessage::Close(_) => return Ok(()),
+                _ => None,
+            };
+            if let Some(reply) = reply {
+                tokio::time::timeout(Duration::from_secs(5), ws.send(reply))
+                    .await
+                    .map_err(|_| "WS write timeout")?
+                    .map_err(|_| "WS write failed")?;
+            }
+        }
+    }
+}
+
+async fn send(socket: &mut WebSocket, msg: Message) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(5), socket.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+async fn stream(
+    mut socket: WebSocket,
+    state: Arc<GatewayState>,
+    channel: Channel,
+    remote: String,
+    mut rx: broadcast::Receiver<Arc<str>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    let (client_id, mut kill_rx) = state.register_client(channel.name(), remote);
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+    loop {
+        tokio::select! {
+            _ = kill_rx.recv() => {
+                let _ = socket.close().await;
+                break;
+            }
+            result = rx.recv() => match result {
+                Ok(data) => {
+                    if !send(&mut socket, Message::Text(data.to_string())).await { break; }
+                    state.increment_client_messages(client_id);
+                },
+                Err(_) => break, // lagging clients must reconnect; no silent message gaps
+            },
+            result = socket.recv() => match result {
+                Some(Ok(Message::Ping(bytes))) => { if !send(&mut socket, Message::Pong(bytes)).await { break; } },
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                _ => {}
+            },
+            _ = heartbeat.tick() => { if !send(&mut socket, Message::Ping(Vec::new())).await { break; } }
+        }
+    }
+    state.unregister_client(client_id);
+}
+fn extract_jma_remote(headers: &HeaderMap, addr: Option<std::net::SocketAddr>) -> String {
+    if let Some(rip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        return rip.to_string();
+    }
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff.split(',').next() {
+            return first.trim().to_string();
+        }
+    }
+    addr.map(|a| a.to_string())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+async fn route(
+    state: Arc<GatewayState>,
+    headers: HeaderMap,
+    addr: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    ws: WebSocketUpgrade,
+    channel: Channel,
+) -> Response {
+    if !state.jma.authorized(&headers) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":"unauthorized"})),
+        )
+            .into_response();
+    }
+    if !state.jma.enabled.load(Ordering::Relaxed) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error":"unavailable"})),
+        )
+            .into_response();
+    }
+    let Ok(permit) = state.jma.slots.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let rx = state.jma.channels[channel as usize].subscribe();
+    let remote = extract_jma_remote(&headers, addr.map(|a| a.0));
+    ws.max_message_size(4096)
+        .max_frame_size(4096)
+        .on_upgrade(move |s| stream(s, state, channel, remote, rx, permit))
+        .into_response()
+}
+macro_rules! handler {
+    ($name:ident,$channel:expr) => {
+        pub async fn $name(
+            State(state): State<Arc<GatewayState>>,
+            headers: HeaderMap,
+            addr: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+            ws: WebSocketUpgrade,
+        ) -> Response {
+            route(state, headers, addr, ws, $channel).await
+        }
+    };
+}
+handler!(eew_ws, Channel::Eew);
+handler!(information_ws, Channel::Information);
+handler!(tsunami_ws, Channel::Tsunami);
+handler!(advisory_ws, Channel::Advisory);
+pub async fn health(State(state): State<Arc<GatewayState>>) -> Response {
+    crate::json_resp(StatusCode::OK, state.jma.health())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const EQ: &str = include_str!(
+        "../../../../test/fixtures/jma_lpgm_20261108/20261107160836_0_VXSE53_010000.xml"
+    );
+    const LPGM: &str = include_str!(
+        "../../../../test/fixtures/jma_lpgm_20261108/20261107161354_0_VXSE62_010000.xml"
+    );
+    const TSUNAMI: &str = include_str!(
+        "../../../../test/fixtures/jma_tsunami/32-39_11_02_250206_VTSE41.original.xml"
+    );
+    fn frame(product: &str, test: bool, xml: &str) -> Value {
+        json!({"type":"data","head":{"type":product,"test":test},"classification":if product=="VXSE45" {"eew.forecast"} else {"telegram.earthquake"},"format":"xml","encoding":"utf-8","compression":null,"body":xml})
+    }
+    #[test]
+    fn real_fixtures_and_routing() {
+        let (c, e) = decode_xml("VXSE53", false, EQ, "now").unwrap();
+        assert_eq!(c, Channel::Information);
+        assert_eq!(e["type"], "earthquake");
+        let (c, l) = decode_xml("VXSE62", false, LPGM, "now").unwrap();
+        assert_eq!(c, Channel::Information);
+        assert_eq!(l["type"], "lpgm");
+        assert_eq!(l["eventId"], "20261108010441");
+        assert_eq!(l["data"]["maxLongPeriodClass"], 1);
+        assert_eq!(l["data"]["hypocenter"]["depth"], 40.0);
+        assert_eq!(l["data"]["stations"][0]["sva"], 6.4);
+        assert_eq!(
+            l["data"]["stations"][0]["svaPerPeriod"]
+                .as_array()
+                .unwrap()
+                .len(),
+            7
+        );
+        let (c, t) = decode_xml("VTSE41", false, TSUNAMI, "now").unwrap();
+        assert_eq!(c, Channel::Tsunami);
+        assert_eq!(t["isTraining"], false);
+        assert!(t["serial"].is_null());
+        assert_eq!(t["data"]["tsunamiForecastAreas"][0]["kind"]["code"], "53");
+        assert!(t["data"]["tsunamiForecastAreas"][0]["maxHeight"]["value"].is_null());
+        assert_eq!(
+            t["data"]["tsunamiForecastAreas"][0]["maxHeight"]["description"],
+            "巨大"
+        );
+        assert!(!t.to_string().contains("<Report"));
+    }
+    #[test]
+    fn training_and_test_never_normal() {
+        for product in ["VXSE45", "VTSE41"] {
+            let raw = TSUNAMI.replace("<Status>通常</Status>", "<Status>訓練</Status>");
+            let (_, p) = decode_xml(product, false, &raw, "now").unwrap();
+            assert_eq!(p["isTraining"], true);
+            assert_eq!(p["isTest"], true);
+            let (_, p) = decode_xml(product, true, TSUNAMI, "now").unwrap();
+            assert_eq!(p["isTest"], true);
+            assert_eq!(
+                decode_xml(
+                    product,
+                    false,
+                    &TSUNAMI.replace("<Status>通常</Status>", "<Status>unknown</Status>"),
+                    "now"
+                ),
+                Err(DecodeError::UnsafeStatus)
+            );
+        }
+    }
+    #[test]
+    fn dedup_and_isolated_channels() {
+        let s = JmaState::new();
+        let mut info = s.channels[Channel::Information as usize].subscribe();
+        let mut tsunami = s.channels[Channel::Tsunami as usize].subscribe();
+        let mut eew = s.channels[Channel::Eew as usize].subscribe();
+        let v = frame("VXSE62", false, LPGM);
+        s.ingest(&v);
+        s.ingest(&v);
+        assert!(info.try_recv().is_ok());
+        assert!(info.try_recv().is_err());
+        assert!(tsunami.try_recv().is_err());
+        assert!(eew.try_recv().is_err());
+        s.ingest(&frame("VTSE41", false, TSUNAMI));
+        assert!(tsunami.try_recv().is_ok());
+        s.ingest(&frame("VTSE41", true, TSUNAMI));
+        assert_eq!(
+            serde_json::from_str::<Value>(&tsunami.try_recv().unwrap()).unwrap()["isTest"],
+            true
+        );
+        assert_eq!(s.health()["duplicates"], 1);
+    }
+    #[test]
+    fn compressed_and_unsupported() {
+        use std::io::Write;
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(LPGM.as_bytes()).unwrap();
+        let mut v = frame("VXSE62", false, LPGM);
+        v["encoding"] = json!("base64");
+        v["compression"] = json!("gzip");
+        v["body"] = json!(STANDARD.encode(gz.finish().unwrap()));
+        assert!(decode_frame(&v).is_ok());
+        v["head"]["type"] = json!("IXAC41");
+        v["format"] = json!("binary");
+        assert_eq!(decode_frame(&v), Err(DecodeError::Unsupported));
+        v["head"]["type"] = json!("VXSE62");
+        v["format"] = json!("xml");
+        v["head"]["test"] = Value::Null;
+        assert_eq!(decode_frame(&v), Err(DecodeError::UnsafeStatus));
+    }
+    // Synthetic EEW/advisory messages are deliberately minimal; real fixture
+    // coverage is separate. These exercise routing and non-normal flags.
+    const EEW: &str = r#"<Report xmlns="http://xml.kishou.go.jp/jmaxml1/">
+    <Control><Title>緊急地震速報（地震動予報）</Title><Status>訓練</Status></Control>
+    <Head><Title>緊急地震速報（地震動予報）</Title><EventID>test-eew</EventID><Serial>2</Serial><InfoType>発表</InfoType>
+    <Headline><Information><Item><Kind><Name>緊急地震速報（警報）</Name><Code>31</Code></Kind></Item></Information></Headline></Head>
+    <Body><Earthquake><OriginTime>2026-01-01T00:00:00+09:00</OriginTime><Hypocenter><Area><Name>試験</Name><Code>001</Code><Coordinate>+35.0+140.0-10000/</Coordinate></Area></Hypocenter><Magnitude>5.1</Magnitude></Earthquake>
+    <Intensity><Forecast><ForecastInt><From>5-</From><To>5+</To></ForecastInt><ForecastLgInt><From>1</From><To>2</To></ForecastLgInt>
+    <Pref><Area><Name>試験区域</Name><Code>123</Code><ForecastInt><From>4</From><To>5-</To></ForecastInt><ArrivalTime>2026-01-01T00:00:20+09:00</ArrivalTime></Area></Pref>
+    </Forecast></Intensity></Body></Report>"#;
+    const ADVISORY: &str = r#"<Report xmlns="http://xml.kishou.go.jp/jmaxml1/"><Control><Status>通常</Status></Control><Head><Title>南海トラフ地震臨時情報</Title><EventID>test-advisory</EventID><InfoType>発表</InfoType></Head><Body><Text>synthetic sample</Text></Body></Report>"#;
+
+    #[tokio::test]
+    async fn four_ws_routes_and_training_flags() {
+        let mut state = GatewayState::new(crate::state::RuntimeConfig::from_env());
+        let mut jma = JmaState::new();
+        Arc::get_mut(&mut jma).unwrap().access_token = Some("local-test-only".into());
+        jma.enabled.store(true, Ordering::Relaxed);
+        Arc::get_mut(&mut state).unwrap().jma = jma.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = crate::build_router(state);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let mut clients = Vec::new();
+        let routes = ["jma-eew", "jma-information", "jma-tsunami", "jma-advisory"];
+        for route in routes {
+            let url = format!("ws://{addr}/{route}");
+            let denied = tokio_tungstenite::connect_async(&url).await;
+            assert!(
+                matches!(denied,Err(tokio_tungstenite::tungstenite::Error::Http(r)) if r.status().as_u16()==401)
+            );
+            let mut request = url.into_client_request().unwrap();
+            request
+                .headers_mut()
+                .insert("Authorization", "Bearer local-test-only".parse().unwrap());
+            let (ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+            clients.push(ws);
+        }
+        jma.ingest(&frame("VXSE45", true, EEW));
+        jma.ingest(&frame("VXSE62", false, LPGM));
+        jma.ingest(&frame(
+            "VTSE41",
+            true,
+            &TSUNAMI.replace("<Status>通常</Status>", "<Status>訓練</Status>"),
+        ));
+        jma.ingest(&frame("VYSE50", false, ADVISORY));
+        for (i, client) in clients.iter_mut().enumerate() {
+            let received = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    match client.next().await.unwrap().unwrap() {
+                        UpMessage::Text(s) => break serde_json::from_str::<Value>(&s).unwrap(),
+                        UpMessage::Ping(p) => client.send(UpMessage::Pong(p)).await.unwrap(),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(received["source"], "JMA");
+            assert_eq!(
+                received["type"],
+                ["eew", "lpgm", "tsunami_forecast", "nankai_emergency"][i]
+            );
+            assert_eq!(received["isTraining"], i == 0 || i == 2);
+            assert_eq!(received["isTest"], i == 0 || i == 2);
+            assert!(received.get("body").is_none());
+            if i == 0 {
+                assert_eq!(received["data"]["isWarning"], true);
+                assert_eq!(received["data"]["predictedIntensity"]["from"], "5-");
+                assert_eq!(received["data"]["forecastAreas"][0]["code"], "123");
+            }
+        }
+        server.abort();
+    }
+    #[test]
+    fn fail_closed_auth() {
+        let mut s = JmaState::new();
+        Arc::get_mut(&mut s).unwrap().access_token = None;
+        let mut h = HeaderMap::new();
+        assert!(!s.authorized(&h));
+        Arc::get_mut(&mut s).unwrap().access_token = Some("example".into());
+        assert!(!s.authorized(&h));
+        h.insert("authorization", "Bearer wrong".parse().unwrap());
+        assert!(!s.authorized(&h));
+        h.insert("authorization", "Bearer example".parse().unwrap());
+        assert!(s.authorized(&h));
+    }
+    #[test]
+    fn public_health_redacts_counters_and_large_payload_trims_detail() {
+        let s = JmaState::new();
+        let pub_h = s.health_public();
+        assert_eq!(pub_h["source"], "JMA");
+        assert!(pub_h.get("received").is_none());
+        assert!(pub_h.get("rejected").is_none());
+
+        let huge_detail = "x".repeat(MAX_WIRE + 1024);
+        let payload = json!({
+            "type": "earthquake",
+            "source": "JMA",
+            "data": {
+                "maxIntensity": "6+",
+                "stations": [{"name": "TestStation", "intensity": "6+"}],
+                "bodyDetail": huge_detail,
+                "headDetail": {"a": 1}
+            }
+        });
+        let out = JmaState::serialize_bounded(payload).expect("should trim verbose details");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["data"]["maxIntensity"], "6+");
+        assert_eq!(parsed["data"]["stations"][0]["name"], "TestStation");
+        assert_eq!(parsed["data"]["detailTrimmed"], true);
+        assert!(parsed["data"]["bodyDetail"].is_null());
+    }
+}

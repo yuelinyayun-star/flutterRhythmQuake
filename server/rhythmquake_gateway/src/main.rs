@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod kma;
+pub mod jma;
 pub mod proxy_monitor;
 pub mod sasmex;
 pub mod state;
@@ -811,6 +812,7 @@ async fn handle_interknot_status(
             "kmaMd5": if is_admin { json!(kma_md5) } else { Value::Null },
             "kmaDiagnostics": if is_admin { kma_diag } else { Value::Null },
             "sasmexHealth": public_sasmex_health,
+            "jmaHealth": if is_admin { state.jma.health() } else { state.jma.health_public() },
             "sidesisIo": if is_admin { io_stat } else { Value::Null },
             "sasnoFirestore": if is_admin { fs_stat } else { Value::Null },
             "compareArchive": if is_admin { state.compare_archive.status() } else { Value::Null },
@@ -1101,6 +1103,11 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/kma-eew/", get(handle_kma_eew_ws))
         .route("/sasmex-eew", get(handle_sasmex_ws))
         .route("/sasmex-eew/", get(handle_sasmex_ws))
+        .route("/jma-eew", get(jma::eew_ws))
+        .route("/jma-information", get(jma::information_ws))
+        .route("/jma-tsunami", get(jma::tsunami_ws))
+        .route("/jma-advisory", get(jma::advisory_ws))
+        .route("/jma/health", get(jma::health).options(handle_cors_preflight))
         .route("/interknot", get(handle_interknot_ui))
         .route("/interknot/", get(handle_interknot_ui))
         .route("/interknot/admin", get(handle_interknot_ui))
