@@ -1721,6 +1721,7 @@
       const isAdmin = Boolean(data.isAdmin);
       const kma = data.kmaHealth || {};
       const sasmex = data.sasmexHealth || {};
+      const jma = data.jmaHealth || {};
       const fs = data.sasnoFirestore || {};
       const io = data.sidesisIo || {};
       const cap = kma.sasmexCap || {};
@@ -1879,7 +1880,150 @@
         json: latestPayloads.sasmexEew || sasmex
       });
 
-      // 2.3 Public API Proxy Gateways (Jian Auth, WAuth, etc.)
+      // 2.3 JMA EEW API (/jma-eew)
+      const jmaRawStatus = jma.status || 'disabled';
+      const jmaSt = jmaRawStatus === 'disabled' ? 'paused' : normalizeState(jmaRawStatus, true);
+      const jmaIs429 = jma.httpStatus === 429;
+      const jmaHistory = Array.isArray(jma.history) ? jma.history : [];
+      const jmaUptime = typeof jma.uptimePercent === 'number'
+        ? jma.uptimePercent
+        : computeUptimeFromHistory(jmaHistory, jmaSt === 'paused' ? 'ok' : jmaSt);
+      const jmaLat = typeof jma.latencyMs === 'number' && jma.latencyMs > 0
+        ? Math.round(jma.latencyMs)
+        : null;
+      const jmaRetryHint = formatRetryHint(jma.nextAttemptAtUtc, jma.retryDelaySeconds);
+      const jmaLatest = latestPayloads.jma || {};
+
+      apiCards.push({
+        id: 'api-jma-eew',
+        category: 'api',
+        status: jmaSt,
+        uptimeVal: jmaUptime,
+        latencyMs: jmaSt === 'ok' ? jmaLat : null,
+        sticker: jmaIs429 ? 'HTTP 429' : (jmaSt === 'ok' ? 'LIVE' : (jmaSt === 'paused' ? 'OFF' : (jmaSt === 'down' ? 'FAULT' : '波动'))),
+        heightClass: '',
+        pillLabel: jmaSt === 'ok'
+          ? 'API 网关 · 正常'
+          : (jmaSt === 'paused' ? 'API 网关 · 未启用' : (jmaIs429 ? 'API 网关 · 429 限流' : (jmaSt === 'down' ? 'API 网关 · 异常' : 'API 网关 · 波动'))),
+        bigMetric: jmaIs429
+          ? `429<small>限流</small>`
+          : (jmaSt === 'ok'
+              ? (jmaLat !== null ? `${jmaLat}<small>ms</small>` : `OK<small>在线</small>`)
+              : (jmaSt === 'paused' ? `--<small>OFF</small>` : `${jma.httpStatus || 'ERR'}<small>${jmaSt === 'down' ? '异常' : '降级'}</small>`)),
+        chips: jmaSt === 'ok'
+          ? [`${jmaUptime.toFixed(1)}% · 实时推送`, '/jma-eew']
+          : (jmaSt === 'paused' ? ['未启用'] : [`${jmaUptime.toFixed(1)}% · 重连中`, jmaRetryHint]),
+        history: jmaHistory,
+        avatarText: 'EEW',
+        author: 'wss://ws.yuelinrhythm.top/jma-eew',
+        title: '[API] JMA 紧急地震速报实时通道',
+        desc: jmaSt === 'ok'
+          ? `对外 JMA 紧急地震速报 (EEW) 实时通道运行正常，最近同步龄 ${jma.lastFrameAgeSeconds ?? '--'}s。`
+          : (jmaSt === 'paused' ? 'JMA 通道当前未启用。' : `通道连接波动，正在自动重连（${jmaRetryHint}）。`),
+        kvs: isAdmin
+          ? [
+              ['速报 WebSocket', '/jma-eew'],
+              ['健康检查', '/jma/health'],
+              ['通道状态', jmaSt.toUpperCase()],
+              ['往返延迟', `${jma.latencyMs ?? '--'} ms`],
+              ['最近同步龄', `${jma.lastFrameAgeSeconds ?? '--'} s`],
+              ['可用率', `${jmaUptime.toFixed(1)}%`],
+              ['接收 / 发布', `${jma.received ?? 0} / ${jma.published ?? 0}`]
+            ]
+          : [
+              ['速报 WebSocket', '/jma-eew'],
+              ['健康检查', '/jma/health'],
+              ['通道状态', jmaIs429 ? 'HTTP 429 限流退避' : jmaSt.toUpperCase()],
+              ['往返延迟', `${jma.latencyMs ?? '--'} ms`],
+              ['最近同步龄', `${jma.lastFrameAgeSeconds ?? '--'} s`],
+              ['可用率', `${jmaUptime.toFixed(1)}%`]
+            ],
+        jsonTabs: [
+          {
+            label: '最新 EEW 推送 (/jma-eew)',
+            data: jmaLatest.eew || {
+              info: '本次启动以来暂未收到新的 JMA EEW 速报推送',
+              endpoint: '/jma-eew'
+            }
+          },
+          { label: '通道健康状态', data: jma }
+        ],
+        json: jmaLatest.eew || jma
+      });
+
+      // 2.4 JMA Earthquake & Tsunami Information API (/jma-information, /jma-tsunami, /jma-advisory)
+      apiCards.push({
+        id: 'api-jma-information',
+        category: 'api',
+        status: jmaSt,
+        uptimeVal: jmaUptime,
+        latencyMs: jmaSt === 'ok' ? jmaLat : null,
+        sticker: jmaIs429 ? 'HTTP 429' : (jmaSt === 'ok' ? 'LIVE' : (jmaSt === 'paused' ? 'OFF' : (jmaSt === 'down' ? 'FAULT' : '波动'))),
+        heightClass: 'medium',
+        pillLabel: jmaSt === 'ok'
+          ? 'API 网关 · 正常'
+          : (jmaSt === 'paused' ? 'API 网关 · 未启用' : (jmaIs429 ? 'API 网关 · 429 限流' : (jmaSt === 'down' ? 'API 网关 · 异常' : 'API 网关 · 波动'))),
+        bigMetric: jmaIs429
+          ? `429<small>限流</small>`
+          : (jmaSt === 'ok'
+              ? (jmaLat !== null ? `${jmaLat}<small>ms</small>` : `OK<small>在线</small>`)
+              : (jmaSt === 'paused' ? `--<small>OFF</small>` : `${jma.httpStatus || 'ERR'}<small>${jmaSt === 'down' ? '异常' : '降级'}</small>`)),
+        chips: jmaSt === 'ok'
+          ? [`${jmaUptime.toFixed(1)}% · 实时推送`, '/jma-information']
+          : (jmaSt === 'paused' ? ['未启用'] : [`${jmaUptime.toFixed(1)}% · 重连中`, jmaRetryHint]),
+        history: jmaHistory,
+        avatarText: 'JMA',
+        author: 'wss://ws.yuelinrhythm.top/jma-information',
+        title: '[API] JMA 地震与海啸情报通道',
+        desc: jmaSt === 'ok'
+          ? `对外提供震源/震度/长周期 (/jma-information)、海啸 (/jma-tsunami) 与临时情报 (/jma-advisory)，最近同步龄 ${jma.lastFrameAgeSeconds ?? '--'}s。`
+          : (jmaSt === 'paused' ? 'JMA 通道当前未启用。' : `通道连接波动，正在自动重连（${jmaRetryHint}）。`),
+        kvs: isAdmin
+          ? [
+              ['地震情报 WebSocket', '/jma-information'],
+              ['海啸情报 WebSocket', '/jma-tsunami'],
+              ['特别/临时情报', '/jma-advisory'],
+              ['健康检查', '/jma/health'],
+              ['往返延迟', `${jma.latencyMs ?? '--'} ms`],
+              ['可用率', `${jmaUptime.toFixed(1)}%`],
+              ['重复 / 拒绝 / 不支持', `${jma.duplicates ?? 0} / ${jma.rejected ?? 0} / ${jma.unsupported ?? 0}`]
+            ]
+          : [
+              ['地震情报 WebSocket', '/jma-information'],
+              ['海啸情报 WebSocket', '/jma-tsunami'],
+              ['特别/临时情报', '/jma-advisory'],
+              ['健康检查', '/jma/health'],
+              ['往返延迟', `${jma.latencyMs ?? '--'} ms`],
+              ['可用率', `${jmaUptime.toFixed(1)}%`]
+            ],
+        jsonTabs: [
+          {
+            label: '最新情报 (/jma-information)',
+            data: jmaLatest.information || {
+              info: '本次启动以来暂未收到新的 JMA 地震情报推送',
+              endpoint: '/jma-information'
+            }
+          },
+          {
+            label: '最新海啸 (/jma-tsunami)',
+            data: jmaLatest.tsunami || {
+              info: '本次启动以来暂未收到新的 JMA 海啸电文推送',
+              endpoint: '/jma-tsunami'
+            }
+          },
+          {
+            label: '最新公告 (/jma-advisory)',
+            data: jmaLatest.advisory || {
+              info: '本次启动以来暂未收到新的 JMA 临时情报/公告推送',
+              endpoint: '/jma-advisory'
+            }
+          },
+          { label: '通道健康状态', data: jma }
+        ],
+        json: jmaLatest.information || jmaLatest.tsunami || jma
+      });
+
+      // 2.4 Public API Proxy Gateways (Jian Auth, WAuth, etc.)
       apiProxyNodes.forEach((n) => {
         const cfg = n.config || {};
         const st = normalizeState(n.status || (n.healthy ? 'ok' : 'down'), cfg.enabled);
@@ -2036,7 +2180,51 @@
           json: cap
         });
 
-        // 3.4 Relay Upstream Proxy Sources (P-Alert, NIED, JMA, CMA, etc.)
+        // 3.4 DM-D.S.S WebSocket v2 Upstream Source (JMA)
+        sourceCards.push({
+          id: 'source-dmdss-ws',
+          category: 'source',
+          status: jmaSt,
+          uptimeVal: jmaUptime,
+          latencyMs: jmaSt === 'ok' ? jmaLat : null,
+          sticker: jmaIs429 ? 'HTTP 429' : (jmaSt === 'ok' ? 'WSS v2' : (jmaSt === 'paused' ? 'OFF' : (jmaSt === 'down' ? 'FAULT' : '波动'))),
+          heightClass: '',
+          pillLabel: jmaSt === 'ok'
+            ? '中转数据源 · 正常'
+            : (jmaIs429 ? '中转数据源 · 429' : (jmaSt === 'paused' ? '中转数据源 · 未启用' : '中转数据源 · 异常')),
+          bigMetric: jmaIs429
+            ? `429<small>退避</small>`
+            : (jmaSt === 'ok'
+                ? (jmaLat !== null ? `${jmaLat}<small>ms</small>` : `WSS<small>在线</small>`)
+                : (jmaSt === 'paused' ? `OFF<small>关闭</small>` : `${jma.httpStatus || 'ERR'}<small>异常</small>`)),
+          chips: jmaSt === 'ok'
+            ? [`${jmaUptime.toFixed(1)}% · 单路 WS`, `收 ${jma.received ?? 0} / 发 ${jma.published ?? 0}`]
+            : (jmaSt === 'paused'
+                ? ['未启用上游']
+                : [`${jmaUptime.toFixed(1)}% · 失败 ${jma.consecutiveFailures ?? 0}`, jmaRetryHint]),
+          history: jmaHistory,
+          avatarText: 'DM',
+          author: 'https://api.dmdata.jp/v2/socket',
+          title: '[中转数据源] DM-D.S.S WebSocket v2 上游流',
+          desc: jmaSt === 'ok'
+            ? `DM-D.S.S WebSocket v2 单连接长连在线（往返延迟 ${jmaLat ?? '--'} ms，累计接收 ${jma.received ?? 0} 条、发布 ${jma.published ?? 0} 条）。`
+            : (jmaSt === 'paused'
+                ? '网关未启用 DM-D.S.S 上游连接（RQ_JMA_ENABLED=0）。'
+                : `DM-D.S.S 上游连接异常（${jmaRetryHint}）。`),
+          kvs: [
+            ['上游端点', 'https://api.dmdata.jp/v2/socket'],
+            ['连接状态', jma.connected ? '已连接 (单路 WebSocket)' : '未连接'],
+            ['订阅分类', 'telegram.earthquake · eew.forecast'],
+            ['HTTP 状态码', String(jma.httpStatus ?? '--')],
+            ['往返延迟 (RTT)', jmaLat !== null ? `${jmaLat} ms` : '--'],
+            ['接收 / 发布 / 去重', `${jma.received ?? 0} / ${jma.published ?? 0} / ${jma.duplicates ?? 0}`],
+            ['拒绝 / 不支持', `${jma.rejected ?? 0} / ${jma.unsupported ?? 0}`],
+            ['最近帧龄', jma.lastFrameAgeSeconds != null ? `${jma.lastFrameAgeSeconds} s` : '--']
+          ],
+          json: jma
+        });
+
+        // 3.5 Relay Upstream Proxy Sources (P-Alert, NIED, JMA, CMA, etc.)
         dataSourceNodes.forEach((n, idx) => {
           const cfg = n.config || {};
           const st = normalizeState(n.status || (n.healthy ? 'ok' : 'down'), cfg.enabled);

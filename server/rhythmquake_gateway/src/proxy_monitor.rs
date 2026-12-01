@@ -99,6 +99,21 @@ pub struct ProxyNodeConfig {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProxyNodeSnapshot {
+    pub healthy: bool,
+    pub status: String,
+    pub last_status_code: Option<u16>,
+    pub last_latency_ms: Option<f64>,
+    pub last_checked_utc: Option<String>,
+    pub last_error: Option<String>,
+    pub consecutive_failures: u32,
+    pub total_checks: u64,
+    pub total_success: u64,
+    pub uptime_percent: Option<f64>,
+    pub history: VecDeque<HealthSample>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProxyNodeStatus {
     pub config: ProxyNodeConfig,
     pub healthy: bool,
@@ -507,6 +522,56 @@ impl ProxyProbeMonitor {
                 tokio::time::sleep(Duration::from_secs(secs.max(10))).await;
             }
         });
+    }
+
+    pub fn export_snapshots(&self) -> std::collections::HashMap<String, ProxyNodeSnapshot> {
+        let guard = self.nodes.read().unwrap();
+        guard
+            .iter()
+            .map(|(id, n)| {
+                (
+                    id.clone(),
+                    ProxyNodeSnapshot {
+                        healthy: n.healthy,
+                        status: n.status.clone(),
+                        last_status_code: n.last_status_code,
+                        last_latency_ms: n.last_latency_ms,
+                        last_checked_utc: n.last_checked_utc.clone(),
+                        last_error: n.last_error.clone(),
+                        consecutive_failures: n.consecutive_failures,
+                        total_checks: n.total_checks,
+                        total_success: n.total_success,
+                        uptime_percent: n.uptime_percent,
+                        history: n.history.clone(),
+                    },
+                )
+            })
+            .collect()
+    }
+
+    pub fn restore_snapshots(&self, snapshots: std::collections::HashMap<String, ProxyNodeSnapshot>) {
+        let mut guard = self.nodes.write().unwrap();
+        for (id, snap) in snapshots {
+            if let Some(node) = guard.get_mut(&id) {
+                node.healthy = snap.healthy;
+                if node.config.enabled {
+                    node.status = snap.status;
+                }
+                node.last_status_code = snap.last_status_code;
+                node.last_latency_ms = snap.last_latency_ms;
+                node.last_checked_utc = snap.last_checked_utc;
+                node.last_error = snap.last_error;
+                node.consecutive_failures = snap.consecutive_failures;
+                node.total_checks = snap.total_checks;
+                node.total_success = snap.total_success;
+                let mut h = snap.history;
+                while h.len() > HEALTH_HISTORY_CAP {
+                    h.pop_front();
+                }
+                node.uptime_percent = compute_uptime_percent(&h).or(snap.uptime_percent);
+                node.history = h;
+            }
+        }
     }
 
     pub fn summary_json(&self, is_admin: bool) -> Value {

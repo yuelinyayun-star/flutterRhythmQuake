@@ -834,6 +834,7 @@ async fn handle_interknot_status(
             "kmaStation": kma_station_push,
             "kmaEew": kma_eew_push,
             "sasmexEew": sasmex_push,
+            "jma": state.jma.latest_payloads(),
         })
     };
 
@@ -1286,6 +1287,7 @@ async fn main() {
     let state = GatewayState::new(cfg);
     state.spawn_all_loops();
 
+    let state_for_shutdown = Arc::clone(&state);
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await
@@ -1295,10 +1297,31 @@ async fn main() {
         bind_addr
     );
 
+    let shutdown_signal = async move {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        #[cfg(unix)]
+        let terminate = async {
+            if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                sig.recv().await;
+            }
+        };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+        tokio::select! {
+            _ = ctrl_c => {},
+            _ = terminate => {},
+        }
+        tracing::info!("Shutdown signal received, saving probe history...");
+        state_for_shutdown.save_probe_history();
+    };
+
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(shutdown_signal)
     .await
     .expect("Server exited with error");
 }

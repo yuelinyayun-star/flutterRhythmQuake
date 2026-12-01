@@ -1,3 +1,4 @@
+use crate::proxy_monitor::{compute_uptime_percent, push_health_sample, HealthSample};
 use crate::state::GatewayState;
 use axum::{
     extract::{
@@ -388,6 +389,13 @@ struct Seen {
 }
 pub struct JmaState {
     channels: [broadcast::Sender<Arc<str>>; CHANNEL_COUNT],
+    latest_payloads: Mutex<[Option<Value>; CHANNEL_COUNT]>,
+    history: Mutex<VecDeque<HealthSample>>,
+    last_latency_ms: Mutex<Option<f64>>,
+    last_http_status: AtomicU64,
+    consecutive_failures: AtomicU64,
+    retry_delay_seconds: AtomicU64,
+    next_attempt_at_utc: Mutex<Option<String>>,
     seen: Mutex<Seen>,
     connected: AtomicBool,
     enabled: AtomicBool,
@@ -404,6 +412,13 @@ impl JmaState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             channels: std::array::from_fn(|_| broadcast::channel(CHANNEL_CAPACITY).0),
+            latest_payloads: Mutex::new([None, None, None, None]),
+            history: Mutex::new(VecDeque::new()),
+            last_latency_ms: Mutex::new(None),
+            last_http_status: AtomicU64::new(0),
+            consecutive_failures: AtomicU64::new(0),
+            retry_delay_seconds: AtomicU64::new(0),
+            next_attempt_at_utc: Mutex::new(None),
             seen: Mutex::new(Seen {
                 order: VecDeque::new(),
                 keys: HashSet::new(),
@@ -464,6 +479,9 @@ impl JmaState {
                     }
                 }
                 drop(seen);
+                if let Ok(cached_val) = serde_json::from_str::<Value>(&text) {
+                    self.latest_payloads.lock().unwrap()[channel as usize] = Some(cached_val);
+                }
                 self.published.fetch_add(1, Ordering::Relaxed);
                 let _ = self.channels[channel as usize].send(Arc::from(text));
             }
@@ -475,25 +493,109 @@ impl JmaState {
             }
         }
     }
+    fn record_sample(&self, status: &str, latency_ms: Option<f64>, code: Option<u16>, note: Option<String>) {
+        if let Some(ms) = latency_ms {
+            *self.last_latency_ms.lock().unwrap() = Some(ms);
+        }
+        let mut h = self.history.lock().unwrap();
+        push_health_sample(&mut h, status, latency_ms, code, note);
+    }
+
     pub fn health(&self) -> Value {
         let load = |x: &AtomicU64| x.load(Ordering::Relaxed);
         let enabled = self.enabled.load(Ordering::Relaxed);
         let connected = self.connected.load(Ordering::Relaxed);
         let last = load(&self.last_frame);
-        json!({"source":"JMA","status":if !enabled {"disabled"} else if connected {"ok"} else {"down"},
-            "connected":connected, "received":load(&self.received), "published":load(&self.published),
-            "duplicates":load(&self.duplicates), "rejected":load(&self.rejected), "unsupported":load(&self.unsupported),
-            "lastFrameEpochMs":if last==0 {None} else {Some(last)}})
-    }
-    pub fn health_public(&self) -> Value {
-        let enabled = self.enabled.load(Ordering::Relaxed);
-        let connected = self.connected.load(Ordering::Relaxed);
-        let last = self.last_frame.load(Ordering::Relaxed);
+        let http_code = load(&self.last_http_status);
+        let fails = load(&self.consecutive_failures);
+        let retry_delay = load(&self.retry_delay_seconds);
+        let latency_ms = *self.last_latency_ms.lock().unwrap();
+        let next_attempt = self.next_attempt_at_utc.lock().unwrap().clone();
+        let (uptime_pct, history) = {
+            let h = self.history.lock().unwrap();
+            (compute_uptime_percent(&h), h.iter().cloned().collect::<Vec<_>>())
+        };
+        let age_secs = if last == 0 {
+            None
+        } else {
+            let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+            Some(((now_ms.saturating_sub(last)) as f64 / 1000.0 * 10.0).round() / 10.0)
+        };
+        let status = if !enabled {
+            "disabled"
+        } else if connected {
+            "ok"
+        } else if fails >= 3 {
+            "down"
+        } else {
+            "degraded"
+        };
         json!({
             "source": "JMA",
-            "status": if !enabled { "disabled" } else if connected { "ok" } else { "down" },
+            "status": status,
+            "healthy": enabled && connected,
             "connected": connected,
-            "lastFrameEpochMs": if last == 0 { None } else { Some(last) }
+            "latencyMs": latency_ms,
+            "httpStatus": if http_code == 0 { None } else { Some(http_code as u16) },
+            "consecutiveFailures": fails,
+            "retryDelaySeconds": if retry_delay == 0 { None } else { Some(retry_delay) },
+            "nextAttemptAtUtc": next_attempt,
+            "uptimePercent": uptime_pct,
+            "history": history,
+            "received": load(&self.received),
+            "published": load(&self.published),
+            "duplicates": load(&self.duplicates),
+            "rejected": load(&self.rejected),
+            "unsupported": load(&self.unsupported),
+            "lastFrameEpochMs": if last == 0 { None } else { Some(last) },
+            "lastFrameAgeSeconds": age_secs,
+        })
+    }
+    pub fn export_history(&self) -> (Vec<HealthSample>, Option<f64>) {
+        let h = self.history.lock().unwrap().iter().cloned().collect();
+        let lat = *self.last_latency_ms.lock().unwrap();
+        (h, lat)
+    }
+
+    pub fn restore_history(&self, samples: Vec<HealthSample>, last_latency_ms: Option<f64>) {
+        let mut h = self.history.lock().unwrap();
+        h.clear();
+        for s in samples {
+            h.push_back(s);
+            while h.len() > 60 {
+                h.pop_front();
+            }
+        }
+        if last_latency_ms.is_some() {
+            *self.last_latency_ms.lock().unwrap() = last_latency_ms;
+        }
+    }
+
+    pub fn latest_payloads(&self) -> Value {
+        let guard = self.latest_payloads.lock().unwrap();
+        json!({
+            "eew": guard[Channel::Eew as usize],
+            "information": guard[Channel::Information as usize],
+            "tsunami": guard[Channel::Tsunami as usize],
+            "advisory": guard[Channel::Advisory as usize],
+        })
+    }
+    pub fn health_public(&self) -> Value {
+        let full = self.health();
+        json!({
+            "source": "JMA",
+            "status": full["status"],
+            "healthy": full["healthy"],
+            "connected": full["connected"],
+            "latencyMs": full["latencyMs"],
+            "httpStatus": full["httpStatus"],
+            "consecutiveFailures": full["consecutiveFailures"],
+            "retryDelaySeconds": full["retryDelaySeconds"],
+            "nextAttemptAtUtc": full["nextAttemptAtUtc"],
+            "uptimePercent": full["uptimePercent"],
+            "history": full["history"],
+            "lastFrameEpochMs": full["lastFrameEpochMs"],
+            "lastFrameAgeSeconds": full["lastFrameAgeSeconds"],
         })
     }
     fn authorized(&self, headers: &HeaderMap) -> bool {
@@ -542,9 +644,17 @@ impl JmaState {
                 this.connected.store(false, Ordering::Relaxed);
                 let mut rate_limited = false;
                 if let Err(reason) = result {
+                    let fails = this.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
                     if reason == "ticket request rate limited (429)" {
                         rate_limited = true;
                     }
+                    let code = this.last_http_status.load(Ordering::Relaxed);
+                    this.record_sample(
+                        if fails >= 3 { "down" } else { "degraded" },
+                        None,
+                        if code == 0 { None } else { Some(code as u16) },
+                        Some(reason.to_string()),
+                    );
                     tracing::warn!("JMA connection ended: {reason}");
                 }
                 if started.elapsed() >= Duration::from_secs(120) {
@@ -553,6 +663,10 @@ impl JmaState {
                 if rate_limited && delay < 60 {
                     delay = 60;
                 }
+                this.retry_delay_seconds.store(delay, Ordering::Relaxed);
+                *this.next_attempt_at_utc.lock().unwrap() = Some(
+                    (Utc::now() + chrono::Duration::seconds(delay as i64)).to_rfc3339(),
+                );
                 tokio::time::sleep(Duration::from_secs(delay)).await;
                 delay = (delay * 2).min(300);
             }
@@ -574,30 +688,33 @@ impl JmaState {
         client: &reqwest::Client,
         key: &str,
     ) -> Result<(), &'static str> {
+        let ticket_started = std::time::Instant::now();
         let resp = client.post("https://api.dmdata.jp/v2/socket").basic_auth(key, Some(""))
             .json(&json!({"classifications":["telegram.earthquake","eew.forecast"],"test":"including","appName":"RhythmQuake Gateway","formatMode":"raw"}))
             .send().await.map_err(|_| "ticket request failed")?;
+        let status_code = resp.status().as_u16();
+        self.last_http_status.store(status_code as u64, Ordering::Relaxed);
         if !resp.status().is_success() {
-            let code = resp.status().as_u16();
-            tracing::warn!("JMA ticket request rejected with HTTP {code}");
-            if code == 429 {
+            tracing::warn!("JMA ticket request rejected with HTTP {status_code}");
+            if status_code == 429 {
                 return Err("ticket request rate limited (429)");
             }
             return Err("ticket request rejected");
         }
+        let handshake_ms = (ticket_started.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
         let ticket: Value = resp.json().await.map_err(|_| "invalid ticket response")?;
         let socket_id = ticket.pointer("/socket/id").and_then(|v| {
             v.as_u64()
                 .map(|n| n.to_string())
                 .or_else(|| v.as_str().map(str::to_owned))
         });
-        let run_res = self.run_ws_session(&ticket).await;
+        let run_res = self.run_ws_session(&ticket, handshake_ms).await;
         if let Some(id) = socket_id.as_deref() {
             Self::close_upstream_socket(client, key, id).await;
         }
         run_res
     }
-    async fn run_ws_session(&self, ticket: &Value) -> Result<(), &'static str> {
+    async fn run_ws_session(&self, ticket: &Value, handshake_ms: f64) -> Result<(), &'static str> {
         let url = ticket
             .pointer("/websocket/url")
             .and_then(Value::as_str)
@@ -630,15 +747,33 @@ impl JmaState {
         .map_err(|_| "WS connect failed")?;
         let mut started = false;
         let start_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let mut probe_interval = tokio::time::interval(Duration::from_secs(30));
+        probe_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ping_sent_at: Option<std::time::Instant> = None;
         loop {
             let msg = if started {
-                tokio::time::timeout(Duration::from_secs(125), ws.next()).await
+                tokio::select! {
+                    _ = probe_interval.tick() => {
+                        ping_sent_at = Some(std::time::Instant::now());
+                        tokio::time::timeout(Duration::from_secs(5), ws.send(UpMessage::Ping(b"rq".to_vec())))
+                            .await
+                            .map_err(|_| "WS ping write timeout")?
+                            .map_err(|_| "WS ping write failed")?;
+                        continue;
+                    }
+                    res = tokio::time::timeout(Duration::from_secs(125), ws.next()) => {
+                        res.map_err(|_| "heartbeat timeout")?
+                            .ok_or("WS closed")?
+                            .map_err(|_| "WS read failed")?
+                    }
+                }
             } else {
-                tokio::time::timeout_at(start_deadline, ws.next()).await
-            }
-            .map_err(|_| "heartbeat timeout")?
-            .ok_or("WS closed")?
-            .map_err(|_| "WS read failed")?;
+                tokio::time::timeout_at(start_deadline, ws.next())
+                    .await
+                    .map_err(|_| "heartbeat timeout")?
+                    .ok_or("WS closed")?
+                    .map_err(|_| "WS read failed")?
+            };
             self.last_frame.store(
                 Utc::now().timestamp_millis().max(0) as u64,
                 Ordering::Relaxed,
@@ -650,6 +785,10 @@ impl JmaState {
                         Some("start") => {
                             started = true;
                             self.connected.store(true, Ordering::Relaxed);
+                            self.consecutive_failures.store(0, Ordering::Relaxed);
+                            self.retry_delay_seconds.store(0, Ordering::Relaxed);
+                            *self.next_attempt_at_utc.lock().unwrap() = None;
+                            self.record_sample("ok", Some(handshake_ms), Some(200), None);
                             None
                         }
                         Some("ping") => Some(UpMessage::Text(
@@ -664,6 +803,13 @@ impl JmaState {
                     }
                 }
                 UpMessage::Ping(bytes) => Some(UpMessage::Pong(bytes)),
+                UpMessage::Pong(_) => {
+                    if let Some(sent) = ping_sent_at.take() {
+                        let rtt = (sent.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+                        self.record_sample("ok", Some(rtt), Some(200), None);
+                    }
+                    None
+                }
                 UpMessage::Close(_) => return Ok(()),
                 _ => None,
             };

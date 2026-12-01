@@ -18,7 +18,7 @@ use crate::kma::{
     FrameHeader, KmaParseError, KmaServerClock, Station,
 };
 use crate::proxy_monitor::{
-    compute_uptime_percent, push_health_sample, sanitize_public_error, HealthSample,
+    compute_uptime_percent, push_health_sample, sanitize_public_error, HealthSample, ProxyNodeSnapshot,
     ProxyProbeMonitor, HEALTH_HISTORY_CAP,
 };
 use crate::sasmex::{
@@ -192,7 +192,27 @@ pub struct ClientInfo {
     pub messages_sent: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct PersistedProbeHistory {
+    #[serde(default)]
+    proxy_nodes: std::collections::HashMap<String, ProxyNodeSnapshot>,
+    #[serde(default)]
+    kma_history: Vec<HealthSample>,
+    #[serde(default)]
+    sasno_history: Vec<HealthSample>,
+    #[serde(default)]
+    sidesis_history: Vec<HealthSample>,
+    #[serde(default)]
+    cap_history: Vec<HealthSample>,
+    #[serde(default)]
+    jma_history: Vec<HealthSample>,
+    #[serde(default)]
+    jma_last_latency_ms: Option<f64>,
+    #[serde(default)]
+    client_history: Vec<ClientCountSample>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ClientCountSample {
     pub ts: String,
     pub total: usize,
@@ -1600,6 +1620,119 @@ impl GatewayState {
         self.spawn_sidesis_socketio_listener();
         self.spawn_sasmex_cap_poller();
         self.spawn_heartbeat_loop();
+        self.spawn_history_saver();
+    }
+
+    fn probe_history_path() -> Option<PathBuf> {
+        let dir = std::env::var("RQ_STATE_DIR").ok()?;
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed).join("probe_history.json"))
+        }
+    }
+
+    pub fn restore_probe_history(&self) {
+        let Some(path) = Self::probe_history_path() else {
+            return;
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(snap) = serde_json::from_str::<PersistedProbeHistory>(&raw) else {
+            tracing::warn!("Failed to parse persisted probe history at {:?}", path);
+            return;
+        };
+        self.proxy_monitor.restore_snapshots(snap.proxy_nodes);
+        {
+            let mut kma = self.kma.write().unwrap();
+            for s in snap.kma_history {
+                kma.history.push_back(s);
+                while kma.history.len() > HEALTH_HISTORY_CAP {
+                    kma.history.pop_front();
+                }
+            }
+        }
+        {
+            let mut fs = self.sasno_fs.write().unwrap();
+            for s in snap.sasno_history {
+                fs.history.push_back(s);
+                while fs.history.len() > HEALTH_HISTORY_CAP {
+                    fs.history.pop_front();
+                }
+            }
+        }
+        {
+            let mut io = self.sidesis_io.write().unwrap();
+            for s in snap.sidesis_history {
+                io.history.push_back(s);
+                while io.history.len() > HEALTH_HISTORY_CAP {
+                    io.history.pop_front();
+                }
+            }
+        }
+        {
+            let mut cap = self.sasmex_cap.write().unwrap();
+            for s in snap.cap_history {
+                cap.history.push_back(s);
+                while cap.history.len() > HEALTH_HISTORY_CAP {
+                    cap.history.pop_front();
+                }
+            }
+        }
+        self.jma.restore_history(snap.jma_history, snap.jma_last_latency_ms);
+        {
+            let mut ch = self.client_history.lock().unwrap();
+            for s in snap.client_history {
+                ch.push_back(s);
+                while ch.len() > 60 {
+                    ch.pop_front();
+                }
+            }
+        }
+        tracing::info!("Restored persisted probe history from {:?}", path);
+    }
+
+    pub fn save_probe_history(&self) {
+        let Some(path) = Self::probe_history_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let (jma_history, jma_last_latency_ms) = self.jma.export_history();
+        let snap = PersistedProbeHistory {
+            proxy_nodes: self.proxy_monitor.export_snapshots(),
+            kma_history: self.kma.read().unwrap().history.iter().cloned().collect(),
+            sasno_history: self.sasno_fs.read().unwrap().history.iter().cloned().collect(),
+            sidesis_history: self.sidesis_io.read().unwrap().history.iter().cloned().collect(),
+            cap_history: self.sasmex_cap.read().unwrap().history.iter().cloned().collect(),
+            jma_history,
+            jma_last_latency_ms,
+            client_history: self.client_history.lock().unwrap().iter().cloned().collect(),
+        };
+        if let Ok(json_bytes) = serde_json::to_vec(&snap) {
+            let tmp_path = path.with_extension("json.tmp");
+            if std::fs::write(&tmp_path, json_bytes).is_ok() {
+                let _ = std::fs::rename(&tmp_path, &path);
+            }
+        }
+    }
+
+    fn spawn_history_saver(self: &Arc<Self>) {
+        if Self::probe_history_path().is_none() {
+            return;
+        }
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(20));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                state.save_probe_history();
+            }
+        });
     }
 
     fn spawn_kma_poller(self: &Arc<Self>) {
@@ -1717,7 +1850,8 @@ impl GatewayState {
                     };
                     if entered_degraded {
                         let status_code = state.kma.read().unwrap().last_official_status;
-                        state.push_commission(
+                        state.restore_probe_history();
+        state.push_commission(
                             "KMA-STATION",
                             "WARN",
                             "[降级] KMA PEWS 连续拉帧失败",
