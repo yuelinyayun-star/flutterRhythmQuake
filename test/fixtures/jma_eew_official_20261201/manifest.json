@@ -1,0 +1,1487 @@
+{
+  "schema": 1,
+  "dmSource": "https://dmdata.jp/docs/reference/conversion/json/schema/eew-information/",
+  "jmaSource": "https://xml.kishou.go.jp/jmaxml_20261118_Samples.zip",
+  "paired": [
+    {
+      "eventId": "20230505215807",
+      "serial": 1,
+      "infoType": "発表",
+      "reportTime": "2023-05-05T21:58:12+09:00",
+      "xml": {
+        "path": "dm/20230505215718/xml/VXSE45_RJTD_20230505125812105_9654b10.xml",
+        "sha256": "4674a317db64ab736d2918c6279526cdedf1684a2cd10a91880c2ff751356ed1"
+      },
+      "reference": {
+        "path": "dm/20230505215718/json/VXSE45_RJTD_20230505125812118_e43c03a.json",
+        "sha256": "d9128f84427af3364b93d30f0fa56d3369ef5c4321ec7bfdfd93785d2680b050"
+      }
+    },
+    {
+      "eventId": "20230505215718",
+      "serial": 2,
+      "infoType": "発表",
+      "reportTime": "2023-05-05T21:58:16+09:00",
+      "xml": {
+        "path": "dm/20230505215718/xml/VXSE45_RJTD_20230505125816976_6485420.xml",
+        "sha256": "9675378fd23c61b1338df99d561d28340405b300165fdd670fe149ed9022f76f"
+      },
+      "reference": {
+        "path": "dm/20230505215718/json/VXSE45_RJTD_20230505125816990_8af34c0.json",
+        "sha256": "0845b8f5302a3ee5461e642d230f5a062656ddd0d40ad564694a9d2f3e90cfea"
+      }
+    },
+    {
+      "eventId": "20230505215718",
+      "serial": 3,
+      "infoType": "発表",
+      "reportTime": "2023-05-05T21:58:36+09:00",
+      "xml": {
+        "path": "dm/20230505215718/xml/VXSE45_RJTD_20230505125836098_0d808bb.xml",
+        "sha256": "24810626b3108bc625ec21398aeb5ff406d1f59ce328bae5d820496de0ae1ba0"
+      },
+      "reference": {
+        "path": "dm/20230505215718/json/VXSE45_RJTD_20230505125836117_66ce3cd.json",
+        "sha256": "a0336b57becd01eebddbcd79d0d26dd2a6625f3289779239a60c5949ad6b6038"
+      }
+    },
+    {
+      "eventId": "20230505215718",
+      "serial": 4,
+      "infoType": "発表",
+      "reportTime": "2023-05-05T21:58:37+09:00",
+      "xml": {
+        "path": "dm/20230505215718/xml/VXSE45_RJTD_20230505125837466_065b1ae.xml",
+        "sha256": "f657344e6425ab8718d784c27623e6c631dfab9a9f7b195146ce0feed620b2c4"
+      },
+      "reference": {
+        "path": "dm/20230505215718/json/VXSE45_RJTD_20230505125837528_38096c5.json",
+        "sha256": "6b1034559f3603a9d82e49cf33ea32dd2657f6c28ab83954f4bbfa58e33170d9"
+      }
+    },
+    {
+      "eventId": "20230505215718",
+      "serial": 5,
+      "infoType": "発表",
+      "reportTime": "2023-05-05T21:58:38+09:00",
+      "xml": {
+        "path": "dm/20230505215718/xml/VXSE45_RJTD_20230505125838480_db73979.xml",
+        "sha256": "5421d60330887b693c49e7dfcb693d1bb724d18f3b62a1e5bb56092c47b793bf"
+      },
+      "reference": {
+        "path": "dm/20230505215718/json/VXSE45_RJTD_20230505125838497_5c667f7.json",
+        "sha256": "744c9d6a476bc4cf7803f9b7d6df6c45e9ef64e6503c8a23b6a1f8c9d9e12446"
+      }
+    },
+    {
+      "eventId": "20230505215718",
+      "serial": 6,
+      "infoType": "発表",
+      "reportTime": "2023-05-05T21:58:44+09:00",
+      "xml": {
+        "path": "dm/20230505215718/xml/VXSE45_RJTD_20230505125844480_364de13.xml",
+        "sha256": "7ca3b7c5aae951f3b9118dddb6049bea40b40633e6ccbf580c06570d80da1cf8"
+      },
+      "reference": {
+        "path": "dm/20230505215718/json/VXSE45_RJTD_20230505125844495_6bbe753.json",
+        "sha256": "b4398ed0740532ec325f3651ba7c03577a7bba644156c0c6e7c03add56a5eb53"
+      }
+    },
+    {
+      "eventId": "20230505215718",
+      "serial": 7,
+      "infoType": "発表",
+      "reportTime": "2023-05-05T21:59:04+09:00",
+      "xml": {
+        "path": "dm/20230505215718/xml/VXSE45_RJTD_20230505125904124_d150e69.xml",
+        "sha256": "151ca12131415cc480c4056466bf9ac12a01fa33f300770695c762e7bbfdd8c6"
+      },
+      "reference": {
+        "path": "dm/20230505215718/json/VXSE45_RJTD_20230505125904137_ce38deb.json",
+        "sha256": "6f96020f1b7b88d726414de3e2e94b2cc4e3049d2656c16ffc45e7bfe37860b4"
+      }
+    },
+    {
+      "eventId": "20230505215718",
+      "serial": 8,
+      "infoType": "発表",
+      "reportTime": "2023-05-05T21:59:24+09:00",
+      "xml": {
+        "path": "dm/20230505215718/xml/VXSE45_RJTD_20230505125924135_81f066b.xml",
+        "sha256": "edb910140214811da282b6a37b5226f79b322268f0e831ee175d20ba3e37faab"
+      },
+      "reference": {
+        "path": "dm/20230505215718/json/VXSE45_RJTD_20230505125924149_38d02b7.json",
+        "sha256": "5bc074c647ed3933a2fd26802fff4f19256e8309af1ffa95044086c01fa6c484"
+      }
+    },
+    {
+      "eventId": "20230505215718",
+      "serial": 9,
+      "infoType": "発表",
+      "reportTime": "2023-05-05T21:59:41+09:00",
+      "xml": {
+        "path": "dm/20230505215718/xml/VXSE45_RJTD_20230505125941526_702cd33.xml",
+        "sha256": "df72a5002e8ef72b57a43e6c6dbb2d8610393ba856fd229dcbb987c6ac9c0e79"
+      },
+      "reference": {
+        "path": "dm/20230505215718/json/VXSE45_RJTD_20230505125941536_5c54990.json",
+        "sha256": "06a10919cd399b3fbae6470fbaa1ffa8200d28f90173f7be88a5579f14fa0736"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 1,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:10:32+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071032948_51f526b.xml",
+        "sha256": "c8fe5c5c718fc2699fa673306ff8562b4f1b402ef6a9fdfa787b8e069359a2ef"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071032964_4221c6f.json",
+        "sha256": "766e2e1075b86625075dcf3bccf51a13f4a6192629655e47d975115b22582944"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 2,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:10:33+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071034072_95c5697.xml",
+        "sha256": "64b47a9c41392636d336937e41aa4d0d9feac820f369c9eaff383a75a70aa399"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071034108_b5f6e3f.json",
+        "sha256": "97f3ffea1fd1f17ed3acec65cfd746dcc64564edfadd21402801d2d09191e3d1"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 3,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:10:35+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071035957_00f3af4.xml",
+        "sha256": "83e91577ed2108b8c9bb3e3f008191c16868dd73062b6722d970417b7dacf8e9"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071035990_966d861.json",
+        "sha256": "87ac5684215d1ba527c06c757262eb26ebe8717346395bb177e11b646516b182"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 4,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:10:36+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071036159_6826995.xml",
+        "sha256": "90051335c6f28c80c0a02b1069713ca2e0650c16e736e538dd1a8c8f1ea88124"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071036184_269053d.json",
+        "sha256": "4a237b186ddf53ea45cf2f9a7db4c4daa2b84495e25a53b58a38bfa8997aebb2"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 5,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:10:40+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071040390_f962b51.xml",
+        "sha256": "d1007c729f3bb620efbd38a338c182ea760bcec7581c0a5cacab2b82c3c9c5a4"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071040415_3e6523e.json",
+        "sha256": "ab4cea14f3eb086d27f9b9501c9a431b2ee74818c7228058edc8782374cf3f9f"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 6,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:10:40+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071040828_9520116.xml",
+        "sha256": "73698427768c3c756f2c8e03f811615b025042852d8abbba9d90dc2c8c15d99f"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071040844_413740f.json",
+        "sha256": "96c7c45c6f3d93145d38b26b720a2d44edf652f0dd0b3c940628354b91818b0b"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 7,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:10:41+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071041362_6213d6e.xml",
+        "sha256": "14cb20dad8c684a6b7fdc32237ba4102843db6a74bd7598a38f6ed6e58f1b875"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071041383_82cd515.json",
+        "sha256": "a3858eb426ac4e619b11bad5887fdc1fec1f63293f80ce5c01de04f478131ae6"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 8,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:10:42+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071042644_62de793.xml",
+        "sha256": "d1157821318be9fa5a2263804c63afc44f26b53f42bd9dea86aa37869c539625"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071042683_e6a88e7.json",
+        "sha256": "344f2413f83d81c5d21dbf923a3d3524e8324d156ada51ef4e625e6a5f22e5e3"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 9,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:10:44+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071044719_8a700b9.xml",
+        "sha256": "5b066d4c7c8e34ce158bf0c087259a5b6a4f7c7be3683d9f022b5f8c7819ef49"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071044742_ba15d57.json",
+        "sha256": "67fc58308a75700a6e1aa6ab3b3ba9af8969983b35a959a91364e346cc5b9550"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 10,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:10:48+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071048273_8198054.xml",
+        "sha256": "44fa6a5d67a92e9a8aac7f05e7007c4e3798d71497b31b492ec6f05efa506d37"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071048301_9a68fe4.json",
+        "sha256": "4060831d2998ed339e9f7825b6dbdea8481643fb6df7296992dd854c5bb07ab0"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 11,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:10:49+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071049805_3a2d73c.xml",
+        "sha256": "824639335c47d15cc8844349cdea9aecd593e2dc1fe41d844c887c5ef46a6861"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071049833_b8be7b2.json",
+        "sha256": "625b5c3eaf520389d02ac7e4e32e529f5ee73c137d23209ffcdeb437447ad402"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 12,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:10:50+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071050295_d3c0a02.xml",
+        "sha256": "3f27ca9e461f0507e0b01f01537db012efd7dae2f720bb13f54578883722d433"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071050317_db561f0.json",
+        "sha256": "ba7d25a7e570bdab41bda5b2e1cd3bf5fe6f6cde81864910a2d6f25dba0f134f"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 13,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:10:51+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071051779_6059221.xml",
+        "sha256": "665188b2eb9e2cffe0070c4b8f12f24dbb9eacd69c4a2cbcabafd216ec2dbffc"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071051804_98b17fb.json",
+        "sha256": "eae1b6109abbe4a9c6e002380d79ef40d70c03c9878f39b471db479bf052c7d8"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 14,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:10:59+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071059483_e0dfc9c.xml",
+        "sha256": "6efdf5429427aaf09476115b3be64b9b719ef15338479c2ae56109c535ff520f"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071059504_d2b35c3.json",
+        "sha256": "94abcc3a7864112941b3eb98d86d3e11debbee699e07bea0a6ab8673fa2e2fc8"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 15,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:11:00+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071100739_2223669.xml",
+        "sha256": "9bea00cc10d61055f95b02376737bd5ad946e534fd19c77a62386bbf7e640ec8"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071100764_bc74b4b.json",
+        "sha256": "1e6d1e0d298af88d2ec7095732cbd929f9d15608267dbb0cd4ffbc24275e6336"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 16,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:11:01+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071101440_7f9bb07.xml",
+        "sha256": "17c2e919df9738eeffd2769bb0e59e02d703d8c9008afbc7458a8c172065476d"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071101511_8022268.json",
+        "sha256": "f1f0a45519a8a0fdd4514b2c58b967ff97f326466a35cf23aa2d86eaf507e12f"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 17,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:11:09+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071110077_c478f40.xml",
+        "sha256": "87abb265beaf900a851a437c334ac87afc7cdab0b5529c6c330fa2757da819a1"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071110109_ed04efc.json",
+        "sha256": "2fa8ce805e8ca6be2197b4d6a367dd5b798d57711b42aa768df10925eac87e3f"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 18,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:11:30+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071130075_52c9b39.xml",
+        "sha256": "ac343af70c77cd4da5a3e02c3a49033eed8c104eefdc775e8e6c97676c7b1231"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071130093_8962650.json",
+        "sha256": "57c841b21f2c6771e873b7fff259a5132664086e879b9a4a713d9f5ed3cc8047"
+      }
+    },
+    {
+      "eventId": "20230513161031",
+      "serial": 19,
+      "infoType": "発表",
+      "reportTime": "2023-05-13T16:11:34+09:00",
+      "xml": {
+        "path": "dm/20230513161031/xml/VXSE45_JPOS_20230513071134375_f4a53e9.xml",
+        "sha256": "97b59a20f84fd3bd265bd999064713908c326dcfdf79dcdc37994e1a9528750c"
+      },
+      "reference": {
+        "path": "dm/20230513161031/json/VXSE45_JPOS_20230513071134396_5bdfa42.json",
+        "sha256": "7ec4c468f0e15d2506288f2556446a77c1fad42a1978e1b9cc463ab7f14d23cc"
+      }
+    },
+    {
+      "eventId": "20230906063640",
+      "serial": 1,
+      "infoType": "発表",
+      "reportTime": "2023-09-06T06:37:32+09:00",
+      "xml": {
+        "path": "dm/20230906063640/xml/VXSE45_JPOS_20230905213732961_8225189.xml",
+        "sha256": "a3a95b236818d49e0bf2678e510ce63b3731fcc255af22aff6d16f5477f2e490"
+      },
+      "reference": {
+        "path": "dm/20230906063640/json/VXSE45_JPOS_20230905213732971_ec1b63d.json",
+        "sha256": "a71db3f84e089ea6449611f857327ab6aadc62cf61a1b25379cf00cd06f49a91"
+      }
+    },
+    {
+      "eventId": "20230906063640",
+      "serial": 2,
+      "infoType": "取消",
+      "reportTime": "2023-09-06T06:37:52+09:00",
+      "xml": {
+        "path": "dm/20230906063640/xml/VXSE45_JPOS_20230905213752660_4949e2a.xml",
+        "sha256": "117a4788c893a4e0b1ead2b991c793927768dcc707304aacb68873c38fa7a8d7"
+      },
+      "reference": {
+        "path": "dm/20230906063640/json/VXSE45_JPOS_20230905213752676_98327b3.json",
+        "sha256": "8f0415ed28bd4ee3dc1fe79849e192bf9d062b74e51072cb7938f67e907376bd"
+      }
+    },
+    {
+      "eventId": "20230906063640",
+      "serial": 2,
+      "infoType": "発表",
+      "reportTime": "2023-09-06T06:37:41+09:00",
+      "xml": {
+        "path": "dm/20230906063640/xml/VXSE45_JPOS_20230905213741114_aa67eef.xml",
+        "sha256": "7317223ac7b1db75d94f2c1a6baa18e9d02ec83de999e2d8482259654293bf99"
+      },
+      "reference": {
+        "path": "dm/20230906063640/json/VXSE45_JPOS_20230905213741132_004dd10.json",
+        "sha256": "36375b661384be755d36c052d85c99666460bc7226533b2ef1bf000204aca75f"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 1,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:16+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071016067_2e3c66b.xml",
+        "sha256": "186b56f2894e98480c483c985826dcfcfc1bdcf1d1e6d7bc797ef0e7deb4881b"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071016079_0cc83ce.json",
+        "sha256": "9d1d5900ecbd3b5d5b1faa816bb755ac3804d1253b8bd36871dc5bf05290e2db"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 2,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:16+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071016670_cbd2993.xml",
+        "sha256": "19042757fe054aea14c99b5c41ad08fddf14fe8707e3191694a5989aee9d8138"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071016678_50a9e52.json",
+        "sha256": "aae7ac522dc880f305d1777178a27d8aa10375882126b64d8d8aeb3dd62ce1ea"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 3,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:16+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071017017_d47c2a1.xml",
+        "sha256": "80ad517871579c326e5f68a10d6a2781be440ede03a4e50307315366fd138190"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071017025_ce3fecb.json",
+        "sha256": "85b268bb4e041143b2db3881d0c514655559de685bebd18a69e679a4e47c8fe8"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 4,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:17+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071017532_afc2b25.xml",
+        "sha256": "0cbca273b2da740b36fe106ece065794df85dbd0e2e538f29c9c363bdc068ea8"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071017541_8e28098.json",
+        "sha256": "85325d571b97718439ad367246c98d2eb99bb79288774cc411f2033047a31eee"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 5,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:18+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071018210_360dfa3.xml",
+        "sha256": "9c94e4d753faeb9ed65a4c69b651b901169201d338a4b7961b008cf1ff6912fd"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071018220_022e2ed.json",
+        "sha256": "6bff82e38e29c8ffd697eb1d98519170e6550d36041c9ac352b1bc761a46a73f"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 6,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:18+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071018476_dbeb8e2.xml",
+        "sha256": "c7ed09dbbabc07a5290a9d04c867bbc66ec3eecaf66c9206859a046deba7be7b"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071018484_1fcdd6b.json",
+        "sha256": "484b764bf8eee2a98decb41861848a0524af97bb8a935543c1ff1d22045d8bb9"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 7,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:19+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071019710_c38319d.xml",
+        "sha256": "7ca760972e6740a3b3e2fbf1e4cdd86837d921297de599fd3fd6da7eebcc01ee"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071019720_9ee998c.json",
+        "sha256": "e412e1bc8f2531f0b4870af245cc689530d2a1686462578825ea5a5656942551"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 8,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:20+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071020119_3c0452b.xml",
+        "sha256": "f6f9f72b43b43e4fc0f6230b0d4f7ad452eaca103734266fedfa7ed400eea2b4"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071020138_412f346.json",
+        "sha256": "54f6571c7cc961480e91d2c6dd79ef98e6ed00e8cefe9065ccc0ceb7f9de34cb"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 9,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:20+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071020343_d514eac.xml",
+        "sha256": "780dc5cbd9fbc886a5165c174212273c24f3367467d245769d8bafe9e64555a8"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071020352_c2c474a.json",
+        "sha256": "f214f84ba20d95290cd0dad90d014ea34b8a4ab1c7455f93795bacf645fad10c"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 10,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:20+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071020689_3e1969c.xml",
+        "sha256": "df02e600ab1bed84766d05eaa17b0840045a27b2ae621e75a05c7bc3bd680a82"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071020697_32b0edd.json",
+        "sha256": "be75cf6f01c56a5cbe8c44424b8529bc80f1b518a43e7dec4714bd9bd987da48"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 11,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:21+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071021315_6df4d02.xml",
+        "sha256": "3955bf6e263d96566960b4cafdfd7a6c247725c8c29ff4c853f97e136d1cc1f5"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071021331_58ecf8d.json",
+        "sha256": "0165594fe463281a951d66315c93bd579771dc478fbada3f10f9020920a7410c"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 12,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:22+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071022683_0c37106.xml",
+        "sha256": "269b256316a404756eb7e56cb709057268486d9b921f4b7f581e1798185e62eb"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071022720_0cc93ff.json",
+        "sha256": "5fbbf9f28d69133958982b6552f28062f92ed25c68e905533f9bb22be7be238b"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 13,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:23+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071023633_7eb3ab8.xml",
+        "sha256": "3c5b2d1127674b6d59cecfd82c5bcd87513baa578a9fbef93f6cd0ee88026d67"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071023643_9f71fde.json",
+        "sha256": "32d3e8f7082e4aa4b58859e1a16d3c6e28e1e6bdda3a2027a27d9a695297c198"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 14,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:24+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071024242_b6de3f8.xml",
+        "sha256": "447389f32449e12d61fe4f865b1f0e74a16910c38a889b2d2b9db5f608a199a3"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071024251_a10cf0d.json",
+        "sha256": "cb4234537baa29c0902b599da4b914dc7435261f56dbe2e2f5d3d8acc4166351"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 15,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:30+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071030126_be34f7a.xml",
+        "sha256": "0bbcf281ab39c4752f18b3fa6143483e1f261bf269627da5ea06f81cd2a87065"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071030136_8367ccc.json",
+        "sha256": "61ac697ffd586da08e0f25993bffc4cd884a9e46bb4d583f95e49b7914d3d0c0"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 16,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:31+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071031121_252df8c.xml",
+        "sha256": "d58e8b2feeae1712b0edcc791fa54039bf1c0e0e46845bddcde82d512dacaf6e"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071031127_9a07835.json",
+        "sha256": "76534af848f4b4a7c22ee291ec3641924e87d010410229bf93e894d7a152293b"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 17,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:31+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071031342_0c1bf18.xml",
+        "sha256": "17e5ba625f4abf1afb49545b2b85fdaf66c4a0cf81eb198568ad1d087eacc5f4"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071031351_249a4d4.json",
+        "sha256": "bf87b1cde875d7f5c1825b1b2afe1c7b9ef3be822e13dce82f9b1feeb89b16b9"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 18,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:34+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071034257_a0aa242.xml",
+        "sha256": "9b1a33e0649f10610f5d5776e1b8163d13e819705c776fcc2dc417d9e21e03c8"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071034267_3edc2ba.json",
+        "sha256": "55de3f8696b95778da91fb393b9c99a553c24be02cac560e0c671c92fa2b96e8"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 19,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:40+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071040353_a87ff13.xml",
+        "sha256": "08496ff500040184c6862c3533d8b1c42a0b6d5ef0f03840f8782f4ced21daeb"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071040360_d309da5.json",
+        "sha256": "f7f8838b7d82f66bebfd8059ab73ef51d5d2fe51fcdb6add289b7228a2b4b193"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 20,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:43+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071043228_c1d2523.xml",
+        "sha256": "19bcee0a1efe12fb71a97ebbd34d1dcc411b0d170919044571ebe616f3f558ae"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071043251_67ff803.json",
+        "sha256": "72ce5defac21fe19beef6714dbe79d557d18ffa8df8d8391c2a015f6cfb93d37"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 21,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:44+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071044661_6555156.xml",
+        "sha256": "9c7e0b2166ff1eef4b5e7866e66ed627647d01fe446037db852e7615677a1287"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071044668_8f69b16.json",
+        "sha256": "33c570e1e36a5bc5b8d49f90ca07cff425120061289e844fd410490be20a14f6"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 22,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:46+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071046120_39619c4.xml",
+        "sha256": "e04d1f8544161e46889dbb2f5a4650cd05da401d2366b50cdf4c779f2d5d5d46"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071046129_9cab67e.json",
+        "sha256": "21ace56a672ae6218bb90244568ec5b7a59b8771007991f2ed6fa4a089e4ea7b"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 23,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:47+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071047623_b192a84.xml",
+        "sha256": "7f058966bd0c531a4dcc3df1ce15b8e07b6ead18b9873d21c800d216c2fc7640"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071047629_f164d61.json",
+        "sha256": "af43dbc5b3d4dc4d3baf103ff72d65adac1e4bd1f0e0d15187658ecbe501f6c4"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 24,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:49+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071049113_8e455e6.xml",
+        "sha256": "91d92a2a4e8cf73755cc9e570d22881300bb47feece89b5bc951d648b12b4fd3"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071049120_ea78bd4.json",
+        "sha256": "2ddaad39c63f7467ba756fafcbdbd16fd87cd33078077c073cbb2f68c8763e9e"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 25,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:50+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071050100_bc45449.xml",
+        "sha256": "ae8d4bc8ecc28cb5a0325bb9e5de8cb12128521a0377148d5c88b613a1b60b03"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071050107_ded5ebd.json",
+        "sha256": "1199d84a28fe9f1a7aa5c9f93167c6b0145e94b4e7bf6884b92cc708da1287e8"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 26,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:50+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071050165_91e1be5.xml",
+        "sha256": "41cdc8ef2f4fcb9c44dbaa3f6f38afbb983e38c124255acb8ee444f5f2624129"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071050172_c6cbb26.json",
+        "sha256": "18cc996775e8d62d6643112453bd28b006cde27b8149d2d9f031538a43919d88"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 27,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:50+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071050691_6879256.xml",
+        "sha256": "b4d834accb3048c534b337594f2713c9cfb3fe5d5c0dc6c7872039af5d5d88e4"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071050708_09ef77e.json",
+        "sha256": "263b6e2942e10886c496fd27c8b50652c1a47b71795595a5f3896ee217147285"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 28,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:53+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071053772_3508be2.xml",
+        "sha256": "da84b94d4bb03c02d920225ca8e35f6ca9d98479d73b42fe07b1b39cb03f4a6e"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071053789_9417048.json",
+        "sha256": "06123d53658d9bca9bf4acd14de8b517f3979ad8c2360b7c95618eb5fe28edaf"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 29,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:10:54+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071054127_9e144d5.xml",
+        "sha256": "a42398202248d2becae1db1cbdea61a744e58aa4910921ece436c259bcf4c310"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071054145_0d37290.json",
+        "sha256": "dd09eff50c31aac9e92a8940da4af153f77baf5f9e2eacef6bf06f9c09274973"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 30,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:11:07+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071107142_21a05b7.xml",
+        "sha256": "a7d1cdbe3589a9381bd67617ceba80c64068cce365264d8081b5ca82e51330d6"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071107166_b0a7303.json",
+        "sha256": "0bceaaac1e7f43a91c98d728ef7de0ba4171fbfbd8ab75cae8c211e2a9768dab"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 31,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:11:13+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071113150_0858884.xml",
+        "sha256": "8825a710ebcc5429978f319cd2e8a78c98c75799c87ce4b9d7cb5632700f678a"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071113166_643727d.json",
+        "sha256": "f59e3f99f34dd4c407ffea7ec46bf49c3db4c3c3718b5a9c545825ae8cc4863f"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 32,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:11:20+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071120666_487694c.xml",
+        "sha256": "5c36fc570a1f982bbfbc1507348a5f9ba431c4d890f6033da5e1d03d27e84bf8"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071120690_971317d.json",
+        "sha256": "e1eda67f8a1fe301b39908ca9b8450d552c39b1940ada44f40ac8d7c0f9d372c"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 33,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:11:23+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071123673_8eba2c9.xml",
+        "sha256": "d982132539a716807198ccccb04bb6dbb82077437b89d9bd4f99690ba1bcc656"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071123687_dfe2252.json",
+        "sha256": "d33f66e2c5ef27a418d24b1c350913398790c8140659d21887d7b06f021e143c"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 34,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:11:38+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071138186_b78db5d.xml",
+        "sha256": "2d23b4652368e44759e0673a055acad340bea8ea8b3a80cb4aeb897110eebb23"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071138198_c94a2e3.json",
+        "sha256": "a43794aaf5b93e29127587337d9d8af98b180ae950d7142cb8f89ab50f523fbf"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 35,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:11:43+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071143182_ac25011.xml",
+        "sha256": "e4f40d44f8aff171195dbfae05ee19de54d31c6fb4ce2120a811b8b71f2f0816"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071143196_02ea1cd.json",
+        "sha256": "0e556dff6c96aff70713cb15d4ab61eb0a1f29655cc93299f1495deacefae746"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 36,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:11:52+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071152863_62b3260.xml",
+        "sha256": "b5b9f656be7adb77d5690b88ffd16af388cf50b64cf834f88cdcf1d98268aa7f"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071152877_d4bed54.json",
+        "sha256": "161379bbde942e19b3368c999eb8f5fbb63ca4b2a280a9d9298d621970cfdd61"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 37,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:12:00+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071200174_931cc7b.xml",
+        "sha256": "9bdbb407b2d8c6b119424c7e23b63ad48b8a550c071f99071953bd2513136398"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071200222_aa8a5b2.json",
+        "sha256": "57753df845911186adaf0e19ca8749feac6c777a5ba81d147a1ed329739758f1"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 38,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:12:01+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071201734_902ec93.xml",
+        "sha256": "9ad23b225858a647e361ae52f3856899d46e77fe8e5573f526f75f783ab36466"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071201753_72c5d20.json",
+        "sha256": "78625be0e69c5843fe1a1d865765b94955133b30c161ea41f45f5d03e5bfe97f"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 39,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:12:17+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071217696_9dabd02.xml",
+        "sha256": "6eb722811afabfaa1671d5665b7cc4c93dab04fb57e7e37ed2683c63f25a226c"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071217711_c3825b5.json",
+        "sha256": "1008d08ee4f043e3cba1b6277ae0c7cd7c588ec7b7e4113f05eb778922c57daf"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 40,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:12:31+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071231674_0443963.xml",
+        "sha256": "83fe6728a3b9b096b1877a0c3cf55e326ec2f86316c2943a0489c4d5d89548e6"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071231682_1d902e0.json",
+        "sha256": "ac0b1f05788fd8ce80605bb3949861f60befca5eed0a117cf9b8241c23f0cd3f"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 41,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:12:51+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071251155_d3d8a4e.xml",
+        "sha256": "e272a38909dcd504de173685360591340ff838e6c9364a3dfe712663ddaa0951"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071251169_2a7439f.json",
+        "sha256": "8068b3a50cde299bfab90927acf28bafebb8102f687b103a0109b0926f17814d"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 42,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:13:11+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071311176_d4502c7.xml",
+        "sha256": "b1b35ea0fe672a88c42b233ec03472e7e7af8d0bcc2af13314890d0d51ca190b"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071311185_dc831de.json",
+        "sha256": "03893bae582a4fdf9a9708055a7fa50e5aa3f9654955744c77a2570424e93636"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 43,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:13:31+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071331112_1020632.xml",
+        "sha256": "7fe0ac9a817061ec61504894adaef706208793ec65ba1ea318d287e17c4bd1f2"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071331136_e506f94.json",
+        "sha256": "970e9cb44c41068758c2d8f2775b66e5debc3e2d5c3f938293a981a1e3fdfb21"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 44,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:13:51+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071351105_cf1e861.xml",
+        "sha256": "5626d598251813bec9a963253be7060678384b7096bd17ea6d4a145ed4cc2370"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071351119_4f13163.json",
+        "sha256": "bee1ff3aae9fc84ebc2b54d0ba067ed48f113245dde5e4fedc644c2ab15883e0"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 45,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:14:11+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071411151_0e53e23.xml",
+        "sha256": "a6e8cf3193e7046081596865f8fe05658168ef42788303e95f884ffb753680db"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071411161_1e3cf3c.json",
+        "sha256": "cf3bcf93aa3be26a3fe5378609d65da0367d3fb64797083e41b3cfee12a2413c"
+      }
+    },
+    {
+      "eventId": "20240101161010",
+      "serial": 46,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:14:18+09:00",
+      "xml": {
+        "path": "dm/20240101161010/xml/VXSE45_RJTD_20240101071418538_2217957.xml",
+        "sha256": "a816776a55655fc045e732c01a8f88e699654199490b7b3574c5916b78903748"
+      },
+      "reference": {
+        "path": "dm/20240101161010/json/VXSE45_RJTD_20240101071418555_91b6ff0.json",
+        "sha256": "1582ca8a838bcf5acfbb40d3ab3cf7e60190017a6e879983083144db95b5312a"
+      }
+    },
+    {
+      "eventId": "20240101161133",
+      "serial": 1,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:11:37+09:00",
+      "xml": {
+        "path": "dm/20240101161133/xml/VXSE45_RJTD_20240101071138042_c101036.xml",
+        "sha256": "263d3b868e3e38e1fb9f097c74e809b49ee17496ef0380ff4225806894b4d693"
+      },
+      "reference": {
+        "path": "dm/20240101161133/json/VXSE45_RJTD_20240101071138050_7afea45.json",
+        "sha256": "5a7dee6dc263f3aa4d5499a04e1a1bb1b5ee5d59471084bfaa4f49217f654bf5"
+      }
+    },
+    {
+      "eventId": "20240101161133",
+      "serial": 2,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:11:38+09:00",
+      "xml": {
+        "path": "dm/20240101161133/xml/VXSE45_RJTD_20240101071138713_a5557d7.xml",
+        "sha256": "40243fad6c550f634a8288c7476aa3bf0893aeaeddef02630179d54156ff5d1a"
+      },
+      "reference": {
+        "path": "dm/20240101161133/json/VXSE45_RJTD_20240101071138722_c703177.json",
+        "sha256": "f79e0f1740c4efe82c80c82a219610328f9e69691ad38d8535d300773b1b38e7"
+      }
+    },
+    {
+      "eventId": "20240101161133",
+      "serial": 3,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:11:39+09:00",
+      "xml": {
+        "path": "dm/20240101161133/xml/VXSE45_RJTD_20240101071139765_5873419.xml",
+        "sha256": "b03e407f49f0ca533bd783c1e7183e9a4fe327e752fdc77be36ab37a06bdd844"
+      },
+      "reference": {
+        "path": "dm/20240101161133/json/VXSE45_RJTD_20240101071139772_8d97563.json",
+        "sha256": "80ec67b2b5dd965bfca4d194cf405750451eddc583130b9e0449d783f72e9512"
+      }
+    },
+    {
+      "eventId": "20240101161133",
+      "serial": 4,
+      "infoType": "取消",
+      "reportTime": "2024-01-01T16:11:46+09:00",
+      "xml": {
+        "path": "dm/20240101161133/xml/VXSE45_RJTD_20240101071146049_05be654.xml",
+        "sha256": "a361439282f03c376bc132021e8dbee7d2324f61b63e92abc916571cc2e205f6"
+      },
+      "reference": {
+        "path": "dm/20240101161133/json/VXSE45_RJTD_20240101071146059_8fc3eda.json",
+        "sha256": "b32295b2a26810301c7666fe5d2d3072c9240b7c4922efefd739284bbb08388a"
+      }
+    },
+    {
+      "eventId": "20240101161133",
+      "serial": 4,
+      "infoType": "発表",
+      "reportTime": "2024-01-01T16:11:43+09:00",
+      "xml": {
+        "path": "dm/20240101161133/xml/VXSE45_RJTD_20240101071143585_a9a7dc8.xml",
+        "sha256": "91cd6c401bec42be8d202224869a4317b89d6728a8f13fc358640c9e0efceb66"
+      },
+      "reference": {
+        "path": "dm/20240101161133/json/VXSE45_RJTD_20240101071143592_b64743b.json",
+        "sha256": "3e23244f8b53dbc78a90a8425f7f2861590e3f50a115d78d5ac38a08ffd7a725"
+      }
+    }
+  ],
+  "jma": [
+    {
+      "eventId": "20240417231454",
+      "serial": 1,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:14:57+09:00",
+      "xml": {
+        "path": "jma/77_01_01_240613_VXSE45.xml",
+        "sha256": "05aabbf0667f30f4248b464207d7335afda83c69d22a7cd1a300fec847074575"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 2,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:14:58+09:00",
+      "xml": {
+        "path": "jma/77_01_02_240613_VXSE45.xml",
+        "sha256": "074152bb47c40c735d288062f4fe7336b874103b2969f6c208fad7dd297fa2ef"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 3,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:14:59+09:00",
+      "xml": {
+        "path": "jma/77_01_03_240613_VXSE45.xml",
+        "sha256": "f50d96976f3de0f0976b4746bec9d6946728f4accad6892b166fadefb4d43b4b"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 4,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:14:59+09:00",
+      "xml": {
+        "path": "jma/77_01_04_240613_VXSE45.xml",
+        "sha256": "793691cd6918efc1fb9060fd7b24ed2594cfcfdcceb3996845ed7ecf50d99e2f"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 5,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:14:59+09:00",
+      "xml": {
+        "path": "jma/77_01_05_240613_VXSE45.xml",
+        "sha256": "58e68bd5ff8e282d81f3a56ac9cf5b9cc18af62b6d2d9408a45821ec37322d91"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 6,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:01+09:00",
+      "xml": {
+        "path": "jma/77_01_06_240613_VXSE45.xml",
+        "sha256": "aa58f0a43ae859d27445d2d6d6c637ab049d84debdb69cc797acdc05f5f538cb"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 7,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:01+09:00",
+      "xml": {
+        "path": "jma/77_01_07_240613_VXSE45.xml",
+        "sha256": "d09cd066d4972f0be8eec4df3bf576d79918651e3d5900fb4a1df4d7b1e384e9"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 8,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:02+09:00",
+      "xml": {
+        "path": "jma/77_01_08_240613_VXSE45.xml",
+        "sha256": "af7ded82974e8f98e1bb5088476476501c6ff55751030a41e5b3fd44a5e47ea5"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 9,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:02+09:00",
+      "xml": {
+        "path": "jma/77_01_09_240613_VXSE45.xml",
+        "sha256": "eb1998d1d1b113024f24e0c191157684c6d6fe37651ca8dff07052c2e9023047"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 10,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:03+09:00",
+      "xml": {
+        "path": "jma/77_01_10_240613_VXSE45.xml",
+        "sha256": "000697343badc0cbb7c84139cb5701b6e10163e9d991d02ad75fe65c952203f4"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 11,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:03+09:00",
+      "xml": {
+        "path": "jma/77_01_11_240613_VXSE45.xml",
+        "sha256": "245a3148f09e69435ff54777c11965e1b8cc5c491e950d9c99776530a9307409"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 12,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:04+09:00",
+      "xml": {
+        "path": "jma/77_01_12_240613_VXSE45.xml",
+        "sha256": "3b29fbcf1a46258b7eac0033ec4e37be833de4e0fb7ce5c5d5b0880acfd25f8e"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 13,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:04+09:00",
+      "xml": {
+        "path": "jma/77_01_13_240613_VXSE45.xml",
+        "sha256": "a5adf6dcdaf53333d76a4740004247eb738ac713eaa2405461dbd93b8e28908e"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 14,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:05+09:00",
+      "xml": {
+        "path": "jma/77_01_14_240613_VXSE45.xml",
+        "sha256": "f93a8177edde2f17c581015d2b7a6027409082b8a5c690a246f7790cef4457a4"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 15,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:07+09:00",
+      "xml": {
+        "path": "jma/77_01_15_240613_VXSE45.xml",
+        "sha256": "cd94681db68a270245c65b1be13d2b69e88a6524c7f58345b9dff98961192495"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 16,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:09+09:00",
+      "xml": {
+        "path": "jma/77_01_16_240613_VXSE45.xml",
+        "sha256": "bee4cb07efbf227648a01e3a34cb090ff6155b245a351c43867f8dbd76de425e"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 17,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:10+09:00",
+      "xml": {
+        "path": "jma/77_01_17_240613_VXSE45.xml",
+        "sha256": "3b61dc57f39b2c1f2d21cf5c2dded875d123bf5b9d645f725aab1d561e2ead04"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 18,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:11+09:00",
+      "xml": {
+        "path": "jma/77_01_18_240613_VXSE45.xml",
+        "sha256": "da70338665e0fb5694772155f36bae8b0023cde8857221d4868096575d9785c0"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 19,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:13+09:00",
+      "xml": {
+        "path": "jma/77_01_19_240613_VXSE45.xml",
+        "sha256": "6e6430cb70f5c48ad22fa93034962200c303a10b0b55a32204841437f13093cc"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 20,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:24+09:00",
+      "xml": {
+        "path": "jma/77_01_20_240613_VXSE45.xml",
+        "sha256": "12cbad74f0f21f27fd3d2324a837f88c340c92189d5f6f36da22ef661ffdc0a8"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 21,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:24+09:00",
+      "xml": {
+        "path": "jma/77_01_21_240613_VXSE45.xml",
+        "sha256": "a59785b0ae25728c3111cd020807f0d37947c3ae834d43ba0c5a855bf0e9b78e"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 22,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:25+09:00",
+      "xml": {
+        "path": "jma/77_01_22_240613_VXSE45.xml",
+        "sha256": "cad1c62cde057e424a96911f8e26aea4f0dd843cddf84ecf04d4a9f0e75195b1"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 23,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:25+09:00",
+      "xml": {
+        "path": "jma/77_01_23_240613_VXSE45.xml",
+        "sha256": "1d8c73148c94bd4a248c7ca65d7b3ae24d41ff1f09c8b4dc6aeaa893adcf3798"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 24,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:36+09:00",
+      "xml": {
+        "path": "jma/77_01_24_240613_VXSE45.xml",
+        "sha256": "385c16f63537eae6adc716c0dc77dfcad287b6495bb6a383b27be354f8af16b7"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 25,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:36+09:00",
+      "xml": {
+        "path": "jma/77_01_25_240613_VXSE45.xml",
+        "sha256": "394e553beee16a84a9d9ae37a8445456f02115b1b4baabe52032c3bfb2379b3a"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 26,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:38+09:00",
+      "xml": {
+        "path": "jma/77_01_26_240613_VXSE45.xml",
+        "sha256": "4ee6ba42d8e8b45891b1930cff5f6eab08a181632f31192f3466029f4cfa8001"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 27,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:38+09:00",
+      "xml": {
+        "path": "jma/77_01_27_240613_VXSE45.xml",
+        "sha256": "df243aa44612a914011f01cd27e77866fd8396b1a2fc9a904bfe38d4f0df7f86"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 28,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:39+09:00",
+      "xml": {
+        "path": "jma/77_01_28_240613_VXSE45.xml",
+        "sha256": "442e9b30c2cc2c6441977ee8a4f361f7c43c52a7b297d47862a4886d0befa03d"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 29,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:15:58+09:00",
+      "xml": {
+        "path": "jma/77_01_29_240613_VXSE45.xml",
+        "sha256": "8327f0b5e3cd745b85c34591de4392975cea1645a9a3dcf28c5d069013c57039"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 30,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:16:18+09:00",
+      "xml": {
+        "path": "jma/77_01_30_240613_VXSE45.xml",
+        "sha256": "e55cc819b978e3a363f78e59d33de3bfb6342ab1b8e98c1835dddac31c68c3f9"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 31,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:16:38+09:00",
+      "xml": {
+        "path": "jma/77_01_31_240613_VXSE45.xml",
+        "sha256": "0ea0247b51e8362f5a679ed1d1bb188dfac6da8acd7c63df7c666b50a44e0521"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 32,
+      "infoType": "発表",
+      "reportTime": "2024-04-17T23:16:58+09:00",
+      "xml": {
+        "path": "jma/77_01_32_240613_VXSE45.xml",
+        "sha256": "8405710f7e72e205808014644472d1c0ec630aab934e9e5225e2d0dae7f5e0ee"
+      }
+    },
+    {
+      "eventId": "20240417231454",
+      "serial": 32,
+      "infoType": "取消",
+      "reportTime": "2024-04-17T23:17:00+09:00",
+      "xml": {
+        "path": "jma/77_01_33_240613_VXSE45.xml",
+        "sha256": "9435c51f12b016c07bd0482033f3cdbc7fdf11250d8789f1db7423758a11d62b"
+      }
+    }
+  ]
+}

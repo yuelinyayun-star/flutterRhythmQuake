@@ -174,3 +174,9 @@ curl -s http://127.0.0.1:8765/sasmex/health | python3 -m json.tool
    - **KMA 预警 WebSocket**：`wss://ws.yuelinrhythm.top/kma-eew`
    - **SASMEX 预警 WebSocket**：`wss://ws.yuelinrhythm.top/sasmex-eew`
    - **健康检查接口**：`https://ws.yuelinrhythm.top/health` 与 `https://ws.yuelinrhythm.top/sasmex/health`
+
+## 六、JMA 完整回归与手动发布
+从仓库根目录运行 `python server/rhythmquake_gateway/ops/fetch_jma_eew_official_fixtures.py`，
+然后在网关目录运行 `cargo test --locked --release -- --include-ignored --nocapture`。
+官方历史样本通过固定清单下载并核对 SHA-256，本地缓存不提交 GitHub。缺少样本时全量发布测试必须失败而不是跳过。
+GitHub Actions 的 **Deploy RhythmQuake Rust gateway** 是 main 分支手动触发流程；沿用已配置 SSH 密码 secret、固定服务器指纹，由生产机执行上述测试和编译。它保持现有服务环境和鉴权配置，备份二进制并在本机启动/健康/鉴权校验失败时回滚。不要将历史电文送入线上实时流。

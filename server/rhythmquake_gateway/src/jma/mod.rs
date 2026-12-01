@@ -136,7 +136,7 @@ fn structured(n: Node<'_, '_>, depth: usize) -> Result<Value, DecodeError> {
 }
 
 fn coordinate(s: &str) -> Option<(f64, f64, Option<f64>)> {
-    let s = s.strip_suffix('/')?;
+    let s = s.strip_suffix('/').unwrap_or(s);
     if !s.starts_with(['+', '-']) {
         return None;
     }
@@ -160,8 +160,150 @@ fn coordinate(s: &str) -> Option<(f64, f64, Option<f64>)> {
     Some((lat, lon, depth))
 }
 
+fn valid_intensity(s: &str) -> bool {
+    matches!(
+        s,
+        "0" | "1" | "2" | "3" | "4" | "5-" | "5+" | "6-" | "6+" | "7"
+    )
+}
+fn display_intensity<'a, 'i>(n: Option<Node<'a, 'i>>) -> Option<&'a str> {
+    let n = n?;
+    field(n, "To")
+        .filter(|s| valid_intensity(s))
+        .or_else(|| field(n, "From").filter(|s| valid_intensity(s)))
+}
+fn display_lg(n: Option<Node<'_, '_>>) -> Option<u8> {
+    let n = n?;
+    let parse = |s: Option<&str>| s.and_then(|v| v.parse::<u8>().ok()).filter(|v| *v <= 4);
+    parse(field(n, "To")).or_else(|| parse(field(n, "From")))
+}
+fn forecast_kind(code: Option<&str>) -> (Option<bool>, Option<bool>) {
+    // JMA EarthquakeForecast code table, distinct from headline code 31.
+    match code {
+        Some("00" | "01") => (Some(false), Some(false)),
+        Some("09") => (Some(false), Some(true)),
+        Some("10" | "11") => (Some(true), Some(false)),
+        Some("19") => (Some(true), Some(true)),
+        _ => (None, None),
+    }
+}
+fn comment_codes<'a, 'i>(n: Option<Node<'a, 'i>>) -> Vec<&'a str> {
+    n.and_then(|x| field(x, "Code"))
+        .unwrap_or("")
+        .split_whitespace()
+        .collect()
+}
+fn comment_group(n: Option<Node<'_, '_>>) -> Value {
+    n.map(|x| json!({"text":field(x,"Text"),"codes":comment_codes(Some(x))}))
+        .unwrap_or(Value::Null)
+}
+fn comments(body: Node<'_, '_>) -> Value {
+    let Some(n) = child(body, "Comments") else {
+        return Value::Null;
+    };
+    json!({"forecast":comment_group(child(n,"ForecastComment")),
+        "warning":comment_group(child(n,"WarningComment")),
+        "variable":comment_group(child(n,"VarComment")),
+        "freeForm":field(n,"FreeFormComment"),
+        "uri":field(n,"URI")})
+}
+fn tsunami_comment_status(body: Node<'_, '_>) -> (Option<&'static str>, Option<&'static str>) {
+    let Some(c) = child(body, "Comments") else {
+        return (None, None);
+    };
+    let codes: Vec<_> = ["ForecastComment", "WarningComment"]
+        .iter()
+        .flat_map(|k| comment_codes(child(c, k)))
+        .collect();
+    // Fixed-comment codes from JMA AdditionalCommentEarthquake table.
+    // Unknown or absent is not equivalent to no tsunami. Warning takes priority.
+    let has = |code: &str| codes.contains(&code);
+    let domestic = if has("0211") {
+        Some("Warning")
+    } else if has("0229") {
+        Some("Checking")
+    } else if has("0216") {
+        Some("Possible")
+    } else if has("0212") || has("0213") || has("0214") {
+        Some("NonEffective")
+    } else if has("0215") || has("0230") {
+        Some("None")
+    } else {
+        None
+    };
+    let foreign = if has("0221") {
+        Some("WarningPacificWide")
+    } else if has("0224") {
+        Some("WarningIndianWide")
+    } else if has("0222") {
+        Some("WarningPacific")
+    } else if has("0223") {
+        Some("WarningNorthwestPacific")
+    } else if has("0225") {
+        Some("WarningIndian")
+    } else if has("0226") {
+        Some("WarningNearby")
+    } else if has("0227") {
+        Some("NonEffectiveNearby")
+    } else if has("0228") {
+        Some("Potential")
+    } else {
+        None
+    };
+    (domestic, foreign)
+}
+fn accuracy(eq: Option<Node<'_, '_>>) -> Value {
+    let Some(n) = eq
+        .and_then(|n| child(n, "Hypocenter"))
+        .and_then(|n| child(n, "Accuracy"))
+    else {
+        return Value::Null;
+    };
+    let epi = child(n, "Epicenter");
+    json!({"epicenterRank":epi.and_then(|x|x.attribute("rank")),
+        "hypocenterRank":epi.and_then(|x|x.attribute("rank2")),
+        "depthRank":child(n,"Depth").and_then(|x|x.attribute("rank")),
+        "magnitudeRank":child(n,"MagnitudeCalculation").and_then(|x|x.attribute("rank")),
+        "magnitudeStationCountCode":field(n,"NumberOfMagnitudeCalculation")})
+}
+fn headline_warning_areas(head: Node<'_, '_>) -> Vec<Value> {
+    let Some(h) = child(head, "Headline") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for info in h
+        .children()
+        .filter(|x| x.is_element() && x.tag_name().name() == "Information")
+    {
+        for item in info
+            .children()
+            .filter(|x| x.is_element() && x.tag_name().name() == "Item")
+        {
+            let kind = child(item, "Kind");
+            if kind.and_then(|x| field(x, "Code")) != Some("31") {
+                continue;
+            }
+            for group in item
+                .children()
+                .filter(|x| x.is_element() && x.tag_name().name() == "Areas")
+            {
+                for a in group
+                    .children()
+                    .filter(|x| x.is_element() && x.tag_name().name() == "Area")
+                {
+                    out.push(json!({"code":field(a,"Code"),"name":field(a,"Name"),
+                        "codeType":group.attribute("codeType"),"informationType":info.attribute("type"),
+                        "kind":kind_data(kind),"lastKind":kind_data(child(item,"LastKind"))}));
+                }
+            }
+        }
+    }
+    out
+}
 fn hypocenter(eq: Node<'_, '_>) -> Value {
     let area = child(eq, "Hypocenter").and_then(|n| child(n, "Area"));
+    let coord_node = area.and_then(|n| child(n, "Coordinate"));
+    let mag_node = child(eq, "Magnitude");
     let coords = area
         .and_then(|n| child(n, "Coordinate"))
         .and_then(|n| n.text())
@@ -172,23 +314,39 @@ fn hypocenter(eq: Node<'_, '_>) -> Value {
         "latitude": coords.map(|x| x.0),
         "longitude": coords.map(|x| x.1),
         "depth": coords.and_then(|x| x.2),
-        "magnitude": number(field(eq, "Magnitude"))
+        "magnitude": number(field(eq, "Magnitude")),
+        "magnitudeType":mag_node.and_then(|n|n.attribute("type")),
+        "magnitudeCondition":mag_node.and_then(|n|n.attribute("condition")).map(|c|if c=="不明" {"Ｍ不明"} else {c}),
+        "magnitudeConditionOriginal":mag_node.and_then(|n|n.attribute("condition")),
+        "magnitudeDescription":mag_node.and_then(|n|n.attribute("description")),
+        "coordinateDescription":coord_node.and_then(|n|n.attribute("description")),
+        "coordinateCondition":coord_node.and_then(|n|n.attribute("condition")),
+        "coordinateDatum":coord_node.and_then(|n|n.attribute("datum")),
+        "landOrSea":area.and_then(|n|field(n,"LandOrSea")),
+        "reduceName":area.and_then(|n|field(n,"ReduceName")),
+        "reduceCode":area.and_then(|n|field(n,"ReduceCode"))
     })
 }
 
 fn named_rows(n: Node<'_, '_>, tag: &str) -> Vec<Value> {
     n.descendants().filter(|c| c.is_element() && c.tag_name().name()==tag).map(|x| {
         let parent_code = |name: &str| x.ancestors().skip(1).find(|a|a.is_element() && a.tag_name().name()==name).and_then(|a|field(a,"Code"));
+        let parent_name = |name: &str| x.ancestors().skip(1).find(|a|a.is_element() && a.tag_name().name()==name).and_then(|a|field(a,"Name"));
         let periods = |key: &str| -> Vec<Value> {
             x.children().filter(|a|a.is_element() && a.tag_name().name()==key)
                 .map(|a|json!({"band":a.attribute("PeriodicBand").and_then(|s|s.parse::<u8>().ok()),"value":number(a.text()),"unit":a.attribute("unit")})).collect()
         };
         json!({"name":field(x,"Name"),"code":field(x,"Code"),
             "prefectureCode":parent_code("Pref"),"areaCode":parent_code("Area"),"cityCode":parent_code("City"),
+            "prefecture":parent_name("Pref"),"area":parent_name("Area"),"city":parent_name("City"),
             "intensity":field(x,"Int").or_else(||field(x,"MaxInt")),
+            "intensityNotReceived":field(x,"Int")==Some("!5-"),
             "longPeriodClass":field(x,"LgInt").or_else(||field(x,"MaxLgInt")).and_then(|s|s.parse::<u8>().ok()).filter(|v|*v<=4),
+            "maxLgInt":if tag!="IntensityStation" {field(x,"MaxLgInt").and_then(|s|s.parse::<u8>().ok()).filter(|v|*v<=4)} else {None},
+            "lgInt":if tag=="IntensityStation" {field(x,"LgInt").and_then(|s|s.parse::<u8>().ok()).filter(|v|*v<=4)} else {None},
+            "maxInt":field(x,"MaxInt"),
             "sva":number(field(x,"Sva")),"svaUnit":child(x,"Sva").and_then(|a|a.attribute("unit")),
-            "svaPerPeriod":periods("SvaPerPeriod"),"classPerPeriod":periods("LgIntPerPeriod")})
+            "svaPerPeriod":periods("SvaPerPeriod"),"classPerPeriod":periods("LgIntPerPeriod"),"lgIntPerPeriod":periods("LgIntPerPeriod")})
     }).collect()
 }
 fn predicted_range(n: Option<Node<'_, '_>>) -> Value {
@@ -205,7 +363,14 @@ fn forecast_areas(n: Node<'_, '_>) -> Vec<Value> {
         .map(|a| {
             let cat = child(a, "Category");
             let kind = cat.and_then(|x| child(x, "Kind"));
+            let (warning,plum)=forecast_kind(kind.and_then(|k|field(k,"Code")));
+            let pref=a.ancestors().skip(1).find(|x|x.is_element()&&x.tag_name().name()=="Pref");
             json!({"code":field(a,"Code"),"name":field(a,"Name"),
+            "prefectureCode":pref.and_then(|x|field(x,"Code")),"prefecture":pref.and_then(|x|field(x,"Name")),
+            "isWarning":warning,"isPLUM":plum,
+            "displayIntensity":display_intensity(child(a,"ForecastInt")),
+            "maxLgInt":display_lg(child(a,"ForecastLgInt")),
+            "arrivalTimeMeaning":match plum {Some(true)=>"plum_first_prediction",Some(false)=>"predicted_arrival",None=>"unknown"},
             "intensity":predicted_range(child(a,"ForecastInt")),
             "longPeriodClass":predicted_range(child(a,"ForecastLgInt")),
             "kind":kind_data(kind),"lastKind":kind_data(cat.and_then(|x|child(x,"LastKind"))),
@@ -258,20 +423,86 @@ fn decode_xml(
             k.is_element() && k.tag_name().name() == "Kind" && field(k, "Code") == Some("31")
         })
     });
-    let warning = if channel == Channel::Eew && product != "VXSE42" && info_type != Some("取消") {
-        if headline_warning {
-            Some(true)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
     let event = field(head, "EventID");
     let serial = field(head, "Serial").and_then(|s| s.parse::<u64>().ok());
     let eq = child(body, "Earthquake");
     let observation = child(body, "Intensity").and_then(|n| child(n, "Observation"));
     let forecast = child(body, "Intensity").and_then(|n| child(n, "Forecast"));
+    let is_eew = channel == Channel::Eew && product != "VXSE42" && info_type != Some("取消");
+    let forecast_rows = forecast.map(forecast_areas).unwrap_or_default();
+    let warning_areas = if is_eew {
+        headline_warning_areas(head)
+    } else {
+        Vec::new()
+    };
+    let warning = if is_eew {
+        Some(
+            headline_warning
+                || !warning_areas.is_empty()
+                || forecast_rows.iter().any(|a| a["isWarning"] == true),
+        )
+    } else {
+        None
+    };
+    let assumed = eq.map(|n| field(n, "Condition") == Some("仮定震源要素"));
+    let acc = accuracy(eq);
+    let rank = acc["epicenterRank"].as_str();
+    let level_detection = if is_eew {
+        eq.map(|n| {
+            assumed != Some(true)
+                && acc["magnitudeRank"] == "8"
+                && field(n, "OriginTime").is_none()
+                && number(field(n, "Magnitude")).is_none()
+        })
+    } else {
+        None
+    };
+    let is_ipf = if is_eew && assumed != Some(true) && level_detection != Some(true) {
+        match rank {
+            Some("2" | "3" | "4") => Some(true),
+            Some("1")
+                if eq.is_some_and(|n| {
+                    field(n, "OriginTime").is_some() && number(field(n, "Magnitude")).is_some()
+                }) =>
+            {
+                Some(true)
+            }
+            Some("5" | "6" | "7" | "8") => Some(false),
+            _ => None,
+        }
+    } else if is_eew && (assumed == Some(true) || level_detection == Some(true)) {
+        Some(false)
+    } else {
+        None
+    };
+    let has_plum = if is_eew {
+        if assumed == Some(true) || forecast_rows.iter().any(|a| a["isPLUM"] == true) {
+            Some(true)
+        } else if forecast_rows.iter().any(|a| a["isPLUM"].is_null()) {
+            None
+        } else {
+            Some(false)
+        }
+    } else {
+        None
+    };
+    let predicted_int = forecast.and_then(|n| child(n, "ForecastInt"));
+    let predicted_lg = forecast.and_then(|n| child(n, "ForecastLgInt"));
+    let appendix = forecast.and_then(|n| child(n, "Appendix"));
+    let (domestic_tsunami, foreign_tsunami) = tsunami_comment_status(body);
+    let mut hypocenter_value = eq.map(hypocenter).unwrap_or(Value::Null);
+    let reported_hypocenter = if is_eew && (assumed == Some(true) || level_detection == Some(true))
+    {
+        let original = hypocenter_value.clone();
+        if let Some(h) = hypocenter_value.as_object_mut() {
+            // Keep the assumed position for the PLUM UI, but not a fictitious magnitude/depth.
+            h.insert("magnitude".into(), Value::Null);
+            h.insert("depth".into(), Value::Null);
+        }
+        original
+    } else {
+        Value::Null
+    };
     let tsunami = child(body, "Tsunami");
     let tsunami_forecast = tsunami.and_then(|n| child(n, "Forecast"));
     let is_final = if channel == Channel::Eew {
@@ -282,7 +513,7 @@ fn decode_xml(
     } else {
         None
     };
-    let data = json!({
+    let mut data = json!({
         "title": field(head, "Title"),
         "headline": child(head, "Headline").and_then(|n| field(n, "Text")),
         "infoKind": field(head, "InfoKind"),
@@ -292,12 +523,36 @@ fn decode_xml(
         "hypocenterCondition": eq.and_then(|n|field(n,"Condition")),
         "isAssumedHypocenter": eq.map(|n|field(n,"Condition")==Some("仮定震源要素")),
         "isWarning": warning,
-        "hypocenter": eq.map(hypocenter),
-        "maxIntensity": observation.and_then(|n| field(n, "MaxInt")),
+        "hypocenter": hypocenter_value,
+        "reportedHypocenter":reported_hypocenter,
+        "isHypocenterUsable": if is_eew && (assumed==Some(true)||level_detection==Some(true)){Some(false)} else {eq.map(|_| !hypocenter_value["latitude"].is_null()&&!hypocenter_value["longitude"].is_null())},
+        "isWarn":warning,
+        "isPLUM":if is_eew {assumed} else {None},
+        "hasPlumForecast":has_plum,
+        "isIPF":is_ipf,
+        "isLevelDetection":level_detection,
+        "landOrSea":hypocenter_value["landOrSea"],
+        "accuracy":acc,
+        "warningAreas":warning_areas,
+        "maxLgInt": if channel==Channel::Eew {display_lg(predicted_lg)} else {observation.and_then(|n|field(n,"MaxLgInt")).and_then(|s|s.parse::<u8>().ok()).filter(|v|*v<=4)},
+        "lgCategory":observation.and_then(|n|field(n,"LgCategory")),
+        "detailUrl":child(body,"Comments").and_then(|n|field(n,"URI")),
+        "comments":comments(body),
+        "domesticTsunami":domestic_tsunami,
+        "foreignTsunami":foreign_tsunami,
+        "targetTime":field(head,"TargetDateTime"),
+        "editorialOffice":field(control,"EditorialOffice"),
+        "publishingOffice":field(control,"PublishingOffice"),
+        "maxIntChange":appendix.and_then(|n|field(n,"MaxIntChange")),
+        "maxLgIntChange":appendix.and_then(|n|field(n,"MaxLgIntChange")),
+        "maxIntChangeReason":appendix.and_then(|n|field(n,"MaxIntChangeReason")),
+    });
+    let observation_fields = json!({
+        "maxIntensity": if channel==Channel::Eew {display_intensity(predicted_int)} else {observation.and_then(|n| field(n, "MaxInt"))},
         "maxLongPeriodClass": observation.and_then(|n| field(n, "MaxLgInt")).and_then(|s| s.parse::<u8>().ok()),
         "predictedIntensity": predicted_range(forecast.and_then(|n| child(n,"ForecastInt"))),
         "predictedLongPeriodClass": predicted_range(forecast.and_then(|n| child(n,"ForecastLgInt"))),
-        "forecastAreas": forecast.map(forecast_areas).unwrap_or_default(),
+        "forecastAreas": forecast_rows,
         "prefectures": observation.map(|n|named_rows(n,"Pref")).unwrap_or_default(),
         "areas": observation.map(|n|named_rows(n,"Area")).unwrap_or_default(),
         "cities": observation.map(|n|named_rows(n,"City")).unwrap_or_default(),
@@ -309,6 +564,9 @@ fn decode_xml(
         "headDetail": structured(head, 0)?,
         "bodyDetail": structured(body, 0)?
     });
+    if let Value::Object(fields) = observation_fields {
+        data.as_object_mut().unwrap().extend(fields);
+    }
     Ok((
         channel,
         json!({
@@ -493,7 +751,13 @@ impl JmaState {
             }
         }
     }
-    fn record_sample(&self, status: &str, latency_ms: Option<f64>, code: Option<u16>, note: Option<String>) {
+    fn record_sample(
+        &self,
+        status: &str,
+        latency_ms: Option<f64>,
+        code: Option<u16>,
+        note: Option<String>,
+    ) {
         if let Some(ms) = latency_ms {
             *self.last_latency_ms.lock().unwrap() = Some(ms);
         }
@@ -513,7 +777,10 @@ impl JmaState {
         let next_attempt = self.next_attempt_at_utc.lock().unwrap().clone();
         let (uptime_pct, history) = {
             let h = self.history.lock().unwrap();
-            (compute_uptime_percent(&h), h.iter().cloned().collect::<Vec<_>>())
+            (
+                compute_uptime_percent(&h),
+                h.iter().cloned().collect::<Vec<_>>(),
+            )
         };
         let age_secs = if last == 0 {
             None
@@ -664,16 +931,19 @@ impl JmaState {
                     delay = 60;
                 }
                 this.retry_delay_seconds.store(delay, Ordering::Relaxed);
-                *this.next_attempt_at_utc.lock().unwrap() = Some(
-                    (Utc::now() + chrono::Duration::seconds(delay as i64)).to_rfc3339(),
-                );
+                *this.next_attempt_at_utc.lock().unwrap() =
+                    Some((Utc::now() + chrono::Duration::seconds(delay as i64)).to_rfc3339());
                 tokio::time::sleep(Duration::from_secs(delay)).await;
                 delay = (delay * 2).min(300);
             }
         });
     }
     async fn close_upstream_socket(client: &reqwest::Client, key: &str, socket_id: &str) {
-        if socket_id.is_empty() || !socket_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        if socket_id.is_empty()
+            || !socket_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
             return;
         }
         let delete_url = format!("https://api.dmdata.jp/v2/socket/{socket_id}");
@@ -693,7 +963,8 @@ impl JmaState {
             .json(&json!({"classifications":["telegram.earthquake","eew.forecast"],"test":"including","appName":"RhythmQuake Gateway","formatMode":"raw"}))
             .send().await.map_err(|_| "ticket request failed")?;
         let status_code = resp.status().as_u16();
-        self.last_http_status.store(status_code as u64, Ordering::Relaxed);
+        self.last_http_status
+            .store(status_code as u64, Ordering::Relaxed);
         if !resp.status().is_success() {
             tracing::warn!("JMA ticket request rejected with HTTP {status_code}");
             if status_code == 429 {
@@ -941,6 +1212,142 @@ mod tests {
         json!({"type":"data","head":{"type":product,"test":test},"classification":if product=="VXSE45" {"eew.forecast"} else {"telegram.earthquake"},"format":"xml","encoding":"utf-8","compression":null,"body":xml})
     }
     #[test]
+    fn eew_typed_fields_and_special_hypocenters() {
+        // Synthetic regression based on JMA 566 XML layout, not a live EEW capture.
+        let report=EEW.replace("<Code>31</Code>","<Code>00</Code>")
+            .replace("<Hypocenter><Area>","<Hypocenter><Area>")
+            .replace("</Area></Hypocenter>","<LandOrSea>内陸</LandOrSea><ReduceName>試験県</ReduceName><ReduceCode>9430</ReduceCode></Area><Accuracy><Epicenter rank=\"2\" rank2=\"2\">NaN</Epicenter><Depth rank=\"2\">NaN</Depth><MagnitudeCalculation rank=\"5\">NaN</MagnitudeCalculation><NumberOfMagnitudeCalculation>2</NumberOfMagnitudeCalculation></Accuracy></Hypocenter>")
+            .replace("<Pref><Area>","<Pref><Name>試験県</Name><Code>9430</Code><Area>")
+            .replace("<Code>123</Code><ForecastInt>","<Code>123</Code><Category><Kind><Code>09</Code><Name>緊急地震速報（予報）</Name></Kind></Category><ForecastInt>")
+            .replace("<To>5+</To>","<To>over</To>")
+            .replace("<To>2</To>","<To>over</To>")
+            .replace("<Pref><Name>","<Appendix><MaxIntChange>1</MaxIntChange><MaxLgIntChange>0</MaxLgIntChange><MaxIntChangeReason>9</MaxIntChangeReason></Appendix><Pref><Name>");
+        let (_, e) = decode_xml("VXSE45", true, &report, "now").unwrap();
+        let d = &e["data"];
+        assert_eq!(d["isWarn"], false);
+        assert_eq!(d["isPLUM"], false);
+        assert_eq!(d["hasPlumForecast"], true);
+        assert_eq!(d["isIPF"], true);
+        assert_eq!(d["isHypocenterUsable"], true);
+        assert_eq!(d["accuracy"]["magnitudeStationCountCode"], "2");
+        assert_eq!(d["landOrSea"], "内陸");
+        assert_eq!(d["maxIntensity"], "5-");
+        assert_eq!(d["predictedIntensity"]["to"], "over");
+        assert_eq!(d["maxLgInt"], 1);
+        assert_eq!(d["forecastAreas"][0]["isPLUM"], true);
+        assert_eq!(d["forecastAreas"][0]["isWarning"], false);
+        assert_eq!(
+            d["forecastAreas"][0]["arrivalTimeMeaning"],
+            "plum_first_prediction"
+        );
+        assert_eq!(d["maxIntChangeReason"], "9");
+        let warning = report.replace("<Code>09</Code>", "<Code>19</Code>");
+        let (_, e) = decode_xml("VXSE45", true, &warning, "now").unwrap();
+        assert_eq!(e["data"]["isWarn"], true);
+        assert_eq!(e["data"]["forecastAreas"][0]["isWarning"], true);
+        let plum = report
+            .replace(
+                "</OriginTime>",
+                "</OriginTime><Condition>仮定震源要素</Condition>",
+            )
+            .replace("<Magnitude>5.1</Magnitude>", "<Magnitude>1.0</Magnitude>");
+        let (_, e) = decode_xml("VXSE45", true, &plum, "now").unwrap();
+        assert_eq!(e["data"]["isPLUM"], true);
+        assert_eq!(e["data"]["isHypocenterUsable"], false);
+        assert!(e["data"]["hypocenter"]["magnitude"].is_null());
+        assert!(e["data"]["hypocenter"]["depth"].is_null());
+        assert_eq!(e["data"]["reportedHypocenter"]["magnitude"], 1.0);
+        let level = report
+            .replace("<OriginTime>2026-01-01T00:00:00+09:00</OriginTime>", "")
+            .replace("<Magnitude>5.1</Magnitude>", "<Magnitude>NaN</Magnitude>")
+            .replace("rank=\"5\"", "rank=\"8\"");
+        let (_, e) = decode_xml("VXSE45", true, &level, "now").unwrap();
+        assert_eq!(e["data"]["isLevelDetection"], true);
+        assert_eq!(e["data"]["isPLUM"], false);
+        assert_eq!(e["data"]["isHypocenterUsable"], false);
+        assert!(e["data"]["hypocenter"]["magnitude"].is_null());
+        let final_report = report.replace(
+            "</Body>",
+            "<NextAdvisory>この情報をもって、緊急地震速報：最終報とします。</NextAdvisory></Body>",
+        );
+        assert_eq!(
+            decode_xml("VXSE45", true, &final_report, "now").unwrap().1["isFinal"],
+            true
+        );
+        let cancel="<Report><Control><Status>訓練</Status></Control><Head><EventID>test-eew</EventID><InfoType>取消</InfoType></Head><Body><Text>取消</Text></Body></Report>";
+        let (_, e) = decode_xml("VXSE45", true, cancel, "now").unwrap();
+        assert_eq!(e["isCanceled"], true);
+        assert_eq!(e["isFinal"], true);
+        assert!(e["data"]["isWarn"].is_null());
+        assert!(e["data"]["maxIntensity"].is_null());
+    }
+
+    #[test]
+    fn information_typed_fields_survive_full_report() {
+        const FULL: &str = include_str!(
+            "../../../../test/fixtures/jma_lpgm_20261108/20261107161257_0_VXSE53_010000.xml"
+        );
+        let (_, v) = decode_xml("VXSE53", false, FULL, "now").unwrap();
+        let d = &v["data"];
+        assert_eq!(d["areas"].as_array().unwrap().len(), 68);
+        assert_eq!(d["cities"].as_array().unwrap().len(), 710);
+        assert_eq!(d["stations"].as_array().unwrap().len(), 1343);
+        assert_eq!(d["maxIntensity"], "5+");
+        assert_eq!(d["domesticTsunami"], "None");
+        assert!(d["foreignTsunami"].is_null());
+        assert_eq!(d["comments"]["forecast"]["codes"], json!(["0215", "0241"]));
+        assert_eq!(d["hypocenter"]["magnitudeType"], "Mj");
+        let text = JmaState::serialize_bounded(v).expect("complete typed report fits wire bound");
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["data"]["stations"].as_array().unwrap().len(), 1343);
+        assert_eq!(
+            parsed["data"]["comments"]["forecast"]["codes"],
+            json!(["0215", "0241"])
+        );
+        let (_, v) = decode_xml("VXSE62", false, LPGM, "now").unwrap();
+        let d = &v["data"];
+        assert_eq!(d["maxLgInt"], 1);
+        assert_eq!(d["lgCategory"], "1");
+        assert_eq!(d["areas"].as_array().unwrap().len(), 3);
+        assert_eq!(d["stations"].as_array().unwrap().len(), 4);
+        assert_eq!(d["stations"][0]["lgInt"], 1);
+        assert_eq!(d["stations"][0]["sva"], 6.4);
+        assert_eq!(
+            d["stations"][0]["lgIntPerPeriod"].as_array().unwrap().len(),
+            7
+        );
+        assert!(d["stations"][0]["prefecture"].is_string());
+        assert!(d["stations"][0]["area"].is_string());
+        assert!(d["detailUrl"]
+            .as_str()
+            .unwrap()
+            .contains("eventId=20261108010441"));
+    }
+
+    #[test]
+    fn tsunami_comments_and_unknowns() {
+        let xml="<Body><Comments><ForecastComment><Code>0221 0229</Code></ForecastComment></Comments></Body>";
+        let doc = Document::parse(xml).unwrap();
+        assert_eq!(
+            tsunami_comment_status(doc.root_element()),
+            (Some("Checking"), Some("WarningPacificWide"))
+        );
+        let xml="<Body><Comments><ForecastComment><Code>0212 0230 0227</Code></ForecastComment></Comments></Body>";
+        let doc = Document::parse(xml).unwrap();
+        assert_eq!(
+            tsunami_comment_status(doc.root_element()),
+            (Some("NonEffective"), Some("NonEffectiveNearby"))
+        );
+        let xml="<Body><Comments><ForecastComment><Code>9999</Code></ForecastComment></Comments></Body>";
+        let doc = Document::parse(xml).unwrap();
+        assert_eq!(tsunami_comment_status(doc.root_element()), (None, None));
+        assert_eq!(forecast_kind(Some("99")), (None, None));
+        assert_eq!(
+            coordinate("+34.2+135.3-10000"),
+            Some((34.2, 135.3, Some(10.0)))
+        );
+    }
+    #[test]
     fn real_fixtures_and_routing() {
         let (c, e) = decode_xml("VXSE53", false, EQ, "now").unwrap();
         assert_eq!(c, Channel::Information);
@@ -1147,3 +1554,6 @@ mod tests {
         assert!(parsed["data"]["bodyDetail"].is_null());
     }
 }
+
+#[cfg(test)]
+mod official_fixture_tests;
