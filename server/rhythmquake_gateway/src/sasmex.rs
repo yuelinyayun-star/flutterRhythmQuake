@@ -420,6 +420,37 @@ pub fn parse_sasno_event(document: &Value) -> Result<Value, String> {
     Ok(Value::Object(event))
 }
 
+/// SASNO uses its unix timestamp as its message identity, not a
+/// guaranteed physical-earthquake identity. A narrow correlation rule handles
+/// the observed Moderate -> Severe escalation with a new timestamp.
+/// 60 s is a conservative local policy, not a documented upstream guarantee.
+pub fn associate_sasno_revision(previous: &Value, current: &mut Value) {
+    let Some(previous_epoch) = previous.get("epochMs").and_then(Value::as_i64) else { return; };
+    let Some(current_epoch) = current.get("epochMs").and_then(Value::as_i64) else { return; };
+    let Some(stable_id) = previous.get("eventId").and_then(Value::as_str) else { return; };
+    let same_message = previous_epoch == current_epoch;
+    let same_location = previous.get("region").and_then(Value::as_str)
+        .zip(current.get("region").and_then(Value::as_str))
+        .is_some_and(|(a, b)| !a.is_empty() && !a.eq_ignore_ascii_case("Desconocido") && a == b)
+        && ["lat", "lng"].iter().all(|key| {
+            previous.get(*key).and_then(Value::as_f64)
+                .zip(current.get(*key).and_then(Value::as_f64))
+                .is_some_and(|(a,b)| a.is_finite() && a == b)
+        });
+    let same_source = previous.pointer("/original/metadata/source").and_then(Value::as_str) == Some("SASNO")
+        && current.pointer("/original/metadata/source").and_then(Value::as_str) == Some("SASNO");
+    let upgrade = previous.get("severity").and_then(Value::as_str) == Some("Moderate")
+        && current.get("severity").and_then(Value::as_str) == Some("Severe");
+    let within_window = stable_id.parse::<i64>().ok().is_some_and(|first| {
+        current_epoch > previous_epoch && current_epoch - first <= 60_000 && current_epoch >= first
+    });
+    if same_message || (same_source && same_location && upgrade && within_window) {
+        if let Some(obj) = current.as_object_mut() {
+            obj.insert("eventId".to_string(), json!(stable_id));
+        }
+    }
+}
+
 pub fn event_is_current(event: &Value, now: DateTime<Utc>) -> bool {
     let Some(epoch) = extract_f64(event.get("epochMs")) else {
         return false;

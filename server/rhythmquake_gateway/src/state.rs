@@ -305,6 +305,40 @@ impl Default for SasnoFirestoreState {
 }
 
 impl SasnoFirestoreState {
+    /// Use only previously accepted, current SASNO documents as anchors.
+    /// The wire id and epochMs remain the original SASNO timestamp.
+    fn accept_document(&mut self, event: &mut Value, fp: String, now: DateTime<Utc>) -> bool {
+        let epoch_ms = event.get("epochMs").and_then(Value::as_i64).unwrap_or(0);
+        self.latest_document_event_id = event.get("id").and_then(Value::as_str).map(str::to_owned);
+        self.latest_fingerprint = Some(fp.clone());
+        if !self.baseline_initialized {
+            self.baseline_initialized = true;
+            self.highest_epoch_ms = epoch_ms;
+            self.seen_fingerprints.push_back(fp);
+            return false;
+        }
+        if self.seen_fingerprints.contains(&fp) {
+            self.duplicate_contents += 1;
+            return false;
+        }
+        self.seen_fingerprints.push_back(fp);
+        while self.seen_fingerprints.len() > 64 {
+            self.seen_fingerprints.pop_front();
+        }
+        if epoch_ms < self.highest_epoch_ms || !event_is_current(event, now) {
+            self.ignored_old_events += 1;
+            return false;
+        }
+        if let Some(previous) = &self.latest_event {
+            crate::sasmex::associate_sasno_revision(previous, event);
+        }
+        self.highest_epoch_ms = epoch_ms;
+        self.latest_event = Some(event.clone());
+        self.last_change_at = Some(now);
+        self.accepted_updates += 1;
+        true
+    }
+
     pub fn snapshot(&self) -> Value {
         json!({
             "source": "sasmex",
@@ -329,7 +363,7 @@ impl SasnoFirestoreState {
         let latest_id = self
             .latest_event
             .as_ref()
-            .and_then(|e| e.get("id"))
+            .and_then(|e| e.get("eventId"))
             .cloned()
             .unwrap_or(Value::Null);
         let status_str = if healthy {
@@ -1941,44 +1975,14 @@ impl GatewayState {
         // Primary relay state update
         let fp = canonical_json_fingerprint(&doc);
         let epoch_ms = event.get("epochMs").and_then(|v| v.as_i64()).unwrap_or(0);
-        let event_id = event
-            .get("eventId")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-
         self.mark_sasno_contact(Some("实时数据同步".to_string()));
 
-        let should_publish = {
-            let mut fs = self.sasno_fs.write().unwrap();
-            fs.latest_document_event_id = Some(event_id.clone());
-            fs.latest_fingerprint = Some(fp.clone());
-
-            if !fs.baseline_initialized {
-                fs.baseline_initialized = true;
-                fs.highest_epoch_ms = epoch_ms;
-                fs.seen_fingerprints.push_back(fp);
-                false
-            } else if fs.seen_fingerprints.contains(&fp) {
-                fs.duplicate_contents += 1;
-                false
-            } else {
-                fs.seen_fingerprints.push_back(fp);
-                while fs.seen_fingerprints.len() > 64 {
-                    fs.seen_fingerprints.pop_front();
-                }
-                if epoch_ms < fs.highest_epoch_ms || !event_is_current(&event, now) {
-                    fs.ignored_old_events += 1;
-                    false
-                } else {
-                    fs.highest_epoch_ms = epoch_ms;
-                    fs.latest_event = Some(event.clone());
-                    fs.last_change_at = Some(now);
-                    fs.accepted_updates += 1;
-                    true
-                }
-            }
-        };
+        let should_publish = self.sasno_fs.write().unwrap().accept_document(&mut event, fp, now);
+        let event_id = event
+            .get("eventId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
 
         if should_publish && is_primary && sasmex_enabled {
             let emitted = json!({
@@ -3197,5 +3201,104 @@ impl GatewayState {
         } else {
             let _ = atomic_write_json(&target, &status);
         }
+    }
+}
+
+#[cfg(test)]
+mod sasno_identity_tests {
+    use super::*;
+
+    fn fixtures() -> Vec<Value> {
+        serde_json::from_str(include_str!("../tests/fixtures/sasno_20261130.json")).unwrap()
+    }
+
+    fn event(fixture: &Value) -> Value {
+        let mut event = parse_sasno_event(&fixture["original"]).unwrap();
+        event["updated"] = fixture["updated"].clone();
+        event
+    }
+
+    fn accept(fs: &mut SasnoFirestoreState, fixture: &Value) -> (bool, Value) {
+        let mut ev = event(fixture);
+        let fp = canonical_json_fingerprint(&fixture["original"]);
+        let now = DateTime::parse_from_rfc3339(fixture["updated"].as_str().unwrap())
+            .unwrap().with_timezone(&Utc);
+        let accepted = fs.accept_document(&mut ev, fp, now);
+        (accepted, ev)
+    }
+
+    #[test]
+    fn sasno_real_three_reports_then_independent_event() {
+        let rows = fixtures();
+        let mut fs = SasnoFirestoreState::default();
+        // A distinct older document provides the normal startup baseline.
+        let mut baseline = rows[0].clone();
+        baseline["original"]["unix"] = json!(1796045000);
+        assert!(!accept(&mut fs, &baseline).0);
+        for (i, row) in rows.iter().enumerate() {
+            let (accepted, ev) = accept(&mut fs, row);
+            assert!(accepted);
+            assert_eq!(ev["eventId"], if i < 3 { "1796045777000" } else { "1796045999000" });
+            assert_eq!(ev["id"], row["eventId"]);
+            assert_eq!(ev["original"], row["original"]);
+            assert_eq!(ev["epochMs"], row["original"]["unix"].as_i64().unwrap() * 1000);
+            assert_eq!(ev["updated"], row["updated"]);
+            assert_eq!(ev["severity"], ["Minor", "Moderate", "Severe", "Minor"][i]);
+            assert_eq!(ev["isWarn"], i == 2);
+            assert_eq!(fs.latest_event.as_ref().unwrap(), &ev);
+            assert_eq!(fs.snapshot()["Data"]["eventId"], ev["eventId"]);
+            assert_eq!(fs.health(90.0)["latestEventId"], ev["eventId"]);
+            assert_eq!(fs.health(90.0)["latestObservedEventId"], ev["id"]);
+            assert!(!accept(&mut fs, row).0);
+        }
+        assert_eq!(fs.accepted_updates, 4);
+        assert_eq!(fs.duplicate_contents, 4);
+        assert!(!accept(&mut fs, &rows[1]).0);
+    }
+
+    #[test]
+    fn sasno_same_timestamp_revision_retains_correlated_id() {
+        let rows = fixtures();
+        let mut fs = SasnoFirestoreState::default();
+        fs.baseline_initialized = true;
+        for row in &rows[..3] { assert!(accept(&mut fs,row).0); }
+        let mut next = rows[2].clone();
+        next["original"]["metadata"]["version"] = json!("6.1.1");
+        let (ok, ev) = accept(&mut fs, &next);
+        assert!(ok);
+        assert_eq!(ev["eventId"], "1796045777000");
+        assert_eq!(ev["id"], "1796045821000");
+    }
+
+    #[test]
+    fn sasno_distinct_or_uncertain_events_are_not_correlated() {
+        let rows = fixtures();
+        for case in ["region", "coordinates", "unknown", "time", "same_severity", "source", "missing_coordinates"] {
+            let mut previous = event(&rows[1]);
+            let mut current = event(&rows[2]);
+            match case {
+                "region" => current["region"] = json!("Other"),
+                "coordinates" => current["lat"] = json!(16.1),
+                "unknown" => { previous["region"] = json!("Desconocido"); current["region"] = json!("Desconocido"); }
+                "time" => current["epochMs"] = json!(1796045838000_i64),
+                "same_severity" => previous["severity"] = json!("Severe"),
+                "source" => current["original"]["metadata"]["source"] = json!("Other"),
+                "missing_coordinates" => { previous["lat"] = Value::Null; current["lat"] = Value::Null; }
+                _ => unreachable!(),
+            }
+            let raw_id = current["eventId"].clone();
+            crate::sasmex::associate_sasno_revision(&previous, &mut current);
+            assert_eq!(current["eventId"], raw_id, "case {case}");
+        }
+    }
+
+    #[test]
+    fn sasno_baseline_is_not_a_published_anchor() {
+        let rows = fixtures();
+        let mut fs = SasnoFirestoreState::default();
+        assert!(!accept(&mut fs, &rows[1]).0);
+        let (ok, ev) = accept(&mut fs, &rows[2]);
+        assert!(ok);
+        assert_eq!(ev["eventId"], "1796045821000");
     }
 }

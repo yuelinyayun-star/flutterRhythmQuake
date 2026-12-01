@@ -1,0 +1,70 @@
+[
+  {
+    "original": {
+      "metadata": {
+        "version": "6.1.0",
+        "source": "SASNO"
+      },
+      "epicenter": {
+        "longitude": -93.75465,
+        "latitude": 16.08945
+      },
+      "region": "Tonalá, Chis.",
+      "intensity": "Leve",
+      "unix": 1796045777
+    },
+    "updated": "2026-11-30T13:36:30.321525Z",
+    "eventId": "1796045777000"
+  },
+  {
+    "original": {
+      "region": "Tonalá, Chis.",
+      "intensity": "Moderado",
+      "metadata": {
+        "source": "SASNO",
+        "version": "6.1.0"
+      },
+      "unix": 1796045777,
+      "epicenter": {
+        "latitude": 16.08945,
+        "longitude": -93.75465
+      }
+    },
+    "updated": "2026-11-30T13:36:39.817428Z",
+    "eventId": "1796045777000"
+  },
+  {
+    "original": {
+      "metadata": {
+        "source": "SASNO",
+        "version": "6.1.0"
+      },
+      "unix": 1796045821,
+      "epicenter": {
+        "longitude": -93.75465,
+        "latitude": 16.08945
+      },
+      "region": "Tonalá, Chis.",
+      "intensity": "Fuerte"
+    },
+    "updated": "2026-11-30T13:37:04.115726Z",
+    "eventId": "1796045821000"
+  },
+  {
+    "original": {
+      "intensity": "Leve",
+      "epicenter": {
+        "longitude": -99.53769,
+        "latitude": 18.34664
+      },
+      "unix": 1796045999,
+      "metadata": {
+        "source": "SASNO",
+        "version": "6.1.0"
+      },
+      "region": "Iguala, Gro."
+    },
+    "updated": "2026-11-30T13:40:10.556412Z",
+    "eventId": "1796045999000"
+  }
+]
