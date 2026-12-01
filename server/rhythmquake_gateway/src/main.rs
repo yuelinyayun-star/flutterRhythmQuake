@@ -1176,6 +1176,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/interknot/", get(handle_interknot_ui))
         .route("/interknot/admin", get(handle_interknot_ui))
         .route("/interknot/app-icon.png", get(handle_interknot_app_icon))
+        .route("/favicon.ico", get(handle_interknot_app_icon))
         .route("/interknot/ping", get(handle_interknot_ping))
         .route("/status", get(handle_interknot_ui))
         .route("/admin", get(handle_interknot_ui))
