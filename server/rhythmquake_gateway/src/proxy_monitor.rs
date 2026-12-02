@@ -549,6 +549,36 @@ impl ProxyProbeMonitor {
             .collect()
     }
 
+    pub fn export_custom_and_overrides(&self) -> (Vec<ProxyNodeConfig>, BTreeMap<String, bool>) {
+        let default_ids: std::collections::HashSet<String> = default_proxy_nodes()
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        let guard = self.nodes.read().unwrap();
+        let mut custom_nodes = Vec::new();
+        let mut enabled_overrides = BTreeMap::new();
+        for (id, node) in guard.iter() {
+            if !default_ids.contains(id) {
+                custom_nodes.push(node.config.clone());
+            }
+            enabled_overrides.insert(id.clone(), node.config.enabled);
+        }
+        (custom_nodes, enabled_overrides)
+    }
+
+    pub fn restore_custom_and_overrides(
+        &self,
+        custom_nodes: Vec<ProxyNodeConfig>,
+        enabled_overrides: BTreeMap<String, bool>,
+    ) {
+        for cfg in custom_nodes {
+            let _ = self.upsert_custom_node(cfg);
+        }
+        for (id, enabled) in enabled_overrides {
+            let _ = self.set_node_enabled(&id, enabled);
+        }
+    }
+
     pub fn restore_snapshots(&self, snapshots: std::collections::HashMap<String, ProxyNodeSnapshot>) {
         let mut guard = self.nodes.write().unwrap();
         for (id, snap) in snapshots {

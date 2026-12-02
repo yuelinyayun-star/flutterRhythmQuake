@@ -5,7 +5,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -18,6 +18,7 @@ use crate::kma::{
     FrameHeader, KmaParseError, KmaServerClock, Station,
 };
 use crate::proxy_monitor::{
+    ProxyNodeConfig,
     compute_uptime_percent, push_health_sample, sanitize_public_error, HealthSample, ProxyNodeSnapshot,
     ProxyProbeMonitor, HEALTH_HISTORY_CAP,
 };
@@ -210,6 +211,114 @@ struct PersistedProbeHistory {
     jma_last_latency_ms: Option<f64>,
     #[serde(default)]
     client_history: Vec<ClientCountSample>,
+}
+
+pub const COMMISSION_FEED_CAP: usize = 10;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedCommissionPost {
+    id: u64,
+    timestamp_utc: String,
+    channel: String,
+    level: String,
+    title: String,
+    summary: String,
+    payload: Value,
+    #[serde(default)]
+    admin_only: bool,
+    #[serde(default)]
+    public_title: Option<String>,
+    #[serde(default)]
+    public_summary: Option<String>,
+}
+
+impl From<&CommissionPost> for PersistedCommissionPost {
+    fn from(p: &CommissionPost) -> Self {
+        Self {
+            id: p.id,
+            timestamp_utc: p.timestamp_utc.clone(),
+            channel: p.channel.clone(),
+            level: p.level.clone(),
+            title: p.title.clone(),
+            summary: p.summary.clone(),
+            payload: p.payload.clone(),
+            admin_only: p.admin_only,
+            public_title: p.public_title.clone(),
+            public_summary: p.public_summary.clone(),
+        }
+    }
+}
+
+impl From<PersistedCommissionPost> for CommissionPost {
+    fn from(p: PersistedCommissionPost) -> Self {
+        Self {
+            id: p.id,
+            timestamp_utc: p.timestamp_utc,
+            channel: p.channel,
+            level: p.level,
+            title: p.title,
+            summary: p.summary,
+            payload: p.payload,
+            admin_only: p.admin_only,
+            public_title: p.public_title,
+            public_summary: p.public_summary,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct PersistedRuntimeConfig {
+    kma_enabled: bool,
+    sasmex_enabled: bool,
+    sasno_primary_source: String,
+    dual_monitor_enabled: bool,
+    sasno_poll_seconds: f64,
+    target_lag_seconds: i64,
+    stale_after_seconds: f64,
+    heartbeat_seconds: f64,
+    max_clients: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+struct PersistedGatewayState {
+    #[serde(default)]
+    kma_latest_pews_event: Option<Value>,
+    #[serde(default)]
+    kma_pews_detail_key: Option<(String, u8)>,
+    #[serde(default)]
+    kma_pews_detail_original: Option<String>,
+    #[serde(default)]
+    kma_accepted_frames: u64,
+    #[serde(default)]
+    sasno_latest_event: Option<Value>,
+    #[serde(default)]
+    sasno_latest_fingerprint: Option<String>,
+    #[serde(default)]
+    sasno_latest_document_event_id: Option<String>,
+    #[serde(default)]
+    sasno_seen_fingerprints: Vec<String>,
+    #[serde(default)]
+    sidesis_latest_event: Option<Value>,
+    #[serde(default)]
+    sidesis_latest_fingerprint: Option<String>,
+    #[serde(default)]
+    sidesis_seen_fingerprints: Vec<String>,
+    #[serde(default)]
+    cap_latest_event: Option<Value>,
+    #[serde(default)]
+    cap_latest_fingerprint: Option<String>,
+    #[serde(default)]
+    cap_recent_fingerprints: Vec<String>,
+    #[serde(default)]
+    next_post_id: u64,
+    #[serde(default)]
+    commission_feed: Vec<PersistedCommissionPost>,
+    #[serde(default)]
+    runtime_config_override: Option<PersistedRuntimeConfig>,
+    #[serde(default)]
+    custom_proxy_nodes: Vec<ProxyNodeConfig>,
+    #[serde(default)]
+    proxy_node_enabled_overrides: BTreeMap<String, bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -659,10 +768,12 @@ impl GatewayState {
             clients: Mutex::new(BTreeMap::new()),
             client_history: Mutex::new(VecDeque::with_capacity(64)),
             next_post_id: AtomicU64::new(1),
-            commission_feed: Mutex::new(VecDeque::with_capacity(120)),
+            commission_feed: Mutex::new(VecDeque::with_capacity(COMMISSION_FEED_CAP + 2)),
             config_notify: Notify::new(),
         });
 
+        state.restore_persistent_state();
+        state.restore_probe_history();
         state.record_client_count_sample();
         state.push_commission_ex(
             "SYSTEM",
@@ -733,11 +844,14 @@ impl GatewayState {
         })) {
             let _ = self.interknot_tx.send(serialized);
         }
-        let mut feed = self.commission_feed.lock().unwrap();
-        feed.push_front(post);
-        if feed.len() > 100 {
-            feed.pop_back();
+        {
+            let mut feed = self.commission_feed.lock().unwrap();
+            feed.push_front(post);
+            while feed.len() > COMMISSION_FEED_CAP {
+                feed.pop_back();
+            }
         }
+        self.save_persistent_state();
     }
 
     pub fn register_client(&self, channel: &str, remote_addr: String) -> (u64, mpsc::Receiver<()>) {
@@ -1370,6 +1484,7 @@ impl GatewayState {
         };
 
         if should_broadcast {
+            self.save_persistent_state();
             if let Ok(s) = serde_json::to_string(&payload) {
                 let _ = self.kma_eew_tx.send(s);
             }
@@ -1412,15 +1527,23 @@ impl GatewayState {
                 {
                     let encoded =
                         base64::engine::general_purpose::STANDARD.encode(&fetched.body);
-                    let mut kma = self.kma.write().unwrap();
-                    if kma.pews_detail_key == Some((event_id.clone(), phase)) {
-                        kma.pews_detail_original = Some(encoded.clone());
-                        if let Some(ref mut latest) = kma.latest_pews_event {
-                            latest["detailOriginalBase64"] = json!(encoded);
-                            if let Ok(s) = serde_json::to_string(latest) {
-                                let _ = self.kma_eew_tx.send(s);
+                    let updated = {
+                        let mut kma = self.kma.write().unwrap();
+                        if kma.pews_detail_key == Some((event_id.clone(), phase)) {
+                            kma.pews_detail_original = Some(encoded.clone());
+                            if let Some(ref mut latest) = kma.latest_pews_event {
+                                latest["detailOriginalBase64"] = json!(encoded);
+                                if let Ok(s) = serde_json::to_string(latest) {
+                                    let _ = self.kma_eew_tx.send(s);
+                                }
                             }
+                            true
+                        } else {
+                            false
                         }
+                    };
+                    if updated {
+                        self.save_persistent_state();
                     }
                     return;
                 }
@@ -1623,13 +1746,217 @@ impl GatewayState {
         self.spawn_history_saver();
     }
 
-    fn probe_history_path() -> Option<PathBuf> {
+    pub fn state_dir() -> Option<PathBuf> {
         let dir = std::env::var("RQ_STATE_DIR").ok()?;
         let trimmed = dir.trim();
         if trimmed.is_empty() {
             None
         } else {
-            Some(PathBuf::from(trimmed).join("probe_history.json"))
+            Some(PathBuf::from(trimmed))
+        }
+    }
+
+    fn probe_history_path() -> Option<PathBuf> {
+        Self::state_dir().map(|d| d.join("probe_history.json"))
+    }
+
+    pub fn restore_persistent_state(&self) {
+        let Some(dir) = Self::state_dir() else {
+            return;
+        };
+        self.restore_persistent_state_from_dir(&dir);
+    }
+
+    pub fn restore_persistent_state_from_dir(&self, dir: &Path) {
+        self.jma.restore_persisted_state_from_dir(dir);
+        let path = dir.join("gateway_state.json");
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(snap) = serde_json::from_str::<PersistedGatewayState>(&raw) else {
+            tracing::warn!("Failed to parse persisted gateway state at {:?}", path);
+            return;
+        };
+        {
+            let mut kma = self.kma.write().unwrap();
+            kma.latest_pews_event = snap.kma_latest_pews_event;
+            kma.pews_detail_key = snap.kma_pews_detail_key;
+            kma.pews_detail_original = snap.kma_pews_detail_original;
+            kma.accepted_frames = snap.kma_accepted_frames;
+        }
+        {
+            let mut fs = self.sasno_fs.write().unwrap();
+            fs.latest_event = snap.sasno_latest_event;
+            fs.latest_fingerprint = snap.sasno_latest_fingerprint;
+            fs.latest_document_event_id = snap.sasno_latest_document_event_id;
+            fs.seen_fingerprints.clear();
+            for fp in snap.sasno_seen_fingerprints {
+                fs.seen_fingerprints.push_back(fp);
+                while fs.seen_fingerprints.len() > 256 {
+                    fs.seen_fingerprints.pop_front();
+                }
+            }
+        }
+        {
+            let mut io = self.sidesis_io.write().unwrap();
+            io.latest_event = snap.sidesis_latest_event;
+            io.latest_fingerprint = snap.sidesis_latest_fingerprint;
+            io.seen_fingerprints.clear();
+            for fp in snap.sidesis_seen_fingerprints {
+                io.seen_fingerprints.push_back(fp);
+                while io.seen_fingerprints.len() > 256 {
+                    io.seen_fingerprints.pop_front();
+                }
+            }
+        }
+        {
+            let mut cap = self.sasmex_cap.write().unwrap();
+            cap.latest_event = snap.cap_latest_event;
+            cap.latest_fingerprint = snap.cap_latest_fingerprint;
+            cap.recent_fingerprints.clear();
+            for fp in snap.cap_recent_fingerprints {
+                cap.recent_fingerprints.push_back(fp);
+                while cap.recent_fingerprints.len() > 256 {
+                    cap.recent_fingerprints.pop_front();
+                }
+            }
+        }
+        if let Some(rc) = snap.runtime_config_override {
+            let mut cfg = self.config.write().unwrap();
+            cfg.kma_enabled = rc.kma_enabled;
+            cfg.sasmex_enabled = rc.sasmex_enabled;
+            if rc.sasno_primary_source == "firestore" || rc.sasno_primary_source == "socket-io" {
+                cfg.sasno_primary_source = rc.sasno_primary_source;
+            }
+            cfg.dual_monitor_enabled = rc.dual_monitor_enabled;
+            if rc.sasno_poll_seconds >= 1.0 {
+                cfg.sasno_poll_seconds = rc.sasno_poll_seconds;
+            }
+            if (0..=10).contains(&rc.target_lag_seconds) {
+                cfg.target_lag_seconds = rc.target_lag_seconds;
+            }
+            if rc.stale_after_seconds >= 2.0 {
+                cfg.stale_after_seconds = rc.stale_after_seconds;
+            }
+            if rc.heartbeat_seconds >= 5.0 {
+                cfg.heartbeat_seconds = rc.heartbeat_seconds;
+            }
+            if rc.max_clients >= 1 {
+                cfg.max_clients = rc.max_clients;
+            }
+        }
+        self.proxy_monitor.restore_custom_and_overrides(
+            snap.custom_proxy_nodes,
+            snap.proxy_node_enabled_overrides,
+        );
+        {
+            let mut feed = self.commission_feed.lock().unwrap();
+            feed.clear();
+            let mut max_id = snap.next_post_id;
+            for p in snap.commission_feed.into_iter().take(COMMISSION_FEED_CAP) {
+                max_id = max_id.max(p.id + 1);
+                feed.push_back(CommissionPost::from(p));
+            }
+            if max_id > 1 {
+                self.next_post_id.store(max_id, Ordering::Relaxed);
+            }
+        }
+        tracing::info!("Restored persisted gateway state from {:?}", path);
+    }
+
+    pub fn save_persistent_state(&self) {
+        let Some(dir) = Self::state_dir() else {
+            return;
+        };
+        self.save_persistent_state_to_dir(&dir);
+    }
+
+    pub fn save_persistent_state_to_dir(&self, dir: &Path) {
+        let _ = std::fs::create_dir_all(dir);
+        let (kma_latest_pews_event, kma_pews_detail_key, kma_pews_detail_original, kma_accepted_frames) = {
+            let kma = self.kma.read().unwrap();
+            (
+                kma.latest_pews_event.clone(),
+                kma.pews_detail_key.clone(),
+                kma.pews_detail_original.clone(),
+                kma.accepted_frames,
+            )
+        };
+        let (sasno_latest_event, sasno_latest_fingerprint, sasno_latest_document_event_id, sasno_seen_fingerprints) = {
+            let fs = self.sasno_fs.read().unwrap();
+            (
+                fs.latest_event.clone(),
+                fs.latest_fingerprint.clone(),
+                fs.latest_document_event_id.clone(),
+                fs.seen_fingerprints.iter().cloned().collect(),
+            )
+        };
+        let (sidesis_latest_event, sidesis_latest_fingerprint, sidesis_seen_fingerprints) = {
+            let io = self.sidesis_io.read().unwrap();
+            (
+                io.latest_event.clone(),
+                io.latest_fingerprint.clone(),
+                io.seen_fingerprints.iter().cloned().collect(),
+            )
+        };
+        let (cap_latest_event, cap_latest_fingerprint, cap_recent_fingerprints) = {
+            let cap = self.sasmex_cap.read().unwrap();
+            (
+                cap.latest_event.clone(),
+                cap.latest_fingerprint.clone(),
+                cap.recent_fingerprints.iter().cloned().collect(),
+            )
+        };
+        let runtime_config_override = {
+            let cfg = self.config.read().unwrap();
+            Some(PersistedRuntimeConfig {
+                kma_enabled: cfg.kma_enabled,
+                sasmex_enabled: cfg.sasmex_enabled,
+                sasno_primary_source: cfg.sasno_primary_source.clone(),
+                dual_monitor_enabled: cfg.dual_monitor_enabled,
+                sasno_poll_seconds: cfg.sasno_poll_seconds,
+                target_lag_seconds: cfg.target_lag_seconds,
+                stale_after_seconds: cfg.stale_after_seconds,
+                heartbeat_seconds: cfg.heartbeat_seconds,
+                max_clients: cfg.max_clients,
+            })
+        };
+        let (custom_proxy_nodes, proxy_node_enabled_overrides) =
+            self.proxy_monitor.export_custom_and_overrides();
+        let commission_feed: Vec<PersistedCommissionPost> = {
+            let feed = self.commission_feed.lock().unwrap();
+            feed.iter()
+                .take(COMMISSION_FEED_CAP)
+                .map(PersistedCommissionPost::from)
+                .collect()
+        };
+        let snap = PersistedGatewayState {
+            kma_latest_pews_event,
+            kma_pews_detail_key,
+            kma_pews_detail_original,
+            kma_accepted_frames,
+            sasno_latest_event,
+            sasno_latest_fingerprint,
+            sasno_latest_document_event_id,
+            sasno_seen_fingerprints,
+            sidesis_latest_event,
+            sidesis_latest_fingerprint,
+            sidesis_seen_fingerprints,
+            cap_latest_event,
+            cap_latest_fingerprint,
+            cap_recent_fingerprints,
+            next_post_id: self.next_post_id.load(Ordering::Relaxed),
+            commission_feed,
+            runtime_config_override,
+            custom_proxy_nodes,
+            proxy_node_enabled_overrides,
+        };
+        let path = dir.join("gateway_state.json");
+        let tmp = dir.join("gateway_state.json.tmp");
+        if let Ok(bytes) = serde_json::to_vec(&snap) {
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
         }
     }
 
@@ -1718,6 +2045,8 @@ impl GatewayState {
                 let _ = std::fs::rename(&tmp_path, &path);
             }
         }
+        self.save_persistent_state();
+        self.jma.save_persisted_state();
     }
 
     fn spawn_history_saver(self: &Arc<Self>) {
@@ -1850,8 +2179,7 @@ impl GatewayState {
                     };
                     if entered_degraded {
                         let status_code = state.kma.read().unwrap().last_official_status;
-                        state.restore_probe_history();
-        state.push_commission(
+                        state.push_commission(
                             "KMA-STATION",
                             "WARN",
                             "[降级] KMA PEWS 连续拉帧失败",
@@ -2112,6 +2440,9 @@ impl GatewayState {
         self.mark_sasno_contact(Some("实时数据同步".to_string()));
 
         let should_publish = self.sasno_fs.write().unwrap().accept_document(&mut event, fp, now);
+        if should_publish {
+            self.save_persistent_state();
+        }
         let event_id = event
             .get("eventId")
             .and_then(Value::as_str)
@@ -2823,6 +3154,7 @@ impl GatewayState {
                                     };
 
                                     if is_new {
+                                        state.save_persistent_state();
                                         let (is_primary, dual_on) = {
                                             let cfg = state.config.read().unwrap();
                                             (
@@ -3182,6 +3514,7 @@ impl GatewayState {
         };
 
         if is_new {
+            self.save_persistent_state();
             // CAP events are archived only, not sent to live client WebSocket
             let emitted = json!({
                 "type": "update",

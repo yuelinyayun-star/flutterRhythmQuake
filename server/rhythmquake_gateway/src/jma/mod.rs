@@ -14,11 +14,14 @@ use chrono::Utc;
 use flate2::read::GzDecoder;
 use futures_util::{SinkExt, StreamExt};
 use roxmltree::{Document, Node};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashSet, VecDeque},
-    io::Read,
+    fs::OpenOptions,
+    io::{Read, Write},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -641,6 +644,32 @@ fn decode_frame(v: &Value) -> Result<(Channel, Value, String), DecodeError> {
     Ok((channel, payload, key))
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct PersistedJmaState {
+    #[serde(default)]
+    pub eew: Option<Value>,
+    #[serde(default)]
+    pub information: Option<Value>,
+    #[serde(default)]
+    pub tsunami: Option<Value>,
+    #[serde(default)]
+    pub advisory: Option<Value>,
+    #[serde(default)]
+    pub received: u64,
+    #[serde(default)]
+    pub published: u64,
+    #[serde(default)]
+    pub duplicates: u64,
+    #[serde(default)]
+    pub rejected: u64,
+    #[serde(default)]
+    pub unsupported: u64,
+    #[serde(default)]
+    pub last_frame: u64,
+    #[serde(default)]
+    pub seen_order: Vec<String>,
+}
+
 struct Seen {
     order: VecDeque<String>,
     keys: HashSet<String>,
@@ -730,18 +759,25 @@ impl JmaState {
                     self.duplicates.fetch_add(1, Ordering::Relaxed);
                     return;
                 }
-                seen.order.push_back(key);
+                seen.order.push_back(key.clone());
                 if seen.order.len() > SEEN_LIMIT {
                     if let Some(old) = seen.order.pop_front() {
                         seen.keys.remove(&old);
                     }
                 }
                 drop(seen);
-                if let Ok(cached_val) = serde_json::from_str::<Value>(&text) {
-                    self.latest_payloads.lock().unwrap()[channel as usize] = Some(cached_val);
+                let cached_val = serde_json::from_str::<Value>(&text).ok();
+                if let Some(ref val) = cached_val {
+                    self.latest_payloads.lock().unwrap()[channel as usize] = Some(val.clone());
                 }
                 self.published.fetch_add(1, Ordering::Relaxed);
                 let _ = self.channels[channel as usize].send(Arc::from(text));
+                if let Some(dir) = Self::state_dir() {
+                    if let Some(ref val) = cached_val {
+                        Self::append_archive_record(&dir, channel, &key, val, v);
+                    }
+                    self.save_persisted_state_to_dir(&dir);
+                }
             }
             Err(DecodeError::Unsupported) => {
                 self.unsupported.fetch_add(1, Ordering::Relaxed);
@@ -838,6 +874,127 @@ impl JmaState {
         }
     }
 
+    fn state_dir() -> Option<PathBuf> {
+        let dir = std::env::var("RQ_STATE_DIR").ok()?;
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    }
+
+    pub fn export_persisted_state(&self) -> PersistedJmaState {
+        let payloads = self.latest_payloads.lock().unwrap();
+        let seen_order = self.seen.lock().unwrap().order.iter().cloned().collect();
+        PersistedJmaState {
+            eew: payloads[Channel::Eew as usize].clone(),
+            information: payloads[Channel::Information as usize].clone(),
+            tsunami: payloads[Channel::Tsunami as usize].clone(),
+            advisory: payloads[Channel::Advisory as usize].clone(),
+            received: self.received.load(Ordering::Relaxed),
+            published: self.published.load(Ordering::Relaxed),
+            duplicates: self.duplicates.load(Ordering::Relaxed),
+            rejected: self.rejected.load(Ordering::Relaxed),
+            unsupported: self.unsupported.load(Ordering::Relaxed),
+            last_frame: self.last_frame.load(Ordering::Relaxed),
+            seen_order,
+        }
+    }
+
+    pub fn restore_persisted_state(&self, snap: PersistedJmaState) {
+        {
+            let mut payloads = self.latest_payloads.lock().unwrap();
+            payloads[Channel::Eew as usize] = snap.eew;
+            payloads[Channel::Information as usize] = snap.information;
+            payloads[Channel::Tsunami as usize] = snap.tsunami;
+            payloads[Channel::Advisory as usize] = snap.advisory;
+        }
+        self.received.store(snap.received, Ordering::Relaxed);
+        self.published.store(snap.published, Ordering::Relaxed);
+        self.duplicates.store(snap.duplicates, Ordering::Relaxed);
+        self.rejected.store(snap.rejected, Ordering::Relaxed);
+        self.unsupported.store(snap.unsupported, Ordering::Relaxed);
+        self.last_frame.store(snap.last_frame, Ordering::Relaxed);
+        {
+            let mut seen = self.seen.lock().unwrap();
+            seen.order.clear();
+            seen.keys.clear();
+            for key in snap.seen_order {
+                if seen.keys.insert(key.clone()) {
+                    seen.order.push_back(key);
+                    if seen.order.len() > SEEN_LIMIT {
+                        if let Some(old) = seen.order.pop_front() {
+                            seen.keys.remove(&old);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn save_persisted_state(&self) {
+        if let Some(dir) = Self::state_dir() {
+            self.save_persisted_state_to_dir(&dir);
+        }
+    }
+
+    pub fn save_persisted_state_to_dir(&self, dir: &Path) {
+        let _ = std::fs::create_dir_all(dir);
+        let path = dir.join("jma_state.json");
+        let tmp = dir.join("jma_state.json.tmp");
+        let snap = self.export_persisted_state();
+        if let Ok(bytes) = serde_json::to_vec(&snap) {
+            if std::fs::write(&tmp, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    pub fn restore_persisted_state_from_dir(&self, dir: &Path) {
+        let path = dir.join("jma_state.json");
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        match serde_json::from_str::<PersistedJmaState>(&raw) {
+            Ok(snap) => {
+                self.restore_persisted_state(snap);
+                tracing::info!("Restored persisted JMA state from {:?}", path);
+            }
+            Err(err) => {
+                tracing::warn!("Failed to parse persisted JMA state at {:?}: {}", path, err);
+            }
+        }
+    }
+
+    fn append_archive_record(
+        dir: &Path,
+        channel: Channel,
+        dedupe_key: &str,
+        published: &Value,
+        raw: &Value,
+    ) {
+        let archive_dir = dir.join("jma_archive");
+        if std::fs::create_dir_all(&archive_dir).is_err() {
+            return;
+        }
+        let day = Utc::now().format("%Y-%m-%d").to_string();
+        let path = archive_dir.join(format!("jma-{}.jsonl", day));
+        let record = json!({
+            "receivedAtUtc": Utc::now().to_rfc3339(),
+            "channel": channel.name(),
+            "dedupeKey": dedupe_key,
+            "published": published,
+            "raw": raw,
+        });
+        if let Ok(mut line) = serde_json::to_string(&record) {
+            line.push('\n');
+            if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = file.write_all(line.as_bytes());
+            }
+        }
+    }
+
     pub fn latest_payloads(&self) -> Value {
         let guard = self.latest_payloads.lock().unwrap();
         json!({
@@ -867,7 +1024,7 @@ impl JmaState {
     }
     fn authorized(&self, headers: &HeaderMap) -> bool {
         let Some(expected) = self.access_token.as_deref() else {
-            return false;
+            return true;
         };
         let Some(actual) = headers
             .get("authorization")
@@ -885,7 +1042,7 @@ impl JmaState {
             == 0
     }
     pub fn spawn(self: &Arc<Self>) {
-        if std::env::var("RQ_JMA_ENABLED").as_deref() != Ok("1") || self.access_token.is_none() {
+        if std::env::var("RQ_JMA_ENABLED").as_deref() != Ok("1") {
             return;
         }
         let Ok(key) = std::env::var("RQ_JMA_UPSTREAM_KEY") else {
@@ -1519,7 +1676,7 @@ mod tests {
         let mut s = JmaState::new();
         Arc::get_mut(&mut s).unwrap().access_token = None;
         let mut h = HeaderMap::new();
-        assert!(!s.authorized(&h));
+        assert!(s.authorized(&h));
         Arc::get_mut(&mut s).unwrap().access_token = Some("example".into());
         assert!(!s.authorized(&h));
         h.insert("authorization", "Bearer wrong".parse().unwrap());

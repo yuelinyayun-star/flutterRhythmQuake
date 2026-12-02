@@ -33,6 +33,7 @@ use crate::state::{ClientInfo, GatewayState, RuntimeConfig};
 
 const INTERKNOT_HTML: &str = include_str!("interknot_ui.html");
 const APP_ICON_PNG: &[u8] = include_bytes!("app_icon.png");
+const INTERKNOT_BG_WEBP: &[u8] = include_bytes!("interknot_bg.webp");
 const MAX_INTERKNOT_WS_CLIENTS: usize = 64;
 static INTERKNOT_WS_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -627,6 +628,17 @@ async fn handle_interknot_ping() -> impl IntoResponse {
     )
 }
 
+async fn handle_interknot_bg() -> impl IntoResponse {
+    (
+        StatusCode::OK,
+        [
+            ("Content-Type", "image/webp"),
+            ("Cache-Control", "public, max-age=86400"),
+        ],
+        INTERKNOT_BG_WEBP,
+    )
+}
+
 async fn handle_interknot_app_icon() -> impl IntoResponse {
     (
         StatusCode::OK,
@@ -960,6 +972,7 @@ async fn handle_admin_config(
             cfg.access_token = v;
         }
     }
+    state.save_persistent_state();
     state.config_notify.notify_waiters();
     state.push_commission(
         "ADMIN",
@@ -1022,6 +1035,9 @@ async fn handle_admin_proxy_toggle(
         return resp;
     }
     let ok = state.proxy_monitor.set_node_enabled(&body.id, body.enabled);
+    if ok {
+        state.save_persistent_state();
+    }
     admin_json_resp(
         StatusCode::OK,
         json!({ "status": if ok { "ok" } else { "not_found" } }),
@@ -1176,6 +1192,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/interknot/", get(handle_interknot_ui))
         .route("/interknot/admin", get(handle_interknot_ui))
         .route("/interknot/app-icon.png", get(handle_interknot_app_icon))
+        .route("/interknot/bg.webp", get(handle_interknot_bg))
         .route("/favicon.ico", get(handle_interknot_app_icon))
         .route("/interknot/ping", get(handle_interknot_ping))
         .route("/status", get(handle_interknot_ui))
@@ -1789,5 +1806,54 @@ mod tests {
         let sanitized = sanitize_public_error(Some(429), Some("GET https://internal/secret failed"), Some(60.0)).unwrap();
         assert!(sanitized.contains("429"));
         assert!(!sanitized.contains("internal/secret"));
+    }
+
+    #[test]
+    fn gateway_and_jma_state_persist_and_commission_feed_capped_at_10() {
+        let dir = std::env::temp_dir().join(format!(
+            "rq_persist_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let state1 = GatewayState::new(RuntimeConfig::from_env());
+        for i in 1..=15 {
+            state1.push_commission(
+                "SYSTEM",
+                "INFO",
+                format!("Post #{}", i),
+                format!("Summary #{}", i),
+                json!({ "idx": i }),
+            );
+        }
+        assert_eq!(state1.commission_feed.lock().unwrap().len(), 10);
+        state1.kma.write().unwrap().latest_pews_event = Some(json!({ "type": "pews_binary", "event": "KMA1" }));
+        state1.sasno_fs.write().unwrap().latest_event = Some(json!({ "eventId": "SASNO1" }));
+        state1.jma.restore_persisted_state(crate::jma::PersistedJmaState {
+            information: Some(json!({ "type": "earthquake", "eventId": "JMA1" })),
+            received: 7,
+            published: 5,
+            seen_order: vec!["k1".to_string(), "k2".to_string()],
+            ..Default::default()
+        });
+        state1.save_persistent_state_to_dir(&dir);
+        state1.jma.save_persisted_state_to_dir(&dir);
+
+        let state2 = GatewayState::new(RuntimeConfig::from_env());
+        state2.restore_persistent_state_from_dir(&dir);
+        assert_eq!(state2.commission_feed.lock().unwrap().len(), 10);
+        assert_eq!(state2.commission_feed.lock().unwrap()[0].title, "Post #15");
+        assert_eq!(
+            state2.kma.read().unwrap().latest_pews_event.as_ref().unwrap()["event"],
+            "KMA1"
+        );
+        assert_eq!(
+            state2.sasno_fs.read().unwrap().latest_event.as_ref().unwrap()["eventId"],
+            "SASNO1"
+        );
+        assert_eq!(state2.jma.latest_payloads()["information"]["eventId"], "JMA1");
+        assert_eq!(state2.jma.health()["published"], 5);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
