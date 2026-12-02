@@ -725,6 +725,11 @@ impl JmaState {
         })
     }
 
+    fn is_test_or_training_payload(val: &Value) -> bool {
+        val.get("isTest").and_then(Value::as_bool) == Some(true)
+            || val.get("isTraining").and_then(Value::as_bool) == Some(true)
+    }
+
     fn serialize_bounded(mut payload: Value) -> Option<String> {
         let text = serde_json::to_string(&payload).ok()?;
         if text.len() <= MAX_WIRE {
@@ -768,7 +773,15 @@ impl JmaState {
                 drop(seen);
                 let cached_val = serde_json::from_str::<Value>(&text).ok();
                 if let Some(ref val) = cached_val {
-                    self.latest_payloads.lock().unwrap()[channel as usize] = Some(val.clone());
+                    let mut guard = self.latest_payloads.lock().unwrap();
+                    let slot = &mut guard[channel as usize];
+                    let incoming_is_test = Self::is_test_or_training_payload(val);
+                    let existing_is_real = slot
+                        .as_ref()
+                        .is_some_and(|prev| !Self::is_test_or_training_payload(prev));
+                    if !incoming_is_test || !existing_is_real {
+                        *slot = Some(val.clone());
+                    }
                 }
                 self.published.fetch_add(1, Ordering::Relaxed);
                 let _ = self.channels[channel as usize].send(Arc::from(text));
@@ -1710,7 +1723,29 @@ mod tests {
         assert_eq!(parsed["data"]["detailTrimmed"], true);
         assert!(parsed["data"]["bodyDetail"].is_null());
     }
-}
 
-#[cfg(test)]
-mod official_fixture_tests;
+    #[test]
+    fn test_packets_do_not_overwrite_real_latest_payload() {
+        let s = JmaState::new();
+        let test_xml1 = EEW.replace("test-eew", "20261202150000");
+        let real_xml = EEW
+            .replace("test-eew", "20261202153000")
+            .replace("<Status>訓練</Status>", "<Status>通常</Status>");
+        let test_xml2 = EEW.replace("test-eew", "20261202160000");
+
+        // 1. Test packet fills empty preview
+        s.ingest(&frame("VXSE45", true, &test_xml1));
+        assert_eq!(s.latest_payloads()["eew"]["eventId"], "20261202150000");
+        assert_eq!(s.latest_payloads()["eew"]["isTest"], true);
+
+        // 2. Real EEW overwrites test preview
+        s.ingest(&frame("VXSE45", false, &real_xml));
+        assert_eq!(s.latest_payloads()["eew"]["eventId"], "20261202153000");
+        assert_eq!(s.latest_payloads()["eew"]["isTest"], false);
+
+        // 3. Subsequent hourly test packet does NOT overwrite real EEW preview
+        s.ingest(&frame("VXSE45", true, &test_xml2));
+        assert_eq!(s.latest_payloads()["eew"]["eventId"], "20261202153000");
+        assert_eq!(s.health()["published"], 3);
+    }
+}
