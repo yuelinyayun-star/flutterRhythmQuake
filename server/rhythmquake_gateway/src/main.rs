@@ -893,6 +893,16 @@ async fn handle_interknot_status(
             "compareArchive": if is_admin { state.compare_archive.status() } else { Value::Null },
             "proxyMatrix": state.proxy_monitor.summary_json(is_admin),
             "apiLatestPayloads": api_latest_payloads,
+            "upstreamRecentPushes": if is_admin {
+                json!({
+                    "dmdss": state.jma.recent_upstream_pushes(),
+                    "sasnoFs": state.sasno_fs.read().unwrap().recent_upstream_pushes.iter().cloned().collect::<Vec<Value>>(),
+                    "sidesisIo": state.sidesis_io.read().unwrap().recent_upstream_pushes.iter().cloned().collect::<Vec<Value>>(),
+                    "sasmexCap": state.sasmex_cap.read().unwrap().recent_upstream_pushes.iter().cloned().collect::<Vec<Value>>(),
+                })
+            } else {
+                Value::Null
+            },
             "totalClients": client_list.len(),
             "clientHistory": client_history,
             "channelCounts": channel_counts,

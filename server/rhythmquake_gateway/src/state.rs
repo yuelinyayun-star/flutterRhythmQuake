@@ -214,6 +214,7 @@ struct PersistedProbeHistory {
 }
 
 pub const COMMISSION_FEED_CAP: usize = 10;
+pub const RECENT_UPSTREAM_PUSHES_CAP: usize = 5;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedCommissionPost {
@@ -310,6 +311,12 @@ struct PersistedGatewayState {
     #[serde(default)]
     cap_recent_fingerprints: Vec<String>,
     #[serde(default)]
+    sasno_recent_upstream_pushes: Vec<Value>,
+    #[serde(default)]
+    sidesis_recent_upstream_pushes: Vec<Value>,
+    #[serde(default)]
+    cap_recent_upstream_pushes: Vec<Value>,
+    #[serde(default)]
     next_post_id: u64,
     #[serde(default)]
     commission_feed: Vec<PersistedCommissionPost>,
@@ -396,6 +403,7 @@ pub struct SasnoFirestoreState {
     pub next_attempt_at: Option<String>,
     pub highest_epoch_ms: i64,
     pub seen_fingerprints: VecDeque<String>,
+    pub recent_upstream_pushes: VecDeque<Value>,
     pub history: VecDeque<HealthSample>,
     pub last_sample_instant: Option<Instant>,
     pub was_degraded: bool,
@@ -426,6 +434,7 @@ impl Default for SasnoFirestoreState {
             next_attempt_at: None,
             highest_epoch_ms: 0,
             seen_fingerprints: VecDeque::new(),
+            recent_upstream_pushes: VecDeque::with_capacity(RECENT_UPSTREAM_PUSHES_CAP + 1),
             history: VecDeque::with_capacity(HEALTH_HISTORY_CAP),
             last_sample_instant: None,
             was_degraded: false,
@@ -567,6 +576,7 @@ pub struct SidesisRealtimeState {
     pub duplicate_eew_frames: u64,
     pub last_business_at: Option<DateTime<Utc>>,
     pub seen_fingerprints: VecDeque<String>,
+    pub recent_upstream_pushes: VecDeque<Value>,
     pub history: VecDeque<HealthSample>,
     pub last_sample_instant: Option<Instant>,
 }
@@ -637,6 +647,7 @@ pub struct SasmexCapState {
     pub known_alert_summaries: BTreeMap<String, String>,
     pub event_fingerprints: BTreeMap<String, String>,
     pub recent_fingerprints: VecDeque<String>,
+    pub recent_upstream_pushes: VecDeque<Value>,
     pub history: VecDeque<HealthSample>,
 }
 
@@ -1796,6 +1807,10 @@ impl GatewayState {
                     fs.seen_fingerprints.pop_front();
                 }
             }
+            fs.recent_upstream_pushes.clear();
+            for item in snap.sasno_recent_upstream_pushes.into_iter().take(RECENT_UPSTREAM_PUSHES_CAP) {
+                fs.recent_upstream_pushes.push_back(item);
+            }
         }
         {
             let mut io = self.sidesis_io.write().unwrap();
@@ -1808,6 +1823,10 @@ impl GatewayState {
                     io.seen_fingerprints.pop_front();
                 }
             }
+            io.recent_upstream_pushes.clear();
+            for item in snap.sidesis_recent_upstream_pushes.into_iter().take(RECENT_UPSTREAM_PUSHES_CAP) {
+                io.recent_upstream_pushes.push_back(item);
+            }
         }
         {
             let mut cap = self.sasmex_cap.write().unwrap();
@@ -1819,6 +1838,10 @@ impl GatewayState {
                 while cap.recent_fingerprints.len() > 256 {
                     cap.recent_fingerprints.pop_front();
                 }
+            }
+            cap.recent_upstream_pushes.clear();
+            for item in snap.cap_recent_upstream_pushes.into_iter().take(RECENT_UPSTREAM_PUSHES_CAP) {
+                cap.recent_upstream_pushes.push_back(item);
             }
         }
         if let Some(rc) = snap.runtime_config_override {
@@ -1882,29 +1905,32 @@ impl GatewayState {
                 kma.accepted_frames,
             )
         };
-        let (sasno_latest_event, sasno_latest_fingerprint, sasno_latest_document_event_id, sasno_seen_fingerprints) = {
+        let (sasno_latest_event, sasno_latest_fingerprint, sasno_latest_document_event_id, sasno_seen_fingerprints, sasno_recent_upstream_pushes) = {
             let fs = self.sasno_fs.read().unwrap();
             (
                 fs.latest_event.clone(),
                 fs.latest_fingerprint.clone(),
                 fs.latest_document_event_id.clone(),
                 fs.seen_fingerprints.iter().cloned().collect(),
+                fs.recent_upstream_pushes.iter().take(RECENT_UPSTREAM_PUSHES_CAP).cloned().collect(),
             )
         };
-        let (sidesis_latest_event, sidesis_latest_fingerprint, sidesis_seen_fingerprints) = {
+        let (sidesis_latest_event, sidesis_latest_fingerprint, sidesis_seen_fingerprints, sidesis_recent_upstream_pushes) = {
             let io = self.sidesis_io.read().unwrap();
             (
                 io.latest_event.clone(),
                 io.latest_fingerprint.clone(),
                 io.seen_fingerprints.iter().cloned().collect(),
+                io.recent_upstream_pushes.iter().take(RECENT_UPSTREAM_PUSHES_CAP).cloned().collect(),
             )
         };
-        let (cap_latest_event, cap_latest_fingerprint, cap_recent_fingerprints) = {
+        let (cap_latest_event, cap_latest_fingerprint, cap_recent_fingerprints, cap_recent_upstream_pushes) = {
             let cap = self.sasmex_cap.read().unwrap();
             (
                 cap.latest_event.clone(),
                 cap.latest_fingerprint.clone(),
                 cap.recent_fingerprints.iter().cloned().collect(),
+                cap.recent_upstream_pushes.iter().take(RECENT_UPSTREAM_PUSHES_CAP).cloned().collect(),
             )
         };
         let runtime_config_override = {
@@ -1945,6 +1971,9 @@ impl GatewayState {
             cap_latest_event,
             cap_latest_fingerprint,
             cap_recent_fingerprints,
+            sasno_recent_upstream_pushes,
+            sidesis_recent_upstream_pushes,
+            cap_recent_upstream_pushes,
             next_post_id: self.next_post_id.load(Ordering::Relaxed),
             commission_feed,
             runtime_config_override,
@@ -2441,6 +2470,18 @@ impl GatewayState {
 
         let should_publish = self.sasno_fs.write().unwrap().accept_document(&mut event, fp, now);
         if should_publish {
+            {
+                let mut fs = self.sasno_fs.write().unwrap();
+                fs.recent_upstream_pushes.push_front(json!({
+                    "receivedAtUtc": received_at_utc,
+                    "source": "sasno-firestore",
+                    "eventId": event.get("eventId"),
+                    "payload": event,
+                }));
+                while fs.recent_upstream_pushes.len() > RECENT_UPSTREAM_PUSHES_CAP {
+                    fs.recent_upstream_pushes.pop_back();
+                }
+            }
             self.save_persistent_state();
         }
         let event_id = event
@@ -3147,6 +3188,15 @@ impl GatewayState {
                                             }
                                             io.latest_event = Some(event.clone());
                                             io.latest_fingerprint = Some(fp);
+                                            io.recent_upstream_pushes.push_front(json!({
+                                                "receivedAtUtc": now.to_rfc3339(),
+                                                "source": "sidesis-socketio",
+                                                "eventId": event.get("eventId"),
+                                                "payload": event,
+                                            }));
+                                            while io.recent_upstream_pushes.len() > RECENT_UPSTREAM_PUSHES_CAP {
+                                                io.recent_upstream_pushes.pop_back();
+                                            }
                                             io.last_change_at = Some(now);
                                             io.accepted_updates += 1;
                                             true
@@ -3507,6 +3557,15 @@ impl GatewayState {
                 }
                 st.latest_event = Some(client_event.clone());
                 st.latest_fingerprint = Some(fp);
+                st.recent_upstream_pushes.push_front(json!({
+                    "receivedAtUtc": now.to_rfc3339(),
+                    "source": "sasmex-cap",
+                    "eventId": client_event.get("eventId"),
+                    "payload": client_event,
+                }));
+                while st.recent_upstream_pushes.len() > RECENT_UPSTREAM_PUSHES_CAP {
+                    st.recent_upstream_pushes.pop_back();
+                }
                 st.last_change_at = Some(now);
                 st.accepted_updates += 1;
                 true

@@ -38,6 +38,7 @@ const MAX_XML: usize = 8 * 1024 * 1024;
 const SEEN_LIMIT: usize = 2048;
 const CHANNEL_COUNT: usize = 4;
 const CHANNEL_CAPACITY: usize = 64;
+const RECENT_UPSTREAM_CAP: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Channel {
@@ -668,6 +669,8 @@ pub struct PersistedJmaState {
     pub last_frame: u64,
     #[serde(default)]
     pub seen_order: Vec<String>,
+    #[serde(default)]
+    pub recent_upstream_pushes: Vec<Value>,
 }
 
 struct Seen {
@@ -677,6 +680,7 @@ struct Seen {
 pub struct JmaState {
     channels: [broadcast::Sender<Arc<str>>; CHANNEL_COUNT],
     latest_payloads: Mutex<[Option<Value>; CHANNEL_COUNT]>,
+    recent_upstream_pushes: Mutex<VecDeque<Value>>,
     history: Mutex<VecDeque<HealthSample>>,
     last_latency_ms: Mutex<Option<f64>>,
     last_http_status: AtomicU64,
@@ -700,6 +704,7 @@ impl JmaState {
         Arc::new(Self {
             channels: std::array::from_fn(|_| broadcast::channel(CHANNEL_CAPACITY).0),
             latest_payloads: Mutex::new([None, None, None, None]),
+            recent_upstream_pushes: Mutex::new(VecDeque::with_capacity(RECENT_UPSTREAM_CAP + 1)),
             history: Mutex::new(VecDeque::new()),
             last_latency_ms: Mutex::new(None),
             last_http_status: AtomicU64::new(0),
@@ -725,9 +730,13 @@ impl JmaState {
         })
     }
 
-    fn is_test_or_training_payload(val: &Value) -> bool {
-        val.get("isTest").and_then(Value::as_bool) == Some(true)
-            || val.get("isTraining").and_then(Value::as_bool) == Some(true)
+    fn is_delivery_test_telegram(val: &Value) -> bool {
+        let product = val.get("product").and_then(Value::as_str).unwrap_or("");
+        let title = val
+            .pointer("/data/title")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        product == "VXSE42" || title.contains("配信テスト")
     }
 
     fn serialize_bounded(mut payload: Value) -> Option<String> {
@@ -772,22 +781,38 @@ impl JmaState {
                 }
                 drop(seen);
                 let cached_val = serde_json::from_str::<Value>(&text).ok();
+                let is_delivery_test = cached_val
+                    .as_ref()
+                    .is_some_and(Self::is_delivery_test_telegram);
                 if let Some(ref val) = cached_val {
-                    let mut guard = self.latest_payloads.lock().unwrap();
-                    let slot = &mut guard[channel as usize];
-                    let incoming_is_test = Self::is_test_or_training_payload(val);
-                    let existing_is_real = slot
-                        .as_ref()
-                        .is_some_and(|prev| !Self::is_test_or_training_payload(prev));
-                    if !incoming_is_test || !existing_is_real {
-                        *slot = Some(val.clone());
+                    if !is_delivery_test {
+                        self.latest_payloads.lock().unwrap()[channel as usize] = Some(val.clone());
+                        let entry = json!({
+                            "receivedAtUtc": Utc::now().to_rfc3339(),
+                            "channel": channel.name(),
+                            "product": val.get("product"),
+                            "eventId": val.get("eventId"),
+                            "serial": val.get("serial"),
+                            "reportStatus": val.get("reportStatus"),
+                            "isTest": val.get("isTest"),
+                            "isTraining": val.get("isTraining"),
+                            "title": val.pointer("/data/title"),
+                            "payload": val,
+                        });
+                        let mut recent = self.recent_upstream_pushes.lock().unwrap();
+                        recent.push_front(entry);
+                        while recent.len() > RECENT_UPSTREAM_CAP {
+                            recent.pop_back();
+                        }
                     }
                 }
                 self.published.fetch_add(1, Ordering::Relaxed);
                 let _ = self.channels[channel as usize].send(Arc::from(text));
                 if let Some(dir) = Self::state_dir() {
-                    if let Some(ref val) = cached_val {
-                        Self::append_archive_record(&dir, channel, &key, val, v);
+                    if !is_delivery_test {
+                        if let Some(ref val) = cached_val {
+                            Self::append_archive_record(&dir, channel, &key, val, v);
+                        }
                     }
                     self.save_persisted_state_to_dir(&dir);
                 }
@@ -900,6 +925,14 @@ impl JmaState {
     pub fn export_persisted_state(&self) -> PersistedJmaState {
         let payloads = self.latest_payloads.lock().unwrap();
         let seen_order = self.seen.lock().unwrap().order.iter().cloned().collect();
+        let recent_upstream_pushes = self
+            .recent_upstream_pushes
+            .lock()
+            .unwrap()
+            .iter()
+            .take(RECENT_UPSTREAM_CAP)
+            .cloned()
+            .collect();
         PersistedJmaState {
             eew: payloads[Channel::Eew as usize].clone(),
             information: payloads[Channel::Information as usize].clone(),
@@ -912,16 +945,24 @@ impl JmaState {
             unsupported: self.unsupported.load(Ordering::Relaxed),
             last_frame: self.last_frame.load(Ordering::Relaxed),
             seen_order,
+            recent_upstream_pushes,
         }
     }
 
     pub fn restore_persisted_state(&self, snap: PersistedJmaState) {
         {
             let mut payloads = self.latest_payloads.lock().unwrap();
-            payloads[Channel::Eew as usize] = snap.eew;
-            payloads[Channel::Information as usize] = snap.information;
-            payloads[Channel::Tsunami as usize] = snap.tsunami;
-            payloads[Channel::Advisory as usize] = snap.advisory;
+            payloads[Channel::Eew as usize] = snap.eew.filter(|v| !Self::is_delivery_test_telegram(v));
+            payloads[Channel::Information as usize] = snap.information.filter(|v| !Self::is_delivery_test_telegram(v));
+            payloads[Channel::Tsunami as usize] = snap.tsunami.filter(|v| !Self::is_delivery_test_telegram(v));
+            payloads[Channel::Advisory as usize] = snap.advisory.filter(|v| !Self::is_delivery_test_telegram(v));
+        }
+        {
+            let mut recent = self.recent_upstream_pushes.lock().unwrap();
+            recent.clear();
+            for item in snap.recent_upstream_pushes.into_iter().take(RECENT_UPSTREAM_CAP) {
+                recent.push_back(item);
+            }
         }
         self.received.store(snap.received, Ordering::Relaxed);
         self.published.store(snap.published, Ordering::Relaxed);
@@ -1006,6 +1047,15 @@ impl JmaState {
                 let _ = file.write_all(line.as_bytes());
             }
         }
+    }
+
+    pub fn recent_upstream_pushes(&self) -> Vec<Value> {
+        self.recent_upstream_pushes
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect()
     }
 
     pub fn latest_payloads(&self) -> Value {
@@ -1725,27 +1775,33 @@ mod tests {
     }
 
     #[test]
-    fn test_packets_do_not_overwrite_real_latest_payload() {
+    fn delivery_test_ignored_but_test_and_real_reports_saved_up_to_5() {
         let s = JmaState::new();
-        let test_xml1 = EEW.replace("test-eew", "20261202150000");
-        let real_xml = EEW
-            .replace("test-eew", "20261202153000")
-            .replace("<Status>訓練</Status>", "<Status>通常</Status>");
-        let test_xml2 = EEW.replace("test-eew", "20261202160000");
+        // 1. VXSE42 配信テスト (delivery test) must NOT be saved in latest_payloads or recent_upstream_pushes
+        let delivery_test_xml = EEW
+            .replace("緊急地震速報（地震動予報）", "緊急地震速報配信テスト")
+            .replace("test-eew", "20261202150000")
+            .replace("<Status>訓練</Status>", "<Status>試験</Status>");
+        s.ingest(&frame("VXSE42", true, &delivery_test_xml));
+        assert!(s.latest_payloads()["eew"].is_null());
+        assert_eq!(s.recent_upstream_pushes().len(), 0);
 
-        // 1. Test packet fills empty preview
-        s.ingest(&frame("VXSE45", true, &test_xml1));
-        assert_eq!(s.latest_payloads()["eew"]["eventId"], "20261202150000");
-        assert_eq!(s.latest_payloads()["eew"]["isTest"], true);
+        // 2. VXSE45 訓練報 / 测试报 MUST be saved in latest_payloads and recent_upstream_pushes
+        let training_xml = EEW.replace("test-eew", "20261202151000");
+        s.ingest(&frame("VXSE45", true, &training_xml));
+        assert_eq!(s.latest_payloads()["eew"]["eventId"], "20261202151000");
+        assert_eq!(s.recent_upstream_pushes().len(), 1);
 
-        // 2. Real EEW overwrites test preview
-        s.ingest(&frame("VXSE45", false, &real_xml));
-        assert_eq!(s.latest_payloads()["eew"]["eventId"], "20261202153000");
-        assert_eq!(s.latest_payloads()["eew"]["isTest"], false);
-
-        // 3. Subsequent hourly test packet does NOT overwrite real EEW preview
-        s.ingest(&frame("VXSE45", true, &test_xml2));
-        assert_eq!(s.latest_payloads()["eew"]["eventId"], "20261202153000");
-        assert_eq!(s.health()["published"], 3);
+        // 3. Push 6 more valid reports -> ring buffer capped at 5 newest
+        for i in 1..=6 {
+            let xml = EEW
+                .replace("test-eew", &format!("2026120215{:02}00", 20 + i))
+                .replace("<Status>訓練</Status>", "<Status>通常</Status>");
+            s.ingest(&frame("VXSE45", false, &xml));
+        }
+        let recent = s.recent_upstream_pushes();
+        assert_eq!(recent.len(), 5);
+        assert_eq!(recent[0]["eventId"], "20261202152600");
+        assert_eq!(recent[4]["eventId"], "20261202152200");
     }
 }

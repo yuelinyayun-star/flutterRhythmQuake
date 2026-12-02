@@ -1760,6 +1760,7 @@
       const cap = kma.sasmexCap || {};
       const proxy = data.proxyMatrix || {};
       const latestPayloads = data.apiLatestPayloads || {};
+      const upstreamPushes = data.upstreamRecentPushes || {};
       const nodes = proxy.nodes || [];
       const counts = data.channelCounts || {};
       const feed = data.commissionFeed || [];
@@ -2151,6 +2152,18 @@
             ['累计会话 / 帧数', `${fs.streamSessions ?? 0} / ${fs.framesReceived ?? 0}`],
             ['最近错误', fs.lastError || '无']
           ],
+          payloadTabs: [
+            {
+              label: `最近 5 条上游推送 (${(upstreamPushes.sasnoFs || []).length}/5)`,
+              data: (upstreamPushes.sasnoFs && upstreamPushes.sasnoFs.length > 0)
+                ? upstreamPushes.sasnoFs
+                : { info: '暂无有效上游推送记录（持久化最多保存最近 5 条，已自动忽略心跳/配信测试电文）', source: 'SASNO Firestore', count: 0 }
+            },
+            {
+              label: '数据源运行状态',
+              data: fs
+            }
+          ],
           json: fs
         });
 
@@ -2181,6 +2194,18 @@
             ['累计帧 / 业务帧', `${io.frames ?? 0} / ${io.business_frames ?? 0}`],
             ['最近错误', io.last_error || '无']
           ],
+          payloadTabs: [
+            {
+              label: `最近 5 条上游推送 (${(upstreamPushes.sidesisIo || []).length}/5)`,
+              data: (upstreamPushes.sidesisIo && upstreamPushes.sidesisIo.length > 0)
+                ? upstreamPushes.sidesisIo
+                : { info: '暂无有效上游推送记录（持久化最多保存最近 5 条，已自动忽略心跳/配信测试电文）', source: 'Sidesis Socket.IO', count: 0 }
+            },
+            {
+              label: '数据源运行状态',
+              data: io
+            }
+          ],
           json: io
         });
 
@@ -2209,6 +2234,18 @@
             ['索引数量', `${cap.alertIndexCount ?? 0} 条`],
             ['最近轮询龄', `${cap.lastPollAgeSeconds ?? '--'} s`],
             ['最近错误', cap.lastError || '无']
+          ],
+          payloadTabs: [
+            {
+              label: `最近 5 条上游推送 (${(upstreamPushes.sasmexCap || []).length}/5)`,
+              data: (upstreamPushes.sasmexCap && upstreamPushes.sasmexCap.length > 0)
+                ? upstreamPushes.sasmexCap
+                : { info: '暂无有效上游推送记录（持久化最多保存最近 5 条，已自动忽略心跳/配信测试电文）', source: 'SASMEX CAP', count: 0 }
+            },
+            {
+              label: '数据源运行状态',
+              data: cap
+            }
           ],
           json: cap
         });
@@ -2253,6 +2290,18 @@
             ['接收 / 发布 / 去重', `${jma.received ?? 0} / ${jma.published ?? 0} / ${jma.duplicates ?? 0}`],
             ['拒绝 / 不支持', `${jma.rejected ?? 0} / ${jma.unsupported ?? 0}`],
             ['最近帧龄', jma.lastFrameAgeSeconds != null ? `${jma.lastFrameAgeSeconds} s` : '--']
+          ],
+          payloadTabs: [
+            {
+              label: `最近 5 条上游推送 (${(upstreamPushes.dmdss || []).length}/5)`,
+              data: (upstreamPushes.dmdss && upstreamPushes.dmdss.length > 0)
+                ? upstreamPushes.dmdss
+                : { info: '暂无有效上游推送记录（持久化最多保存最近 5 条，已自动忽略心跳/配信测试电文）', source: 'DM-D.S.S', count: 0 }
+            },
+            {
+              label: '数据源运行状态',
+              data: jma
+            }
           ],
           json: jma
         });
