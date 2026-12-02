@@ -245,7 +245,6 @@ List<SeismicActiveEvent> bindPAlertNativeSourceViews(List<dynamic> rows) {
     final diagnostics =
         _PAlertNativeRuntime._displayValue(row[7]) as Map<String, Object?>;
     final routeA = diagnostics['palert_method'] == 'palert_route_a_v1';
-    if (routeA && diagnostics['horizontal_status'] != 'converged') continue;
     events.add(
       SeismicActiveEvent(
         eventId: row[0] as String,

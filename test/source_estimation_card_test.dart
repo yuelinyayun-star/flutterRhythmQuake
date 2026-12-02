@@ -145,7 +145,9 @@ void main() {
       ],
       null,
     ];
-    expect(bindPAlertNativeSourceViews([row('weak', 'weak', 10)]), isEmpty);
+    final weakRow = bindPAlertNativeSourceViews([row('weak', 'weak', 10)]);
+    expect(weakRow, hasLength(1));
+    expect(weakRow.single.estimate!.diagnostics['horizontal_status'], 'weak');
     List<SeismicActiveEvent> bind(String d, Object? depth) =>
         bindPAlertNativeSourceViews([row('converged', d, depth)]);
     PAlertSourceState.events.value = bind('range', 60);

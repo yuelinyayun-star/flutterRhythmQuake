@@ -8703,9 +8703,10 @@ class _QuakeMapViewState extends State<QuakeMapView> {
       estimate.diagnostics['error_level'],
     );
     final depthStatus = estimate.diagnostics['depth_status']?.toString();
+    final horizontalStatus = estimate.diagnostics['horizontal_status']?.toString();
     var detail = estimate.depthKm == null
         ? '--'
-        : (estimate.method == 'palert_route_a_v1' && depthStatus == 'weak'
+        : (estimate.method == 'palert_route_a_v1' && (depthStatus == 'weak' || horizontalStatus == 'weak')
               ? '约${estimate.depthKm!.round()}km(弱)'
               : '${estimate.depthKm!.round()}km');
     if (currentErrorLevel != null) {
@@ -9075,9 +9076,10 @@ Widget buildNiedHypSourceMarkerLayer(
         ? raw.toDouble()
         : double.tryParse(raw?.toString() ?? '');
     final depthStatus = estimate.diagnostics['depth_status']?.toString();
+    final horizontalStatus = estimate.diagnostics['horizontal_status']?.toString();
     var detail = estimate.depthKm == null
         ? '--'
-        : (estimate.method == 'palert_route_a_v1' && depthStatus == 'weak'
+        : (estimate.method == 'palert_route_a_v1' && (depthStatus == 'weak' || horizontalStatus == 'weak')
               ? '约${estimate.depthKm!.round()}km(弱)'
               : '${estimate.depthKm!.round()}km');
     if (error != null && error.isFinite)

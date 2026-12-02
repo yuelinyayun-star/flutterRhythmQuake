@@ -2705,7 +2705,7 @@ mod palert_hyp_audit {
                 if a["detectedStationIds"].as_array().is_some_and(|x|!x.is_empty()){confirmed+=1;}
                 for row in route.palert.prepared(t,true).events{
                     assert_eq!(row[7]["palert_method"],"palert_route_a_v1");
-                    assert_eq!(row[7]["horizontal_status"],"converged");
+                    assert!(matches!(row[7]["horizontal_status"].as_str(),Some("converged"|"weak")));
                     assert!(row[3][2].as_f64().is_some_and(|d| d.is_finite() && d >= 0.0));
                     n+=1;
                 }

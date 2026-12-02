@@ -257,7 +257,7 @@ fn project(
     (id,start):Key,stamp:i64,clock:i64,e:&Estimate,
     points:&[[f64;2]],peak_pga:&BTreeMap<usize,f64>,triggers:&BTreeMap<usize,i64>
 )->Option<(Value,ActiveHyp)>{
-    if e.horizontal_status!=HorizontalStatus::Converged{return None}
+    let h_status=match e.horizontal_status{HorizontalStatus::Converged=>"converged",HorizontalStatus::Weak=>"weak"};
     let (working_depth,status,range,origin)=match e.depth_status{
         DepthStatus::Point=>(e.point_km.or(e.depth_km).unwrap_or(e.nuisance_depth_km) as f64,"point",Vec::<[f64;2]>::new(),e.t0_ms),
         DepthStatus::Range=>(e.depth_km.unwrap_or(e.nuisance_depth_km) as f64,"range",e.range_km.clone(),e.horizontal_origin_ms),
@@ -273,7 +273,7 @@ fn project(
     let (p_cnt,s_cnt,o_cnt)=classify_phases(e.lat,e.lon,working_depth,origin,points,triggers);
     let mut diag=json!({
         "palert_method":"palert_route_a_v1",
-        "horizontal_status":"converged",
+        "horizontal_status":h_status,
         "depth_status":status,
         "depth_range_km":range,
         "confidence_available":false,
@@ -316,7 +316,7 @@ mod tests{
         let pts=[[23.5,121.0];6];
         let pga=BTreeMap::from([(0,5.0),(1,4.5),(2,4.0),(3,3.8),(4,3.5),(5,3.2)]);
         let trig=BTreeMap::from([(0,11500),(1,12000),(2,12500)]);
-        assert!(project((1,1000),30000,30000,&estimate(HorizontalStatus::Weak,DepthStatus::Weak),&pts,&pga,&trig).is_none());
+        let (weak_p,_)=project((1,1000),30000,30000,&estimate(HorizontalStatus::Weak,DepthStatus::Weak),&pts,&pga,&trig).unwrap();assert_eq!(weak_p[7]["horizontal_status"],"weak");assert_eq!(weak_p[3][0],23.5);
         // Before S-wave arrives at depth=70km (~18s), magnitude stays gated off.
         let (early,_)=project((1,1000),12000,12000,&estimate(HorizontalStatus::Converged,DepthStatus::Point),&pts,&pga,&trig).unwrap();
         assert!(early[4].is_null());

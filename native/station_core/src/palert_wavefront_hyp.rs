@@ -67,7 +67,7 @@ impl WavefrontShadow {
    if a.station>=self.stations.len()||!self.seen.insert(a.station)||a.trigger_ms>stamp{continue}
    let Some(i)=self.frames.iter().position(|f|f.t==a.trigger_ms) else{continue};
    if i==0{continue}
-   let f=&self.frames[i];let prev=&self.frames[i-1];if f.t-prev.t>2000{continue}
+   let f=&self.frames[i];let prev=&self.frames[i-1];if f.t-prev.t>6000{continue}
    let (Some(pga),Some(_))=(f.values[a.station],prev.values[a.station])else{continue};
    let p=Pick{j:a.station,lo:prev.t,hi:f.t,seen:stamp,pga,floor:f.floor[a.station]};
    self.first.push(p);new.push(p);

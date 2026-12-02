@@ -637,8 +637,10 @@ class _AlertModuleState extends State<AlertModule> {
         'weak' => '深度弱约束',
         _ => null,
       };
+      final hWeak = estimate.diagnostics['horizontal_status'] == 'weak';
       final parts = <String>[
         if (p90 != null) '残差 ${p90.toStringAsFixed(2)}s',
+        if (hWeak) '震中弱约束',
         if (statusLabel != null) statusLabel,
       ];
       return parts.isEmpty ? null : parts.join(' · ');
