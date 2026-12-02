@@ -2152,7 +2152,7 @@
             ['累计会话 / 帧数', `${fs.streamSessions ?? 0} / ${fs.framesReceived ?? 0}`],
             ['最近错误', fs.lastError || '无']
           ],
-          payloadTabs: [
+          jsonTabs: [
             {
               label: `最近 5 条上游推送 (${(upstreamPushes.sasnoFs || []).length}/5)`,
               data: (upstreamPushes.sasnoFs && upstreamPushes.sasnoFs.length > 0)
@@ -2194,7 +2194,7 @@
             ['累计帧 / 业务帧', `${io.frames ?? 0} / ${io.business_frames ?? 0}`],
             ['最近错误', io.last_error || '无']
           ],
-          payloadTabs: [
+          jsonTabs: [
             {
               label: `最近 5 条上游推送 (${(upstreamPushes.sidesisIo || []).length}/5)`,
               data: (upstreamPushes.sidesisIo && upstreamPushes.sidesisIo.length > 0)
@@ -2235,7 +2235,7 @@
             ['最近轮询龄', `${cap.lastPollAgeSeconds ?? '--'} s`],
             ['最近错误', cap.lastError || '无']
           ],
-          payloadTabs: [
+          jsonTabs: [
             {
               label: `最近 5 条上游推送 (${(upstreamPushes.sasmexCap || []).length}/5)`,
               data: (upstreamPushes.sasmexCap && upstreamPushes.sasmexCap.length > 0)
@@ -2291,7 +2291,7 @@
             ['拒绝 / 不支持', `${jma.rejected ?? 0} / ${jma.unsupported ?? 0}`],
             ['最近帧龄', jma.lastFrameAgeSeconds != null ? `${jma.lastFrameAgeSeconds} s` : '--']
           ],
-          payloadTabs: [
+          jsonTabs: [
             {
               label: `最近 5 条上游推送 (${(upstreamPushes.dmdss || []).length}/5)`,
               data: (upstreamPushes.dmdss && upstreamPushes.dmdss.length > 0)
