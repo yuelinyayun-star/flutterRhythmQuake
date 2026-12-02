@@ -1031,6 +1031,7 @@ async fn handle_interknot_status(
             "startedAtUtc": state.started_at.to_rfc3339(),
             "uptimeSeconds": state.started_instant.elapsed().as_secs(),
             "isAdmin": is_admin,
+            "uiTheme": state.config.read().unwrap().ui_theme.clone(),
             "kmaHealth": public_kma_health,
             "kmaMd5": if is_admin { json!(kma_md5) } else { Value::Null },
             "kmaDiagnostics": if is_admin { kma_diag } else { Value::Null },
@@ -1106,6 +1107,7 @@ struct ConfigUpdatePayload {
     heartbeat_seconds: Option<f64>,
     max_clients: Option<usize>,
     access_token: Option<String>,
+    ui_theme: Option<String>,
 }
 
 async fn handle_admin_config(
@@ -1160,6 +1162,11 @@ async fn handle_admin_config(
         }
         if let Some(v) = body.access_token {
             cfg.access_token = v;
+        }
+        if let Some(ref v) = body.ui_theme {
+            if v == "zzz" || v == "glass" {
+                cfg.ui_theme = v.clone();
+            }
         }
     }
     state.save_persistent_state();

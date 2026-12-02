@@ -73,6 +73,7 @@ pub struct RuntimeConfig {
     pub cea_yjfw_poll_seconds: f64,
     pub cea_archive_directory: Option<PathBuf>,
     pub cea_archive_max_pending_bytes: u64,
+    pub ui_theme: String,
 }
 
 impl RuntimeConfig {
@@ -199,6 +200,7 @@ impl RuntimeConfig {
             )
             .parse()
             .unwrap_or(64 * 1024 * 1024),
+            ui_theme: env_str("RQ_UI_THEME", "zzz"),
         }
     }
 
@@ -313,6 +315,10 @@ impl From<PersistedCommissionPost> for CommissionPost {
     }
 }
 
+fn default_ui_theme() -> String {
+    "zzz".to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 struct PersistedRuntimeConfig {
     kma_enabled: bool,
@@ -324,6 +330,8 @@ struct PersistedRuntimeConfig {
     stale_after_seconds: f64,
     heartbeat_seconds: f64,
     max_clients: usize,
+    #[serde(default = "default_ui_theme")]
+    ui_theme: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -2002,6 +2010,9 @@ impl GatewayState {
             if rc.max_clients >= 1 {
                 cfg.max_clients = rc.max_clients;
             }
+            if rc.ui_theme == "zzz" || rc.ui_theme == "glass" {
+                cfg.ui_theme = rc.ui_theme;
+            }
         }
         self.proxy_monitor.restore_custom_and_overrides(
             snap.custom_proxy_nodes,
@@ -2106,6 +2117,7 @@ impl GatewayState {
                 stale_after_seconds: cfg.stale_after_seconds,
                 heartbeat_seconds: cfg.heartbeat_seconds,
                 max_clients: cfg.max_clients,
+                ui_theme: cfg.ui_theme.clone(),
             })
         };
         let (custom_proxy_nodes, proxy_node_enabled_overrides) =
