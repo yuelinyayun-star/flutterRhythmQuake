@@ -1231,23 +1231,39 @@
             <p style="font-size:13px; color:var(--text-gray); line-height:1.6; margin-bottom:18px;">
               「推送」状态面板无需登录即可公开浏览对外 API 状态；进入「管理台」查看内部中转数据源、修改参数、切换主备数据源、注册新节点或管理客户端连接需要验证管理员密钥。
             </p>
-            <div class="field" style="margin-bottom:16px;">
-              <label>管理员密钥 (RQ_ADMIN_TOKEN)</label>
-              <input
-                type="password"
-                id="admin-token-input"
-                class="pill-input"
-                placeholder="请输入 ik-... 管理员密钥"
-                onkeydown="if(event.key==='Enter') loginAdmin()"
-              />
-            </div>
-            <div id="login-error-msg" style="color:var(--zzz-red); font-size:12px; font-weight:800; margin-bottom:12px; display:none;">
-              密钥无效或未授权，请检查后重试。
-            </div>
-            <div style="display:flex; justify-content:flex-end; gap:12px;">
-              <button class="pill-btn dark" onclick="switchMainView('feed')">返回公开状态</button>
-              <button class="pill-btn" onclick="loginAdmin()">解锁管理台</button>
-            </div>
+            <form id="admin-login-form" onsubmit="event.preventDefault(); loginAdmin();">
+              <div class="field" style="margin-bottom:12px;">
+                <label for="admin-username-input">管理员账号</label>
+                <input
+                  type="text"
+                  id="admin-username-input"
+                  name="username"
+                  autocomplete="username"
+                  class="pill-input"
+                  placeholder="请输入管理员账号"
+                  required
+                />
+              </div>
+              <div class="field" style="margin-bottom:16px;">
+                <label for="admin-password-input">管理员密码</label>
+                <input
+                  type="password"
+                  id="admin-password-input"
+                  name="password"
+                  autocomplete="current-password"
+                  class="pill-input"
+                  placeholder="请输入管理员密码"
+                  required
+                />
+              </div>
+              <div id="login-error-msg" style="color:var(--zzz-red); font-size:12px; font-weight:800; margin-bottom:12px; display:none;">
+                账号或密码错误，请检查后重试。
+              </div>
+              <div style="display:flex; justify-content:flex-end; gap:12px;">
+                <button type="button" class="pill-btn dark" onclick="switchMainView('feed')">返回公开状态</button>
+                <button type="submit" class="pill-btn">解锁管理台</button>
+              </div>
+            </form>
           </div>
         </div>
       </div>
@@ -1476,7 +1492,10 @@
 
   <script>
     let adminToken = localStorage.getItem('rq_gateway_admin_token') || '';
-    document.getElementById('admin-token-input').value = adminToken;
+    const savedAdminUser = localStorage.getItem('rq_gateway_admin_username') || '';
+    if (savedAdminUser) {
+      document.getElementById('admin-username-input').value = savedAdminUser;
+    }
     let currentFilter = 'all';
     let lastStatusData = null;
     let currentCardsMap = {};
@@ -1628,27 +1647,48 @@
     }
 
     async function loginAdmin() {
-      const candidate = document.getElementById('admin-token-input').value.trim();
-      if (!candidate) {
-        document.getElementById('login-error-msg').style.display = 'block';
+      const username = document.getElementById('admin-username-input').value.trim();
+      const password = document.getElementById('admin-password-input').value;
+      const errEl = document.getElementById('login-error-msg');
+      if (!username || !password) {
+        errEl.style.display = 'block';
         return;
       }
-      adminToken = candidate;
-      configInitialized = false;
-      await refreshAll();
-      if (lastStatusData && lastStatusData.isAdmin) {
-        localStorage.setItem('rq_gateway_admin_token', adminToken);
-        document.getElementById('login-error-msg').style.display = 'none';
-        showToast('管理员认证成功，已解锁管理台');
-      } else {
-        document.getElementById('login-error-msg').style.display = 'block';
+      try {
+        const resp = await fetch('/interknot/api/admin/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username, password })
+        });
+        if (!resp.ok) {
+          errEl.style.display = 'block';
+          return;
+        }
+        const res = await resp.json();
+        if (!res.token) {
+          errEl.style.display = 'block';
+          return;
+        }
+        adminToken = res.token;
+        configInitialized = false;
+        await refreshAll();
+        if (lastStatusData && lastStatusData.isAdmin) {
+          localStorage.setItem('rq_gateway_admin_token', adminToken);
+          localStorage.setItem('rq_gateway_admin_username', username);
+          errEl.style.display = 'none';
+          showToast('管理员认证成功，已解锁管理台');
+        } else {
+          errEl.style.display = 'block';
+        }
+      } catch (e) {
+        errEl.style.display = 'block';
       }
     }
 
     function logoutAdmin() {
       adminToken = '';
       localStorage.removeItem('rq_gateway_admin_token');
-      document.getElementById('admin-token-input').value = '';
+      document.getElementById('admin-password-input').value = '';
       configInitialized = false;
       refreshAll();
       showToast('已退出管理登录');

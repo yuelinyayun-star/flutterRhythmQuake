@@ -42,6 +42,8 @@ pub struct RuntimeConfig {
     pub max_clients: usize,
     pub access_token: String,
     pub admin_token: String,
+    pub admin_username: String,
+    pub admin_password: String,
     pub kma_enabled: bool,
     pub sasmex_enabled: bool,
     pub sasno_primary_source: String, // "firestore" or "socket-io"
@@ -99,6 +101,12 @@ impl RuntimeConfig {
             .unwrap_or_default()
             .trim()
             .to_string();
+        let admin_username = env_str("RQ_ADMIN_USERNAME", "rhythmquake-admin");
+        let admin_password = std::env::var("RQ_ADMIN_PASSWORD")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| admin_token.clone());
 
         Self {
             host: env_str("KMA_RELAY_HOST", "0.0.0.0"),
@@ -120,6 +128,8 @@ impl RuntimeConfig {
             max_clients: env_str("KMA_MAX_CLIENTS", "500").parse().unwrap_or(500),
             access_token,
             admin_token,
+            admin_username,
+            admin_password,
             kma_enabled: true,
             sasmex_enabled: true,
             sasno_primary_source: env_str("SASMEX_PRIMARY_SOURCE", "firestore"),
@@ -1038,6 +1048,25 @@ impl GatewayState {
             }
         }
         false
+    }
+
+    pub fn verify_admin_credentials(&self, username: &str, password: &str) -> Option<String> {
+        let cfg = self.config.read().unwrap();
+        let expected_pw = if cfg.admin_password.is_empty() {
+            cfg.admin_token.as_str()
+        } else {
+            cfg.admin_password.as_str()
+        };
+        if cfg.admin_username.is_empty() || expected_pw.is_empty() || cfg.admin_token.is_empty() {
+            return None;
+        }
+        let user_ok = Self::constant_time_eq(username.trim(), cfg.admin_username.as_str());
+        let pass_ok = Self::constant_time_eq(password, expected_pw);
+        if user_ok && pass_ok {
+            Some(cfg.admin_token.clone())
+        } else {
+            None
+        }
     }
 
     pub fn kma_clock_timestamp_ms(&self) -> Option<i64> {

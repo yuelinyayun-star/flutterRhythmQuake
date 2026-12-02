@@ -1068,6 +1068,33 @@ async fn handle_interknot_status(
 }
 
 #[derive(Deserialize)]
+struct AdminLoginPayload {
+    username: String,
+    password: String,
+}
+
+async fn handle_admin_login(
+    State(state): State<Arc<GatewayState>>,
+    Json(body): Json<AdminLoginPayload>,
+) -> Response {
+    if let Some(token) = state.verify_admin_credentials(&body.username, &body.password) {
+        admin_json_resp(
+            StatusCode::OK,
+            json!({
+                "status": "ok",
+                "username": body.username.trim(),
+                "token": token,
+            }),
+        )
+    } else {
+        admin_json_resp(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "invalid_credentials" }),
+        )
+    }
+}
+
+#[derive(Deserialize)]
 struct ConfigUpdatePayload {
     kma_enabled: Option<bool>,
     sasmex_enabled: Option<bool>,
@@ -1374,6 +1401,7 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/admin", get(handle_interknot_ui))
         .route("/interknot/ws", get(handle_interknot_ws))
         .route("/interknot/api/status", get(handle_interknot_status))
+        .route("/interknot/api/admin/login", post(handle_admin_login))
         .route("/interknot/api/admin/config", post(handle_admin_config))
         .route(
             "/interknot/api/admin/resync-clock",
@@ -2030,5 +2058,27 @@ mod tests {
         assert_eq!(state2.jma.health()["published"], 5);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn admin_username_password_login_works() {
+        let mut cfg = RuntimeConfig::from_env();
+        cfg.admin_token = "tok-secret-123".to_string();
+        cfg.admin_username = "rhythmquake-admin".to_string();
+        cfg.admin_password = "pw-secret-456".to_string();
+        let state = GatewayState::new(cfg);
+
+        assert_eq!(
+            state.verify_admin_credentials("rhythmquake-admin", "pw-secret-456"),
+            Some("tok-secret-123".to_string())
+        );
+        assert_eq!(
+            state.verify_admin_credentials("admin", "pw-secret-456"),
+            None
+        );
+        assert_eq!(
+            state.verify_admin_credentials("rhythmquake-admin", "wrong"),
+            None
+        );
     }
 }
