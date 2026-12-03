@@ -133,17 +133,6 @@ pub struct ProxyNodeStatus {
 pub fn default_api_nodes() -> Vec<ProxyNodeConfig> {
     vec![
         ProxyNodeConfig {
-            id: "jian-auth".to_string(),
-            name: "Jian Auth 鉴权网关".to_string(),
-            route: "/api/jian/auth/*".to_string(),
-            upstream_url: "https://auth.sismotide.top".to_string(),
-            probe_url: "https://auth.sismotide.top/".to_string(),
-            category: "AUTH / CORE".to_string(),
-            kind: "api".to_string(),
-            enabled: true,
-            method: "HEAD".to_string(),
-        },
-        ProxyNodeConfig {
             id: "wauth-gateway".to_string(),
             name: "WAuth 统一身份网关".to_string(),
             route: "/api/wauth/*".to_string(),
@@ -157,9 +146,20 @@ pub fn default_api_nodes() -> Vec<ProxyNodeConfig> {
     ]
 }
 
-/// 中转数据源（上游地震/气象采集源，仅管理员登录后可见）
+/// 中转数据源（上游地震/气象采集源与 Web 跨域代理，仅管理员登录后可见）
 pub fn default_relay_source_nodes() -> Vec<ProxyNodeConfig> {
     vec![
+        ProxyNodeConfig {
+            id: "jian-auth".to_string(),
+            name: "Jian Auth Web 代理".to_string(),
+            route: "/api/jian/auth/*".to_string(),
+            upstream_url: "https://auth.sismotide.top".to_string(),
+            probe_url: "https://auth.sismotide.top/".to_string(),
+            category: "WEB PROXY".to_string(),
+            kind: "relay_source".to_string(),
+            enabled: true,
+            method: "HEAD".to_string(),
+        },
         ProxyNodeConfig {
             id: "palert-graphql".to_string(),
             name: "P-Alert 实时强震网 (中研院)".to_string(),
