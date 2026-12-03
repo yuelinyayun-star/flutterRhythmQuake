@@ -877,17 +877,6 @@ impl GatewayState {
         state.restore_persistent_state();
         state.restore_probe_history();
         state.record_client_count_sample();
-        state.push_commission_ex(
-            "SYSTEM",
-            "INFO",
-            "[核心] RhythmQuake Rust 高性能网关已上线",
-            "KMA PEWS / SASMEX 双源实时观测 / Web 反向代理探针已完成初始化。",
-            json!({ "version": "2.0.0", "engine": "Axum + Tokio" }),
-            false,
-            Some("[核心] RhythmQuake 高性能网关已上线".to_string()),
-            Some("KMA PEWS 与 SASMEX 实时预警 API 通道已完成初始化。".to_string()),
-        );
-
         state
     }
 
@@ -2022,7 +2011,9 @@ impl GatewayState {
             let mut feed = self.commission_feed.lock().unwrap();
             feed.clear();
             let mut max_id = snap.next_post_id;
-            for p in snap.commission_feed.into_iter().take(COMMISSION_FEED_CAP) {
+            for p in snap.commission_feed.into_iter().filter(|p| {
+                !(p.channel == "SYSTEM" && p.title.contains("高性能网关已上线"))
+            }).take(COMMISSION_FEED_CAP) {
                 max_id = max_id.max(p.id + 1);
                 feed.push_back(CommissionPost::from(p));
             }
