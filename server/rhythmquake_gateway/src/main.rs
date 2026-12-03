@@ -1029,7 +1029,8 @@ async fn handle_interknot_status(
         StatusCode::OK,
         json!({
             "startedAtUtc": state.started_at.to_rfc3339(),
-            "uptimeSeconds": state.started_instant.elapsed().as_secs(),
+            "uptimeSeconds": state.cumulative_uptime_seconds(),
+            "processUptimeSeconds": state.started_instant.elapsed().as_secs(),
             "isAdmin": is_admin,
             "uiTheme": state.config.read().unwrap().ui_theme.clone(),
             "kmaHealth": public_kma_health,

@@ -400,6 +400,8 @@ struct PersistedGatewayState {
     custom_proxy_nodes: Vec<ProxyNodeConfig>,
     #[serde(default)]
     proxy_node_enabled_overrides: BTreeMap<String, bool>,
+    #[serde(default)]
+    cumulative_uptime_seconds: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -771,6 +773,7 @@ impl SasmexCapState {
 pub struct GatewayState {
     pub started_at: DateTime<Utc>,
     pub started_instant: Instant,
+    pub prior_uptime_seconds: AtomicU64,
     pub config: RwLock<RuntimeConfig>,
     pub jma: Arc<crate::jma::JmaState>,
     pub kma: RwLock<KmaRuntimeState>,
@@ -846,6 +849,7 @@ impl GatewayState {
         let state = Arc::new(Self {
             started_at: Utc::now(),
             started_instant: Instant::now(),
+            prior_uptime_seconds: AtomicU64::new(0),
             config: RwLock::new(cfg),
             jma: crate::jma::JmaState::new(),
             kma: RwLock::new(KmaRuntimeState::default()),
@@ -2021,7 +2025,15 @@ impl GatewayState {
                 self.next_post_id.store(max_id, Ordering::Relaxed);
             }
         }
+        self.prior_uptime_seconds
+            .store(snap.cumulative_uptime_seconds, Ordering::Relaxed);
         tracing::info!("Restored persisted gateway state from {:?}", path);
+    }
+
+    pub fn cumulative_uptime_seconds(&self) -> u64 {
+        self.prior_uptime_seconds
+            .load(Ordering::Relaxed)
+            .saturating_add(self.started_instant.elapsed().as_secs())
     }
 
     pub fn save_persistent_state(&self) {
@@ -2153,6 +2165,7 @@ impl GatewayState {
             runtime_config_override,
             custom_proxy_nodes,
             proxy_node_enabled_overrides,
+            cumulative_uptime_seconds: self.cumulative_uptime_seconds(),
         };
         let path = dir.join("gateway_state.json");
         let tmp = dir.join("gateway_state.json.tmp");
