@@ -172,10 +172,11 @@ void main() {
             }
           });
         }
+        expect(find.text('FAN'), findsNothing);
+        expect(find.text('FAN（未认证）'), findsNothing);
+        expect(find.text('FSSN'), findsNothing);
         final otherLabels = [
           'Wolfx',
-          'FAN（未认证）',
-          'FSSN',
           'WHEWS',
           'NowQuake',
           'P2PQ',

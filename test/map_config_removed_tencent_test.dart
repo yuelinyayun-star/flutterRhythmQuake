@@ -17,14 +17,20 @@ void main() {
     expect(MapConfig.baseTileOptions.keys, isNot(contains('OpenStreetMap')));
   });
 
-  test('legacy Tencent tile keys migrate to Petal Light', () {
+  test('legacy Tencent and FAN tile keys migrate to vector basemap', () {
     for (final key in const [
       'tencentVector',
       'tencentWmts',
       'tencentStaticMap',
       'tencentJsMap',
+      'petalLight',
+      'petalDark',
+      'arcgisSatellite',
+      'arcgisTopo',
+      'arcgisHillshade',
+      'demElevation',
     ]) {
-      expect(MapConfig.normalizeBaseTileKey(key), 'petalLight');
+      expect(MapConfig.normalizeBaseTileKey(key), MapConfig.vectorBasemapKey);
     }
   });
 }

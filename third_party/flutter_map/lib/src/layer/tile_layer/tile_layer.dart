@@ -111,6 +111,15 @@ class TileLayer extends StatefulWidget {
   /// Otherwise, this should be specified.
   late final int maxNativeZoom;
 
+  /// Spacing of the source's native zoom levels, starting at [minNativeZoom].
+  /// The rounded camera zoom uses the nearest supported level at or below it.
+  final int nativeZoomStep;
+
+  /// Keep related, successfully loaded tiles visible if a requested tile
+  /// errors and has no replacement image. A valid transparent tile still
+  /// replaces the previous zoom.
+  final bool retainPreviousZoomOnError;
+
   /// If set to true, the zoom number used in tile URLs will be reversed
   /// (`maxZoom - zoom` instead of `zoom`)
   final bool zoomReverse;
@@ -239,6 +248,8 @@ class TileLayer extends StatefulWidget {
     double maxZoom = double.infinity,
     int minNativeZoom = 0,
     int maxNativeZoom = 19,
+    this.nativeZoomStep = 1,
+    this.retainPreviousZoomOnError = false,
     this.zoomReverse = false,
     double zoomOffset = 0.0,
     this.additionalOptions = const {},
@@ -262,7 +273,8 @@ class TileLayer extends StatefulWidget {
     this.tileBounds,
     TileUpdateTransformer? tileUpdateTransformer,
     String userAgentPackageName = 'unknown',
-  })  : assert(
+  })  : assert(nativeZoomStep > 0),
+        assert(
           tileDisplay.when(
             instantaneous: (_) => true,
             fadeIn: (fadeIn) => fadeIn.duration > Duration.zero,
@@ -372,7 +384,9 @@ class _TileLayerState extends State<TileLayer> with TickerProviderStateMixin {
   // need to reinitialize the listeners. didChangeDependencies is called on
   // every map movement and if we unsubscribe and resubscribe every time we
   // miss events.
-  int? _mapControllerHashCode;
+  Stream<MapEvent>? _mapEvents;
+  bool _usesPresentedTileEvents = false;
+  DiscreteTileRange? _lastPresentedTileRange;
 
   StreamSubscription<TileUpdateEvent>? _tileUpdateSubscription;
   Timer? _pruneLater;
@@ -387,6 +401,8 @@ class _TileLayerState extends State<TileLayer> with TickerProviderStateMixin {
   @override
   void initState() {
     super.initState();
+    _tileImageManager.retainPreviousZoomOnError =
+        widget.retainPreviousZoomOnError;
     _resetSub = widget.reset?.listen(_resetStreamHandler);
     _tileRangeCalculator = TileRangeCalculator(tileDimension: _tileDimension);
     _warnOpenStreetMapUrl();
@@ -399,18 +415,22 @@ class _TileLayerState extends State<TileLayer> with TickerProviderStateMixin {
     super.didChangeDependencies();
 
     final camera = MapCamera.of(context);
-    final mapController = MapController.of(context);
+    final presentedEvents = MapInheritedModel.maybeTileEventsOf(context);
+    final mapEvents =
+        presentedEvents ?? MapController.of(context).mapEventStream;
 
     _tileImageManager.setReplicatesWorldLongitude(
       camera.crs.replicatesWorldLongitude,
       widget.zoomOffset.round(),
     );
 
-    if (_mapControllerHashCode != mapController.hashCode) {
+    if (_mapEvents != mapEvents) {
       _tileUpdateSubscription?.cancel();
 
-      _mapControllerHashCode = mapController.hashCode;
-      _tileUpdateSubscription = mapController.mapEventStream
+      _mapEvents = mapEvents;
+      _usesPresentedTileEvents = presentedEvents != null;
+      _lastPresentedTileRange = null;
+      _tileUpdateSubscription = mapEvents
           .map((mapEvent) => TileUpdateEvent(mapEvent: mapEvent))
           .transform(widget.tileUpdateTransformer)
           .listen(_onTileUpdateEvent);
@@ -445,7 +465,10 @@ class _TileLayerState extends State<TileLayer> with TickerProviderStateMixin {
   @override
   void didUpdateWidget(TileLayer oldWidget) {
     super.didUpdateWidget(oldWidget);
-    var reloadTiles = false;
+    _tileImageManager.retainPreviousZoomOnError =
+        widget.retainPreviousZoomOnError;
+    _lastPresentedTileRange = null;
+    var reloadTiles = oldWidget.nativeZoomStep != widget.nativeZoomStep;
 
     // There is no caching in TileRangeCalculator so we can just replace it.
     _tileRangeCalculator = TileRangeCalculator(tileDimension: _tileDimension);
@@ -636,6 +659,17 @@ class _TileLayerState extends State<TileLayer> with TickerProviderStateMixin {
       viewingZoom: event.zoom,
     );
 
+    if (_usesPresentedTileEvents && event.load && event.prune) {
+      final lastRange = _lastPresentedTileRange;
+      if (lastRange != null &&
+          lastRange.zoom == visibleTileRange.zoom &&
+          lastRange.min == visibleTileRange.min &&
+          lastRange.max == visibleTileRange.max) {
+        return;
+      }
+      _lastPresentedTileRange = visibleTileRange;
+    }
+
     if (event.load && !_outsideZoomLimits(tileZoom)) {
       _loadTiles(visibleTileRange, pruneAfterLoad: event.prune);
     }
@@ -651,6 +685,7 @@ class _TileLayerState extends State<TileLayer> with TickerProviderStateMixin {
 
   /// Load new tiles in the visible bounds and prune those outside.
   void _loadAndPruneInVisibleBounds(MapCamera camera) {
+    _lastPresentedTileRange = null;
     final tileZoom = _clampToNativeZoom(camera.zoom);
     final visibleTileRange = _tileRangeCalculator.calculate(
       camera: camera,
@@ -718,8 +753,11 @@ class _TileLayerState extends State<TileLayer> with TickerProviderStateMixin {
 
   /// Rounds the zoom to the nearest int and clamps it to the native zoom limits
   /// if there are any.
-  int _clampToNativeZoom(double zoom) =>
-      zoom.round().clamp(widget.minNativeZoom, widget.maxNativeZoom);
+  int _clampToNativeZoom(double zoom) {
+    final min = widget.minNativeZoom;
+    final clamped = zoom.round().clamp(min, widget.maxNativeZoom);
+    return clamped - (clamped - min) % widget.nativeZoomStep;
+  }
 
   void _onTileLoadError(TileImage tile, Object error, StackTrace? stackTrace) {
     debugPrint(error.toString());

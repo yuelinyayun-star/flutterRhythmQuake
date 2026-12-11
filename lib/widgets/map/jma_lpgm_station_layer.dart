@@ -1,10 +1,14 @@
 import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
+
 import '../../models/jma_lpgm_bulletin.dart';
 import 'nied_intensity_layer.dart' show NiedIntensityNumberMarker;
+import 'vector_basemap_gpu_overlays.dart';
+import 'station_gpu_overlay_layers.dart';
 
 @immutable
 class JmaLpgmStationLocation {
@@ -58,13 +62,11 @@ class JmaLpgmStationLocations {
       value.trim().replaceFirst(RegExp(r'[＊*]+$'), '').trim();
 
   static Future<JmaLpgmStationLocations> _read() async {
-    final json =
-        jsonDecode(
-              await rootBundle.loadString(
-                'assets/maps/jma_lpgm_station_locations.json',
-              ),
-            )
-            as Map<String, dynamic>;
+    final json = jsonDecode(
+      await rootBundle.loadString(
+        'assets/maps/jma_lpgm_station_locations.json',
+      ),
+    ) as Map<String, dynamic>;
     final rawStations = json['stations'] as List;
     final expectedCount = json['stationCount'] as int;
     if (rawStations.length != expectedCount || expectedCount != 703) {
@@ -196,25 +198,54 @@ class _JmaLpgmStationLayerState extends State<JmaLpgmStationLayer> {
     );
     if (stations.isEmpty) return const SizedBox.shrink();
 
+    final native = VectorBasemapGpuOverlayScope.useNativeLayersOf(context);
     final markers = <Marker>[];
+    final gpuBadges = <GpuBadgeMarker>[];
     for (final item in stations) {
       final level = item.station.lgInt;
-      markers.add(
-        Marker(
-          point: item.position,
-          width: JmaLpgmMarkerStyle.markerSize,
-          height: JmaLpgmMarkerStyle.markerSize,
-          child: NiedIntensityNumberMarker(
-            key: ValueKey('jma_lpgm_station_${item.station.code}'),
-            color: JmaLpgmMarkerStyle.colorForClass(level),
-            label: level.toString(),
-            level: level,
-            highIntensity: false,
-            foregroundColor: JmaLpgmMarkerStyle.foregroundForClass(level),
+      final fillColor = JmaLpgmMarkerStyle.colorForClass(level);
+      final fgColor = JmaLpgmMarkerStyle.foregroundForClass(level);
+      final label = level.toString();
+      if (!native)
+        markers.add(
+          Marker(
+            point: item.position,
+            width: JmaLpgmMarkerStyle.markerSize,
+            height: JmaLpgmMarkerStyle.markerSize,
+            child: NiedIntensityNumberMarker(
+              key: ValueKey('jma_lpgm_station_${item.station.code}'),
+              color: fillColor,
+              label: label,
+              level: level,
+              highIntensity: false,
+              foregroundColor: fgColor,
+            ),
+          ),
+        );
+      gpuBadges.add(
+        GpuBadgeMarker(
+          coordinate: item.position,
+          spriteKey: 'jma_lpgm_v2_$level',
+          logicalSize: const Size.square(kStationBadgeMaxLogicalSize),
+          sortKey: level.toDouble(),
+          paintSprite: (canvas, size) => paintCircularStationBadge(
+            canvas,
+            size,
+            fillColor: fillColor.withValues(alpha: 0.9),
+            borderColor: Colors.white.withValues(alpha: 0.5),
+            borderWidth: 1.0 * kStationBadgeSpriteScale,
+            label: label,
+            textColor: fgColor,
+            fontSize: 7.0 * kStationBadgeSpriteScale,
           ),
         ),
       );
     }
-    return MarkerLayer(markers: markers);
+    if (!native) return MarkerLayer(markers: markers);
+    return GpuBadgeMarkerLayer(
+      markers: gpuBadges,
+      iconSizeExpression: kStationBadgeZoomSizeExpression,
+      fallbackBuilder: (_) => const SizedBox.shrink(),
+    );
   }
 }

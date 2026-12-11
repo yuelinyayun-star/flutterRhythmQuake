@@ -260,7 +260,9 @@ void main() {
         ),
       );
       await tester.pump();
-      expect(find.text('实况云图'), findsOneWidget);
+      expect(find.text('实况云图'), findsNothing);
+      expect(find.text('实况降水'), findsNothing);
+      expect(find.text('GFS 风场'), findsOneWidget);
       expect(find.text('JMA 火山'), findsNothing);
       expect(find.text('中国等高线'), findsNothing);
       expect(find.text('中国断层'), findsNothing);
@@ -269,14 +271,14 @@ void main() {
       expect(tester.widget<Switch>(find.byType(Switch).first).value, false);
       await tester.tap(find.byType(Switch).first);
       await tester.pumpAndSettle();
-      expect(map.isOverlayEnabled('cloudLayer'), true);
+      expect(map.isOverlayEnabled('windLayer'), true);
       expect(
         (await SharedPreferences.getInstance()).getBool(
-          'map_overlay_cloudLayer',
+          'map_overlay_windLayer',
         ),
         true,
       );
-      map.setOverlayEnabled('cloudLayer', false);
+      map.setOverlayEnabled('windLayer', false);
       await tester.pump();
       expect(tester.widget<Switch>(find.byType(Switch).first).value, false);
       expect(tester.takeException(), isNull);

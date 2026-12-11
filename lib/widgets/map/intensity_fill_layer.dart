@@ -1,6 +1,12 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
+import 'package:maplibre/maplibre.dart' as ml;
+
 import '../../core/utils/topojson_loader.dart';
 import '../../core/intensity_calculator.dart';
 import '../../core/utils/seis_int_loc.dart';
@@ -12,6 +18,7 @@ import '../../models/cenc_ir_data.dart';
 import 'ka_shindo_marker_style.dart';
 import 'jma_region_value_label.dart';
 import 'jma_region_value_badge_layer.dart';
+import 'vector_basemap_gpu_overlays.dart';
 
 enum IntensityFillMode { jma, csis, cwa, cwaObserved, csisObserved }
 
@@ -178,6 +185,15 @@ class IntensityFillLayer extends StatefulWidget {
 }
 
 class _IntensityFillLayerState extends State<IntensityFillLayer> {
+  static int _nextGpuGroupSeq = 0;
+
+  late final String _gpuGroupId = 'ifill_${++_nextGpuGroupSeq}';
+  VectorBasemapGpuOverlayController? _activeGpuController;
+  Object? _gpuUploadedStyleKey;
+  bool? _gpuUploadedShowBorder;
+  bool _gpuCommitted = false;
+  int _gpuSyncGeneration = 0;
+
   TopoJsonData? _topoData;
   Map<String, double> _regionIntensities = {};
   Map<String, String> _regionClassNames = {};
@@ -226,6 +242,170 @@ class _IntensityFillLayerState extends State<IntensityFillLayer> {
   void initState() {
     super.initState();
     _loadData();
+  }
+
+  @override
+  void dispose() {
+    _gpuSyncGeneration++;
+    final controller = _activeGpuController;
+    _activeGpuController = null;
+    if (controller != null && !controller.isDisposed) {
+      unawaited(controller.removeGroup(_gpuGroupId));
+    }
+    super.dispose();
+  }
+
+  void _clearGpuFill(VectorBasemapGpuOverlayController? nextController) {
+    if (!identical(nextController, _activeGpuController)) {
+      final previous = _activeGpuController;
+      _activeGpuController = nextController;
+      _gpuUploadedStyleKey = null;
+      _gpuUploadedShowBorder = null;
+      _gpuCommitted = false;
+      _gpuSyncGeneration++;
+      if (previous != null && !previous.isDisposed) {
+        unawaited(previous.removeGroup(_gpuGroupId));
+      }
+      return;
+    }
+    if (_activeGpuController != null &&
+        (_gpuCommitted || _gpuUploadedStyleKey != null)) {
+      _gpuUploadedStyleKey = null;
+      _gpuUploadedShowBorder = null;
+      _gpuCommitted = false;
+      _gpuSyncGeneration++;
+      if (!_activeGpuController!.isDisposed) {
+        unawaited(_activeGpuController!.removeGroup(_gpuGroupId));
+      }
+    }
+  }
+
+  void _syncGpuFill(
+    BuildContext context,
+    List<Polygon> polygons,
+    Object styleKey,
+  ) {
+    final gpuScope = VectorBasemapGpuOverlayScope.maybeOf(context);
+    final controller =
+        VectorBasemapGpuOverlayScope.useNativeLayersOf(context) &&
+            gpuScope != null &&
+            gpuScope.allowIntensityFills &&
+            !gpuScope.controller.isDisposed
+        ? gpuScope.controller
+        : null;
+
+    if (_pairJma) {
+      _clearGpuFill(null);
+      return;
+    }
+    if (controller == null || polygons.isEmpty) {
+      _clearGpuFill(controller);
+      return;
+    }
+
+    if (!identical(controller, _activeGpuController)) {
+      final previous = _activeGpuController;
+      _activeGpuController = controller;
+      _gpuUploadedStyleKey = null;
+      _gpuUploadedShowBorder = null;
+      _gpuCommitted = false;
+      _gpuSyncGeneration++;
+      if (previous != null && !previous.isDisposed) {
+        unawaited(previous.removeGroup(_gpuGroupId));
+      }
+    }
+
+    if (_gpuUploadedStyleKey == styleKey) {
+      return;
+    }
+
+    final rebuildLayers =
+        _gpuUploadedShowBorder != null &&
+        _gpuUploadedShowBorder != widget.showBorder;
+    final showBorder = widget.showBorder;
+    final fillOpacity = widget.opacity.clamp(0.0, 1.0);
+    _gpuUploadedStyleKey = styleKey;
+    _gpuUploadedShowBorder = showBorder;
+    final generation = ++_gpuSyncGeneration;
+    final geoJson = _buildIntensityFillGeoJson(polygons);
+
+    unawaited(
+      controller
+          .upsertGeoJsonGroup(
+            groupId: _gpuGroupId,
+            slot: VectorBasemapGpuLayerSlot.intensityFill,
+            data: ml.GeoJsonData.json(geoJson),
+            rebuildLayers: rebuildLayers,
+            buildLayers: (sourceId) => [
+              ml.FillStyleLayer(
+                id: 'rq_lyr_${_gpuGroupId}_fill',
+                sourceId: sourceId,
+                color: const ml.Expression<Color>.raw(['get', 'c']),
+                opacity: ml.Literal(fillOpacity),
+                antialias: const ml.Literal(true),
+              ),
+              if (showBorder)
+                ml.LineStyleLayer(
+                  id: 'rq_lyr_${_gpuGroupId}_line',
+                  sourceId: sourceId,
+                  color: const ml.Expression<Color>.raw(['get', 'c']),
+                  width: const ml.Literal(1.0),
+                  cap: const ml.Literal(ml.LineCap.round),
+                  join: const ml.Literal(ml.LineJoin.round),
+                ),
+            ],
+            updateExistingLayers: (layers) {
+              for (final layer in layers) {
+                if (layer is ml.FillStyleLayer) {
+                  layer.opacity = ml.Literal(fillOpacity);
+                }
+              }
+            },
+          )
+          .then((ok) {
+            if (!mounted ||
+                generation != _gpuSyncGeneration ||
+                !identical(controller, _activeGpuController)) {
+              return;
+            }
+            if (ok != _gpuCommitted) {
+              setState(() => _gpuCommitted = ok);
+            }
+          }),
+    );
+  }
+
+  static Map<String, Object?> _buildIntensityFillGeoJson(
+    List<Polygon> polygons,
+  ) {
+    final features = <Map<String, Object?>>[];
+    for (final polygon in polygons) {
+      if (polygon.points.length < 3) continue;
+      final ring = <List<double>>[];
+      for (final p in polygon.points) {
+        if (!p.latitude.isFinite || !p.longitude.isFinite) continue;
+        ring.add([p.longitude, p.latitude]);
+      }
+      if (ring.length < 3) continue;
+      final first = ring.first;
+      final last = ring.last;
+      if (first[0] != last[0] || first[1] != last[1]) {
+        ring.add([first[0], first[1]]);
+      }
+      final fillColor = polygon.color;
+      if (fillColor == null) continue;
+      features.add({
+        'type': 'Feature',
+        'geometry': {
+          'type': 'Polygon',
+          'coordinates': [ring],
+        },
+        'properties': {
+          'c': VectorBasemapGpuOverlayController.rgbHex(fillColor),
+        },
+      });
+    }
+    return {'type': 'FeatureCollection', 'features': features};
   }
 
   @override
@@ -587,6 +767,7 @@ class _IntensityFillLayerState extends State<IntensityFillLayer> {
   @override
   Widget build(BuildContext context) {
     if (!widget.enabled || _topoData == null || _loading) {
+      _clearGpuFill(null);
       _publishGeometry(const [], InformationFillSummary.empty);
       return const SizedBox.shrink();
     }
@@ -604,6 +785,7 @@ class _IntensityFillLayerState extends State<IntensityFillLayer> {
     );
     if (styleKey == _polygonStyleKey) {
       _publishGeometry(_paintedRegions, _fillSummaryCache);
+      _syncGpuFill(context, _polygonCache, styleKey);
       return _polygonCache.isEmpty
           ? const SizedBox.shrink()
           : _paintPolygons(_polygonCache);
@@ -696,6 +878,7 @@ class _IntensityFillLayerState extends State<IntensityFillLayer> {
         ? InformationFillSummary.empty
         : _buildSummary(regionDetails);
     _publishGeometry(_paintedRegions, _fillSummaryCache);
+    _syncGpuFill(context, polygons, styleKey);
     if (polygons.isEmpty) {
       return const SizedBox.shrink();
     }
@@ -957,14 +1140,483 @@ class _IntensityFillLayerState extends State<IntensityFillLayer> {
     ];
   }
 
-  Widget _paintPolygons(List<Polygon> polygons) => RepaintBoundary(
-    child: widget.showRegionValues
-        ? Stack(
-            children: [
-              PolygonLayer(polygons: polygons, polygonLabels: false),
-              JmaRegionValueBadgeLayer(polygons: polygons),
-            ],
+  static bool _isFlutterTestBinding() {
+    final name = WidgetsBinding.instance.runtimeType.toString();
+    return name.contains('TestWidgetsFlutterBinding') ||
+        name.contains('AutomatedTestWidgetsFlutterBinding');
+  }
+
+  bool get _pairJma =>
+      widget.showRegionValues &&
+      widget.source == 'jp' &&
+      widget.mode == IntensityFillMode.jma;
+
+  Widget _paintPolygons(List<Polygon> polygons) {
+    if (_pairJma) {
+      return RepaintBoundary(
+        child: JmaRegionValueBadgeLayer(
+          polygons: polygons,
+          pairedGeometry: _buildIntensityFillGeoJson,
+          fillOpacity: widget.opacity.clamp(0.0, 1.0),
+          showBorder: widget.showBorder,
+          cpuFill: _isFlutterTestBinding()
+              ? PolygonLayer(polygons: polygons, polygonLabels: false)
+              : _IntensityFillCachedMaskLayer(polygons: polygons),
+        ),
+      );
+    }
+    if (VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) {
+      return widget.showRegionValues
+          ? RepaintBoundary(child: JmaRegionValueBadgeLayer(polygons: polygons))
+          : const SizedBox.shrink();
+    }
+    final fillWidget = _isFlutterTestBinding()
+        ? PolygonLayer(
+            polygons: polygons,
+            polygonLabels: !widget.showRegionValues,
           )
-        : PolygonLayer(polygons: polygons),
-  );
+        : _IntensityFillCachedMaskLayer(polygons: polygons);
+    return RepaintBoundary(
+      child: widget.showRegionValues
+          ? Stack(
+              children: [
+                fillWidget,
+                JmaRegionValueBadgeLayer(polygons: polygons),
+              ],
+            )
+          : fillWidget,
+    );
+  }
+}
+
+/// World-space cached raster mask for [IntensityFillLayer] when MapLibre GPU
+/// fill rendering is inactive (e.g. JMA/NSMC radar active, no-GPU CPU mode, or
+/// online raster tile basemaps).
+///
+/// Rasterizes all region polygons once into a padded world-space `ui.Image` and
+/// draws them with a single `drawImageRect` call during pan and zoom, refreshing
+/// asynchronously when zoom diverges past 0.5 levels.
+class _IntensityFillCachedMaskLayer extends StatefulWidget {
+  const _IntensityFillCachedMaskLayer({required this.polygons});
+
+  final List<Polygon> polygons;
+
+  @override
+  State<_IntensityFillCachedMaskLayer> createState() =>
+      _IntensityFillCachedMaskLayerState();
+}
+
+class _IntensityFillCachedMaskLayerState
+    extends State<_IntensityFillCachedMaskLayer> {
+  final _mask = _IntensityFillPolygonImage();
+
+  @override
+  void dispose() {
+    _mask.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.polygons.isEmpty) return const SizedBox.shrink();
+    final camera = MapCamera.of(context);
+    final dpr = MediaQuery.devicePixelRatioOf(context).clamp(1.0, 2.0);
+    return IgnorePointer(
+      child: MobileLayerTransformer(
+        child: CustomPaint(
+          size: camera.size,
+          isComplex: true,
+          willChange: false,
+          painter: _IntensityFillPolygonPainter(
+            polygons: widget.polygons,
+            camera: camera,
+            mask: _mask,
+            pixelRatio: dpr,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _IntensityFillPolygonImage extends ChangeNotifier {
+  static const _maxZoomDelta = 0.5;
+  static const _zoomSettleTime = Duration(milliseconds: 160);
+  static const _textureLimit = 4096;
+  static const _pixelLimit = 4 * 1024 * 1024;
+  final _paint = Paint()..filterQuality = FilterQuality.low;
+  ui.Image? _image;
+  Rect _bounds = Rect.zero;
+  List<Polygon>? _polygons;
+  Crs? _crs;
+  double? _zoom;
+  double? _pixelRatio;
+  double? _rescaledZoom;
+  Timer? _settleTimer;
+  int _asyncGeneration = 0;
+  bool _asyncRendering = false;
+  bool _disposed = false;
+
+  bool draw(
+    Canvas canvas,
+    Rect viewport,
+    _IntensityFillPolygonPainter painter,
+  ) {
+    final camera = painter.camera;
+    final zoom = camera.zoom;
+    final anchorZoom = _zoom;
+    final supportsRescale = camera.crs.runtimeType == Epsg3857;
+    if (anchorZoom != null &&
+        identical(_polygons, painter.polygons) &&
+        _crs == camera.crs &&
+        _pixelRatio == painter.pixelRatio) {
+      final scale = camera.getZoomScale(zoom, anchorZoom);
+      final coverage = Rect.fromPoints(
+        _bounds.topLeft * scale,
+        _bounds.bottomRight * scale,
+      );
+      final fullyCovers =
+          coverage.left <= viewport.left &&
+          coverage.top <= viewport.top &&
+          coverage.right >= viewport.right &&
+          coverage.bottom >= viewport.bottom;
+      final canRescale =
+          supportsRescale &&
+          (anchorZoom - zoom).abs() <= _maxZoomDelta &&
+          (_rescaledZoom != zoom || _settleTimer != null);
+      if ((anchorZoom == zoom || canRescale) && fullyCovers) {
+        if (anchorZoom != zoom) {
+          _settleAt(zoom);
+        } else {
+          _cancelSettle();
+        }
+        _drawImage(canvas, coverage.shift(-viewport.topLeft));
+        return true;
+      }
+
+      if (supportsRescale && _image != null && coverage.overlaps(viewport)) {
+        _drawImage(canvas, coverage.shift(-viewport.topLeft));
+        _scheduleAsyncRaster(viewport, painter);
+        return true;
+      }
+    }
+
+    clear();
+    final prepared = _recordScene(viewport, painter);
+    if (prepared == null) return false;
+    try {
+      if (prepared.drawn) {
+        _image = prepared.picture.toImageSync(prepared.width, prepared.height);
+      }
+    } finally {
+      prepared.picture.dispose();
+    }
+    _polygons = painter.polygons;
+    _crs = camera.crs;
+    _zoom = zoom;
+    _pixelRatio = painter.pixelRatio;
+    _bounds = prepared.bounds;
+    _drawImage(canvas, prepared.bounds.shift(-viewport.topLeft));
+    return true;
+  }
+
+  ({ui.Picture picture, Rect bounds, int width, int height, bool drawn})?
+  _recordScene(Rect viewport, _IntensityFillPolygonPainter painter) {
+    final camera = painter.camera;
+    final zoom = camera.zoom;
+    final ratio = painter.pixelRatio;
+    final supportsRescale = camera.crs.runtimeType == Epsg3857;
+    final expansion = supportsRescale
+        ? camera.getZoomScale(zoom, zoom - _maxZoomDelta)
+        : 1.0;
+    final padded = Rect.fromCenter(
+      center: viewport.center,
+      width: viewport.width * expansion + 96,
+      height: viewport.height * expansion + 96,
+    );
+    final left = (padded.left * ratio).floor() / ratio;
+    final top = (padded.top * ratio).floor() / ratio;
+    final width = ((padded.right - left) * ratio).ceil();
+    final height = ((padded.bottom - top) * ratio).ceil();
+    if (width <= 0 ||
+        height <= 0 ||
+        width > _textureLimit ||
+        height > _textureLimit ||
+        width * height > _pixelLimit) {
+      return null;
+    }
+
+    final bounds = Rect.fromLTWH(left, top, width / ratio, height / ratio);
+    final recorder = ui.PictureRecorder();
+    final scene = Canvas(recorder)
+      ..scale(ratio)
+      ..translate(-left, -top);
+    final drawn = painter.drawWorld(scene, bounds);
+    final picture = recorder.endRecording();
+    return (
+      picture: picture,
+      bounds: bounds,
+      width: width,
+      height: height,
+      drawn: drawn,
+    );
+  }
+
+  void _scheduleAsyncRaster(
+    Rect viewport,
+    _IntensityFillPolygonPainter painter,
+  ) {
+    if (_asyncRendering || _disposed) return;
+    final prepared = _recordScene(viewport, painter);
+    if (prepared == null) return;
+    if (!prepared.drawn) {
+      prepared.picture.dispose();
+      return;
+    }
+    _asyncRendering = true;
+    final generation = ++_asyncGeneration;
+    final polygons = painter.polygons;
+    final crs = painter.camera.crs;
+    final zoom = painter.camera.zoom;
+    final ratio = painter.pixelRatio;
+    prepared.picture
+        .toImage(prepared.width, prepared.height)
+        .then((newImage) {
+          prepared.picture.dispose();
+          if (_disposed || generation != _asyncGeneration) {
+            newImage.dispose();
+            return;
+          }
+          _asyncRendering = false;
+          _cancelSettle();
+          _image?.dispose();
+          _image = newImage;
+          _polygons = polygons;
+          _crs = crs;
+          _zoom = zoom;
+          _pixelRatio = ratio;
+          _bounds = prepared.bounds;
+          notifyListeners();
+        })
+        .catchError((Object _) {
+          prepared.picture.dispose();
+          if (!_disposed && generation == _asyncGeneration) {
+            _asyncRendering = false;
+          }
+        });
+  }
+
+  void _drawImage(Canvas canvas, Rect destination) {
+    final image = _image;
+    if (image == null) return;
+    canvas.drawImageRect(
+      image,
+      Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble()),
+      destination,
+      _paint,
+    );
+  }
+
+  void _settleAt(double zoom) {
+    if (_rescaledZoom == zoom) return;
+    _settleTimer?.cancel();
+    _rescaledZoom = zoom;
+    _settleTimer = Timer(_zoomSettleTime, () {
+      _settleTimer = null;
+      notifyListeners();
+    });
+  }
+
+  void _cancelSettle() {
+    _settleTimer?.cancel();
+    _settleTimer = null;
+    _rescaledZoom = null;
+  }
+
+  void clear() {
+    _asyncGeneration++;
+    _asyncRendering = false;
+    _cancelSettle();
+    _image?.dispose();
+    _image = null;
+    _polygons = null;
+    _crs = null;
+    _zoom = null;
+    _pixelRatio = null;
+    _bounds = Rect.zero;
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    clear();
+    super.dispose();
+  }
+}
+
+class _IntensityFillPolygonPainter extends CustomPainter {
+  static const _projectionZoom = 8.0;
+  static final _ringProjections =
+      Expando<({Crs crs, Rect bounds, Float64List? points})>();
+
+  _IntensityFillPolygonPainter({
+    required this.polygons,
+    required this.camera,
+    required this.mask,
+    required this.pixelRatio,
+  }) : super(repaint: mask);
+
+  final List<Polygon> polygons;
+  final MapCamera camera;
+  final _IntensityFillPolygonImage mask;
+  final double pixelRatio;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (polygons.isEmpty) return;
+    final origin = camera.pixelOrigin;
+    final viewport = (Offset.zero & size).shift(origin);
+    if (mask.draw(canvas, viewport, this)) return;
+    canvas.save();
+    canvas.translate(-origin.dx, -origin.dy);
+    drawWorld(canvas, viewport.inflate(3));
+    canvas.restore();
+  }
+
+  bool drawWorld(Canvas canvas, Rect viewport) {
+    final scale = camera.getZoomScale(camera.zoom, _projectionZoom);
+    final canRescale = camera.crs.runtimeType == Epsg3857;
+    final worldWidth = camera.getWorldWidthAtZoom();
+    final fillPaint = Paint()..style = PaintingStyle.fill;
+    final strokePaint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+    var drawn = false;
+
+    for (final polygon in polygons) {
+      if (polygon.points.length < 3) continue;
+      final fillColor = polygon.color;
+      final hasBorder =
+          polygon.borderStrokeWidth > 0 && polygon.borderColor.a > 0;
+      if (fillColor == null && !hasBorder) continue;
+
+      if (canRescale) {
+        var cached = _ringProjections[polygon.points];
+        if (cached == null || cached.crs != camera.crs) {
+          final pts = polygon.points;
+          final coords = Float64List(pts.length * 2);
+          var minX = double.infinity;
+          var minY = double.infinity;
+          var maxX = double.negativeInfinity;
+          var maxY = double.negativeInfinity;
+          var valid = 0;
+          for (final p in pts) {
+            if (!p.latitude.isFinite || !p.longitude.isFinite) continue;
+            final o = camera.crs.latLngToOffset(p, _projectionZoom);
+            coords[valid * 2] = o.dx;
+            coords[valid * 2 + 1] = o.dy;
+            if (o.dx < minX) minX = o.dx;
+            if (o.dx > maxX) maxX = o.dx;
+            if (o.dy < minY) minY = o.dy;
+            if (o.dy > maxY) maxY = o.dy;
+            valid++;
+          }
+          cached = (
+            crs: camera.crs,
+            bounds: valid >= 3
+                ? Rect.fromLTRB(minX, minY, maxX, maxY)
+                : Rect.zero,
+            points: valid >= 3
+                ? Float64List.sublistView(coords, 0, valid * 2)
+                : null,
+          );
+          _ringProjections[polygon.points] = cached;
+        }
+        final coords = cached.points;
+        if (coords == null) continue;
+        final scaledBounds = Rect.fromLTRB(
+          cached.bounds.left * scale,
+          cached.bounds.top * scale,
+          cached.bounds.right * scale,
+          cached.bounds.bottom * scale,
+        );
+        final shifts = worldWidth > 0
+            ? <double>[
+                for (
+                  var w = ((viewport.left - scaledBounds.right) / worldWidth)
+                      .ceil();
+                  w <=
+                      ((viewport.right - scaledBounds.left) / worldWidth)
+                          .floor();
+                  w++
+                )
+                  w * worldWidth,
+              ]
+            : scaledBounds.overlaps(viewport)
+            ? const <double>[0.0]
+            : const <double>[];
+        if (shifts.isEmpty) continue;
+
+        final path = Path()..moveTo(coords[0] * scale, coords[1] * scale);
+        for (var i = 2; i < coords.length; i += 2) {
+          path.lineTo(coords[i] * scale, coords[i + 1] * scale);
+        }
+        path.close();
+
+        for (final shift in shifts) {
+          if (shift != 0) {
+            canvas.save();
+            canvas.translate(shift, 0);
+          }
+          if (fillColor != null) {
+            fillPaint.color = fillColor;
+            canvas.drawPath(path, fillPaint);
+          }
+          if (hasBorder) {
+            strokePaint
+              ..color = polygon.borderColor
+              ..strokeWidth = polygon.borderStrokeWidth;
+            canvas.drawPath(path, strokePaint);
+          }
+          if (shift != 0) {
+            canvas.restore();
+          }
+          drawn = true;
+        }
+      } else {
+        final path = Path();
+        var started = false;
+        for (final p in polygon.points) {
+          final o = camera.projectAtZoom(p);
+          if (!started) {
+            path.moveTo(o.dx, o.dy);
+            started = true;
+          } else {
+            path.lineTo(o.dx, o.dy);
+          }
+        }
+        if (!started) continue;
+        path.close();
+        if (fillColor != null) {
+          fillPaint.color = fillColor;
+          canvas.drawPath(path, fillPaint);
+        }
+        if (hasBorder) {
+          strokePaint
+            ..color = polygon.borderColor
+            ..strokeWidth = polygon.borderStrokeWidth;
+          canvas.drawPath(path, strokePaint);
+        }
+        drawn = true;
+      }
+    }
+    return drawn;
+  }
+
+  @override
+  bool shouldRepaint(covariant _IntensityFillPolygonPainter oldDelegate) =>
+      oldDelegate.camera != camera ||
+      !identical(oldDelegate.polygons, polygons) ||
+      oldDelegate.pixelRatio != pixelRatio;
 }

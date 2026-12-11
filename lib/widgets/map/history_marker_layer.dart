@@ -1,11 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
+
 import '../../models/quake_message.dart';
 import '../../models/cmt_catalog.dart';
 import 'fssn_cmt_layer.dart';
 import '../../core/calculator.dart';
 import '../../core/utils/world_wrap.dart';
+import 'station_gpu_overlay_layers.dart';
+import 'vector_basemap_gpu_overlays.dart';
 
 /// 历史地震标记图层
 ///
@@ -41,6 +44,40 @@ class HistoryMarkerLayer extends StatelessWidget {
       return FssnCmtLayer(markers: [FssnCmtMarker.fromQuakeMessage(event!)]);
     }
 
+    final e = event!;
+    final isPlum =
+        !e.isInfoEvent &&
+        e.isAssumption &&
+        const {
+          QuakeSourceType.wolfx,
+          QuakeSourceType.jma_fan,
+        }.contains(e.source);
+    final label = _resolveHistoryLabel(
+      magnitude: e.magnitude,
+      infoTypeName: e.infoTypeName,
+      isPlum: isPlum,
+    );
+    if (VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) {
+      final spriteSize = _historyMarkerSpriteSize(label);
+      return GpuBadgeMarkerLayer(
+        slot: VectorBasemapGpuLayerSlot.eventMarkers,
+        markers: [
+          GpuBadgeMarker(
+            coordinate: LatLng(e.latitude, e.longitude),
+            spriteKey: 'hist_x_${label.hashCode}_${label.length}',
+            logicalSize: spriteSize,
+            sortKey: 100.0,
+            paintSprite: (canvas, size) =>
+                _paintHistoryMarkerSprite(canvas, size, label: label),
+          ),
+        ],
+        fallbackBuilder: (_) => const SizedBox.shrink(),
+      );
+    }
+    return _buildCpuFallback(e, isPlum);
+  }
+
+  Widget _buildCpuFallback(QuakeMessage e, bool isPlum) {
     return Builder(
       builder: (innerContext) {
         final camera = MapCamera.of(innerContext);
@@ -48,12 +85,11 @@ class HistoryMarkerLayer extends StatelessWidget {
           children: [
             CustomPaint(
               painter: HistoryCrossPainter(
-                latitude: event!.latitude,
-                longitude: event!.longitude,
-                magnitude: event!.magnitude,
-                infoTypeName: event!.infoTypeName,
-                isPlum: !event!.isInfoEvent && event!.isAssumption &&
-                    const {QuakeSourceType.wolfx, QuakeSourceType.jma_fan}.contains(event!.source),
+                latitude: e.latitude,
+                longitude: e.longitude,
+                magnitude: e.magnitude,
+                infoTypeName: e.infoTypeName,
+                isPlum: isPlum,
                 camera: camera,
               ),
               size: Size.infinite,
@@ -62,6 +98,106 @@ class HistoryMarkerLayer extends StatelessWidget {
         );
       },
     );
+  }
+
+  static String _resolveHistoryLabel({
+    required double magnitude,
+    String? infoTypeName,
+    required bool isPlum,
+  }) {
+    final title = infoTypeName?.trim() ?? '';
+    final isForeignVolcano = title.contains('遠地噴火');
+    final isForeign = title.contains('遠地地震') || title.contains('海外');
+    if (isPlum) return 'PLUM所得假定震源';
+    if (isForeignVolcano) return '遠地噴火に関する情報';
+    if (isForeign) return '遠地地震に関する情報';
+    if (magnitude < 0) return '規模 調査中';
+    return 'M${magnitude.toStringAsFixed(1)}';
+  }
+
+  static Size _historyMarkerSpriteSize(String label) {
+    final tp = TextPainter(
+      text: TextSpan(
+        text: label,
+        style: const TextStyle(
+          color: Colors.white,
+          fontSize: 11,
+          fontWeight: FontWeight.bold,
+          shadows: [Shadow(color: Colors.black87, blurRadius: 4)],
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    final halfW = (tp.width / 2 + 8).clamp(24.0, 140.0);
+    tp.dispose();
+    // Symmetrical height around crosshair center so IconAnchor.center aligns
+    // the red X + white dot to the exact epicenter coordinate.
+    return Size(halfW * 2, 76.0);
+  }
+
+  static void _paintHistoryMarkerSprite(
+    Canvas canvas,
+    Size size, {
+    required String label,
+  }) {
+    final center = Offset(size.width / 2, size.height / 2);
+    final glowPaint = Paint()
+      ..color = Colors.red.withValues(alpha: 0.25)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 8.0
+      ..strokeCap = StrokeCap.round;
+    const gs = 16.0;
+    canvas.drawLine(
+      Offset(center.dx - gs, center.dy - gs),
+      Offset(center.dx + gs, center.dy + gs),
+      glowPaint,
+    );
+    canvas.drawLine(
+      Offset(center.dx + gs, center.dy - gs),
+      Offset(center.dx - gs, center.dy + gs),
+      glowPaint,
+    );
+    final crossPaint = Paint()
+      ..color = Colors.red
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.5
+      ..strokeCap = StrokeCap.round;
+    const cs = 14.0;
+    canvas.drawLine(
+      Offset(center.dx - cs, center.dy - cs),
+      Offset(center.dx + cs, center.dy + cs),
+      crossPaint,
+    );
+    canvas.drawLine(
+      Offset(center.dx + cs, center.dy - cs),
+      Offset(center.dx - cs, center.dy + cs),
+      crossPaint,
+    );
+    canvas.drawCircle(center, 3.0, Paint()..color = Colors.white);
+
+    final tp = TextPainter(
+      text: TextSpan(
+        text: label,
+        style: const TextStyle(
+          color: Colors.white,
+          fontSize: 11,
+          fontWeight: FontWeight.bold,
+          shadows: [Shadow(color: Colors.black87, blurRadius: 4)],
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    final labelX = center.dx - tp.width / 2;
+    final labelY = center.dy - 30;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH(labelX - 4, labelY - 2, tp.width + 8, tp.height + 4),
+        const Radius.circular(3),
+      ),
+      Paint()..color = Colors.black.withValues(alpha: 0.7),
+    );
+    tp.paint(canvas, Offset(labelX, labelY));
+    tp.dispose();
   }
 }
 

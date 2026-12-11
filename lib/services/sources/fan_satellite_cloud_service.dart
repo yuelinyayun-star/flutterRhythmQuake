@@ -1,3 +1,4 @@
+import 'hosted_aux_parse.dart';
 import 'dart:async';
 import 'api_json_decoder.dart';
 import 'dart:convert';
@@ -119,12 +120,11 @@ class FanSatelliteCloudService {
         debugPrint('[ZhejiangSatelliteCloud] HTTP ${response.statusCode}');
         return false;
       }
-      final json = decodeApiJsonBytes(response.bodyBytes);
-      if (json is! Map) {
-        debugPrint('[ZhejiangSatelliteCloud] response is not an object');
-        return false;
-      }
-      final frame = parseZhejiangFrame(Map<String, dynamic>.from(json));
+      final frame = await HostedAuxParse.run(
+        'fanSatelliteDirectory',
+        response.bodyBytes,
+        _frameFromBytes,
+      );
       if (frame == null) return false;
       if (!_started || session != _session) return false;
       _latestFrame = frame;
@@ -135,6 +135,15 @@ class FanSatelliteCloudService {
       debugPrint('[ZhejiangSatelliteCloud] fetch error: $e');
       return false;
     }
+  }
+
+  static FanSatelliteCloudFrame? _frameFromBytes(List<int> bytes) {
+    final json = decodeApiJsonBytes(bytes);
+    if (json is! Map) {
+      debugPrint('[ZhejiangSatelliteCloud] response is not an object');
+      return null;
+    }
+    return parseZhejiangFrame(Map<String, dynamic>.from(json));
   }
 
   static FanSatelliteCloudFrame? parseZhejiangFrame(Map<String, dynamic> raw) {

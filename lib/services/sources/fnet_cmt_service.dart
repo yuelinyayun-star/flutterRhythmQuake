@@ -1,3 +1,4 @@
+import 'hosted_aux_parse.dart';
 import 'source_http_client.dart';
 import 'dart:async';
 
@@ -196,9 +197,11 @@ class FnetCmtService {
       print('F-net CMT list HTTP ${resp.statusCode}');
       return [];
     }
-    final body = EucJP().decode(resp.bodyBytes);
-    return _parseList(body);
+    return HostedAuxParse.run('fnetCmt', resp.bodyBytes, _parseResponse);
   }
+
+  static List<Map<String, dynamic>> _parseResponse(List<int> bytes) =>
+      FnetCmtService()._parseList(EucJP().decode(bytes));
 
   /// 获取详细页面数据（断层面参数 + 日文区域名）
   Future<Map<String, dynamic>?> _fetchDetail(
@@ -216,60 +219,74 @@ class FnetCmtService {
           .timeout(_requestTimeout);
       if (resp.statusCode != 200) return null;
 
-      // 用 EucJP 解码日文页面
-      final body = EucJP().decode(resp.bodyBytes);
-
-      // 解析断层面参数（<td class="deci">）
-      final deciRegex = RegExp(r'<td class="deci">([^<]*)</td>');
-      final deciCells = deciRegex
-          .allMatches(body)
-          .map((m) => m.group(1)!.trim())
-          .toList();
-
-      Map<String, dynamic>? result;
-      // deciCells 结构（每组 13 个）：
-      // [0] lat, [1] lng, [2] depth, [3] Mj, [4] MTlat, [5] MTlng,
-      // [6] centroidDepth, [7] strike, [8] dip, [9] rake, [10] Mo, [11] Mw, [12] VR
-      // 当存在手动复核时，页面有两组（自动 + 手动），共约 26 个单元格
-      // 优先取手动解（第二组），否则取自动解（第一组）
-      final hasManual = body.contains('手動メカニズム');
-      final manualOffset = hasManual && deciCells.length >= 26 ? 13 : 0;
-      if (deciCells.length >= manualOffset + 13) {
-        final strikeStr = deciCells[manualOffset + 7];
-        final dipStr = deciCells[manualOffset + 8];
-        final rakeStr = deciCells[manualOffset + 9];
-        final parts = _parseNodalPlanes(strikeStr, dipStr, rakeStr);
-        result ??= {};
-        result['nodalPlane1'] = parts[0];
-        result['nodalPlane2'] = parts[1];
-        result['centroidDepth'] = _parseDepth(deciCells[manualOffset + 6]);
-        result['cmtMetadata'] = {
-          'centroidLatitude': double.tryParse(deciCells[manualOffset + 4]),
-          'centroidLongitude': double.tryParse(deciCells[manualOffset + 5]),
-          'scalarMoment': deciCells[manualOffset + 10],
-          'varianceReduction': double.tryParse(deciCells[manualOffset + 12]),
-        };
-      }
-
-      // 解析日文区域名（<td class="nodeci region">根室半島南東沖</td>）
-      final regionRegex = RegExp(
-        r'<td[^>]*class="[^"]*\bregion\b[^"]*"[^>]*>([^<]*)</td>',
+      return await HostedAuxParse.run(
+        'fnetCmtDetail',
+        resp.bodyBytes,
+        _parseDetailResponse,
       );
-      final regionMatch = regionRegex.firstMatch(body);
-      if (regionMatch != null) {
-        final region = regionMatch.group(1)!.trim();
-        if (region.isNotEmpty) {
-          result ??= {};
-          result['location'] = region;
-        }
-      }
-
-      // reviewType 由列表页 status_color 决定，详细页不再重复设置
-      return result;
     } catch (e) {
       print('F-net CMT detail fetch error: $e');
       return null;
     }
+  }
+
+  static Map<String, dynamic>? _parseDetailResponse(List<int> bytes) {
+    // 用 EucJP 解码日文页面
+    final body = EucJP().decode(bytes);
+
+    // 解析断层面参数（<td class="deci">）
+    final deciRegex = RegExp(r'<td class="deci">([^<]*)</td>');
+    final deciCells = deciRegex
+        .allMatches(body)
+        .map((m) => m.group(1)!.trim())
+        .toList();
+
+    Map<String, dynamic>? result;
+    // deciCells 结构（每组 13 个）：
+    // [0] lat, [1] lng, [2] depth, [3] Mj, [4] MTlat, [5] MTlng,
+    // [6] centroidDepth, [7] strike, [8] dip, [9] rake, [10] Mo, [11] Mw, [12] VR
+    // 当存在手动复核时，页面有两组（自动 + 手动），共约 26 个单元格
+    // 优先取手动解（第二组），否则取自动解（第一组）
+    final hasManual = body.contains('手動メカニズム');
+    final manualOffset = hasManual && deciCells.length >= 26 ? 13 : 0;
+    if (deciCells.length >= manualOffset + 13) {
+      final strikeStr = deciCells[manualOffset + 7];
+      final dipStr = deciCells[manualOffset + 8];
+      final rakeStr = deciCells[manualOffset + 9];
+      final parts = FnetCmtService()._parseNodalPlanes(
+        strikeStr,
+        dipStr,
+        rakeStr,
+      );
+      result ??= {};
+      result['nodalPlane1'] = parts[0];
+      result['nodalPlane2'] = parts[1];
+      result['centroidDepth'] = FnetCmtService()._parseDepth(
+        deciCells[manualOffset + 6],
+      );
+      result['cmtMetadata'] = {
+        'centroidLatitude': double.tryParse(deciCells[manualOffset + 4]),
+        'centroidLongitude': double.tryParse(deciCells[manualOffset + 5]),
+        'scalarMoment': deciCells[manualOffset + 10],
+        'varianceReduction': double.tryParse(deciCells[manualOffset + 12]),
+      };
+    }
+
+    // 解析日文区域名（<td class="nodeci region">根室半島南東沖</td>）
+    final regionRegex = RegExp(
+      r'<td[^>]*class="[^"]*\bregion\b[^"]*"[^>]*>([^<]*)</td>',
+    );
+    final regionMatch = regionRegex.firstMatch(body);
+    if (regionMatch != null) {
+      final region = regionMatch.group(1)!.trim();
+      if (region.isNotEmpty) {
+        result ??= {};
+        result['location'] = region;
+      }
+    }
+
+    // reviewType 由列表页 status_color 决定，详细页不再重复设置
+    return result;
   }
 
   static bool _hasCompleteDetail(Map<String, dynamic>? detail) {

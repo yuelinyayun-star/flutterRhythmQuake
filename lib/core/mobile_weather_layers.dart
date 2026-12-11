@@ -5,12 +5,14 @@ const mobileWeatherPreferenceKey = 'mobile_weather_map_layers_v1';
 const mobileWeatherStationModeKey = 'mobile_weather_map_station_mode';
 const mobileWeatherPrecipitationStationsKey =
     'mobile_weather_map_precipitation_stations';
+const mobileWeatherTemperatureStationsKey =
+    'mobile_weather_map_temperature_stations';
+const globalTemperatureLayerKey = 'globalTemperatureLayer';
 const mobileWeatherLayerKeys = <String>{
-  'cloudLayer',
-  'rainLayer',
   'windLayer',
   'radarChinaLayer',
   'precipitationChinaLayer',
+  globalTemperatureLayerKey,
   'jmaRadarLayer',
   'jmaSatelliteCloudLayer',
   'nsmcSatelliteCloudLayer',

@@ -1,6 +1,6 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
-import 'package:latlong2/latlong.dart';
 
 import '../../services/sources/palert_detection_grid.dart';
 import '../../services/sources/palert_service.dart';
@@ -8,6 +8,7 @@ import '../../services/sources/native_station_display.dart';
 import 'ka_shindo_marker_style.dart';
 import 'map_style_zoom.dart';
 import 'station_dot_painter_layer.dart';
+import 'station_gpu_overlay_layers.dart';
 
 class PAlertStationLayer extends StatelessWidget {
   final List<PAlertStation> stations;
@@ -15,6 +16,7 @@ class PAlertStationLayer extends StatelessWidget {
   final List<PAlertDetectionGridCell> detectionGridCells;
   final bool hideGrid;
   final bool blinkOn;
+  final ValueListenable<bool>? blinkListenable;
   final DateTime? observationTime;
   final List<NativeStationGrid>? preparedGrids;
 
@@ -25,6 +27,7 @@ class PAlertStationLayer extends StatelessWidget {
     this.detectionGridCells = const [],
     this.hideGrid = false,
     this.blinkOn = true,
+    this.blinkListenable,
     this.observationTime,
     this.preparedGrids,
   });
@@ -45,6 +48,7 @@ class PAlertStationLayer extends StatelessWidget {
 
     final dots = <StationDot>[];
     final markers = <Marker>[];
+    final gpuBadges = <GpuBadgeMarker>[];
 
     for (final station in stations) {
       final recent =
@@ -61,15 +65,40 @@ class PAlertStationLayer extends StatelessWidget {
             displayShindo0: displayShindo0,
           );
       if (showMarker) {
+        final markerColor = KaShindoMarkerStyle.colorForLevel(level);
+        final label = KaShindoMarkerStyle.labelForLevel(level);
+        final fg = KaShindoMarkerStyle.foregroundForLevel(level);
+        final isHigh = level >= 17;
+        final size = _markerSize(level);
         markers.add(
           Marker(
-            width: _markerSize(level),
-            height: _markerSize(level),
+            width: size,
+            height: size,
             point: station.coordinate,
             child: _PAlertIntensityMarker(
-              color: KaShindoMarkerStyle.colorForLevel(level),
-              label: KaShindoMarkerStyle.labelForLevel(level),
+              color: markerColor,
+              label: label,
               level: level,
+            ),
+          ),
+        );
+        gpuBadges.add(
+          GpuBadgeMarker(
+            coordinate: station.coordinate,
+            spriteKey: 'ka_shindo_v2_$level',
+            logicalSize: const Size.square(kStationBadgeMaxLogicalSize),
+            sortKey: level.toDouble(),
+            paintSprite: (canvas, s) => paintCircularStationBadge(
+              canvas,
+              s,
+              fillColor: markerColor,
+              borderColor: isHigh
+                  ? Colors.white
+                  : Colors.white.withValues(alpha: 0.5),
+              borderWidth: (isHigh ? 2.0 : 1.0) * kStationBadgeSpriteScale,
+              label: label,
+              textColor: fg,
+              fontSize: (level >= 16 ? 8 : 7) * kStationBadgeSpriteScale,
             ),
           ),
         );
@@ -103,14 +132,50 @@ class PAlertStationLayer extends StatelessWidget {
       children: [
         if ((preparedGrids?.isNotEmpty ?? detectionGridCells.isNotEmpty) &&
             !hideGrid)
-          PolygonLayer(polygons: _buildGridPolygons()),
-        StationDotPainterLayer(dots: dots, sizeWithCameraZoom: true),
-        if (markers.isNotEmpty) MarkerLayer(markers: markers),
+          GpuDetectionGridLayer(
+            cells: _buildGpuGridCells(),
+            blinkOn: blinkOn,
+            blinkListenable: blinkListenable,
+            visibleOpacity: 1.0,
+            fallbackBuilder: (_) => PolygonLayer(
+              polygons: _buildGridPolygons(blinkListenable?.value ?? blinkOn),
+            ),
+          ),
+        StationDotPainterLayer(
+          traceLabel: 'palertDots',
+          dots: dots,
+          sizeWithCameraZoom: true,
+        ),
+        GpuBadgeMarkerLayer(
+          traceLabel: 'palertBadges',
+          markers: gpuBadges,
+          iconSizeExpression: kStationBadgeZoomSizeExpression,
+          fallbackBuilder: (_) => markers.isEmpty
+              ? const SizedBox.shrink()
+              : MarkerLayer(markers: markers),
+        ),
       ],
     );
   }
 
-  List<Polygon> _buildGridPolygons() {
+  List<GpuDetectionGridCell> _buildGpuGridCells() {
+    final cells = alignTaiwanDetectionCells(
+      preparedGrids?.map(
+            (g) => PAlertDetectionGridCell(center: g.center, level: g.level),
+          ) ??
+          detectionGridCells,
+    );
+    return [
+      for (final cell in cells)
+        GpuDetectionGridCell(
+          points: taiwanDetectionGridVertices(cell.center),
+          color: _gridColor(cell.level),
+          strokeWidth: 2.0,
+        ),
+    ];
+  }
+
+  List<Polygon> _buildGridPolygons(bool blinkOn) {
     final cells = alignTaiwanDetectionCells(
       preparedGrids?.map(
             (g) => PAlertDetectionGridCell(center: g.center, level: g.level),

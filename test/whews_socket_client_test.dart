@@ -7,19 +7,39 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutterrhythmquake/services/sources/whews_socket_client.dart';
 
 void main() {
-  setUp(() => WhewsAuthorizationPolicy.storeOverride = MemoryConnectionRetryStore());
-  test('empty API token never opens a socket', () {
-    final states = <WhewsSocketState>[];
+  setUp(
+    () => WhewsAuthorizationPolicy.storeOverride = MemoryConnectionRetryStore(),
+  );
+  test('anonymous socket receives data without sending a token', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    final message = Completer<dynamic>();
+    final anonymous = Completer<Uri>();
+    final subscription = server.listen((request) async {
+      anonymous.complete(request.uri);
+      final socket = await WebSocketTransformer.upgrade(request);
+      socket.add(jsonEncode({'source': 'jma_eew', 'Data': {}}));
+    });
     final client = WhewsSocketClient(
-      url: 'not-a-socket-url',
-      apiToken: ' ',
-      onMessage: (_) => fail('Anonymous connection must not receive data'),
-      onStateChanged: states.add,
+      url: 'ws://127.0.0.1:${server.port}/ws/all?lang=zh',
+      onMessage: message.complete,
     );
-    addTearDown(client.dispose);
+    addTearDown(() async {
+      client.dispose();
+      await subscription.cancel();
+      await server.close(force: true);
+    });
     client.start();
-    expect(client.isRunning, isFalse);
-    expect(states, [WhewsSocketState.unauthorized]);
+    expect(
+      (await anonymous.future.timeout(
+        const Duration(seconds: 5),
+      )).queryParameters,
+      {'lang': 'zh'},
+    );
+    expect(
+      (await message.future.timeout(const Duration(seconds: 5)))['source'],
+      'jma_eew',
+    );
+    expect(client.aliveConfirmed, isTrue);
   });
 
   test(

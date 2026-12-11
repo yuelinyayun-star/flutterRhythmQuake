@@ -1,8 +1,10 @@
 import '../../services/debug/replay_source_estimation.dart';
 import '../../services/debug/ui_peak_profiler.dart';
 import '../../services/ntp_service.dart';
+import '../../services/debug/map_drag_trace.dart';
 import '../../services/debug/runtime_rendering_probe.dart';
 import '../ui/map_backdrop_cache.dart';
+
 // 地震地图视图组件
 //
 // 鏈粍浠舵槸搴旂敤鐨勬牳蹇冨湴鍥捐鍥撅紝闆嗘垚浜嗗绉嶅湴闇囩洃娴嬫暟鎹浘灞傘€?// 閲囩敤 FlutterMap 浣滀负搴曞眰鍦板浘寮曟搸锛屾敮鎸佸绉嶆暟鎹簮鍙犲姞鏄剧ず銆?//
@@ -22,8 +24,14 @@ import '../ui/map_backdrop_cache.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
-import 'tile_error_retry_controller.dart';
+
+import 'package:maplibre/maplibre.dart' as ml;
+
+import 'vector_basemap_gpu_overlays.dart';
+import 'cut17_tsunami_native_markers.dart' show TsunamiNativeMarkerLayer, TsunamiNativeSprite;
+
 import 'background_map_graphics.dart';
+
 import 'package:flutter/foundation.dart'
     show
         TargetPlatform,
@@ -36,12 +44,22 @@ import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
 import '../../core/platform_info.dart';
+import '../../core/mobile_weather_layers.dart';
 import 'unified_event_wave_layers.dart';
 export 'unified_event_wave_layers.dart' show unifiedMapLayerKey;
 import 'sasmex_map_layer.dart';
 import 'user_location_layer.dart';
 import 'nied_intensity_layer.dart';
+import 'nied_display_catalogue.dart';
+import 'nied_station_paint_equivalence.dart';
+import 'nied_resident_station_dots.dart' show niedResidentDotsEnabled;
+import '../../services/nied_display_frame.dart';
+import '../../services/nied_display_detection_frame.dart';
+import 'dart:typed_data' show Uint8List;
+import '../../services/sources/nied_source_station_frame.dart' show HostedNiedRows;
+import '../../core/event_detection/event_detection_models.dart' show EventDetection, EventDetectionState;
 import 'kma_intensity_layer.dart';
 import 'cwa_station_layer.dart';
 import 'palert_station_layer.dart';
@@ -54,7 +72,6 @@ import 'volcano_info_focus.dart';
 import '../../core/utils/volcano_icon_assets.dart';
 import 'seisjs_layer.dart';
 import 'fdsn_station_layer.dart';
-import 'fssn_station_layer.dart';
 import 'fdsn_map_station_store.dart';
 import '../../core/seedlink_station_style.dart';
 import '../../core/fdsn_intensity.dart';
@@ -91,12 +108,14 @@ import 'jma_radar_layer.dart';
 import 'jma_satellite_cloud_layer.dart';
 import 'nsmc_satellite_cloud_layer.dart';
 import 'gfs_wind_layer.dart';
+import 'global_temperature_layer.dart';
 import 'fan_satellite_cloud_layer.dart';
 import 'weather_station_map_layer.dart';
 import 'weather_alert_map_layer.dart';
 import '../../models/weather_alert_map_item.dart';
 import '../../services/sources/china_weather_alert_map_service.dart';
 import 'eew_wave_camera_follow_gate.dart';
+import 'eew_information_focus.dart';
 import 'cenc_ir_focus.dart';
 import 'information_focus_anchor.dart';
 import '../../core/utils/cenc_ir_region_intensities.dart';
@@ -109,7 +128,9 @@ import 'finite_camera_constraint.dart';
 import 'allow_any_cert_tile_provider.dart';
 import 'basemap_tile_cache.dart';
 import 'map_config.dart';
+
 import 'package:provider/provider.dart';
+
 import '../../providers/quake_provider.dart';
 import '../../providers/map_state_provider.dart';
 import '../../services/background_service.dart';
@@ -126,6 +147,8 @@ import '../../services/sources/native_nied_detection_owner.dart';
 import '../../services/sources/nied_realtime_pipeline.dart';
 import '../../services/sources/native_station_runtime.dart';
 import '../../services/foreground_station_payload.dart';
+import '../../services/sources/hosted_station_source_worker.dart';
+import '../../services/nied_history_snapshot.dart';
 import '../../services/station_history_capture.dart';
 import '../../services/debug/replay_station_display.dart';
 import '../../services/sources/nied_yahoo_service.dart';
@@ -182,6 +205,8 @@ import '../ui/station_dashboard.dart';
 import 'station_summary_projection.dart';
 import 'station_summary_worker.dart';
 import '../../services/sources/nied_array_observation_processor.dart';
+
+part 'inference_native_layer.dart';
 
 ({double pRadiusKm, double sRadiusKm}) niedWaveRadiiFromEstimate(
   SourceEstimate estimate, {
@@ -352,11 +377,6 @@ class QuakeMapView extends StatefulWidget {
       ValueNotifier<bool>(false);
   static final ValueNotifier<bool> whewsKmaEnabledNotifier =
       ValueNotifier<bool>(false);
-  static final ValueNotifier<String> whewsApiTokenNotifier =
-      ValueNotifier<String>('');
-  static final ValueNotifier<int> whewsAuthorizationSavedNotifier =
-      ValueNotifier<int>(0);
-
   const QuakeMapView({
     super.key,
     required this.mapController,
@@ -377,21 +397,17 @@ class QuakeMapView extends StatefulWidget {
 class _QuakeMapViewState extends State<QuakeMapView> {
   static const double _splitUnifiedFocusDistanceKm =
       informationCameraSplitDistanceKm;
-  static const Set<String> _liveWeatherTileKeys = {'cloudLayer', 'rainLayer'};
 
   ({String tileKey, String tileUrl}) _baseTileState(MapStateProvider mapState) {
     return (tileKey: mapState.tileKey, tileUrl: mapState.tileUrl);
   }
 
-  ({bool cloudLayer, bool windLayer, bool rainLayer, bool cnContour})
-  _weatherOverlayState(MapStateProvider mapState) {
-    return (
-      cloudLayer: mapState.isOverlayEnabled('cloudLayer'),
-      windLayer: mapState.isOverlayEnabled('windLayer'),
-      rainLayer: mapState.isOverlayEnabled('rainLayer'),
-      cnContour: mapState.isOverlayEnabled('cnContour'),
-    );
-  }
+  final _weatherAlertLayerKey = GlobalKey<WeatherAlertMapLayerState>();
+  int _weatherAlertPickRevision = 0;
+
+  final GlobalKey _mapOverlayTreeKey = GlobalKey(
+    debugLabel: 'quakeMapOverlayTree',
+  );
 
   /// NIED 强震监测服务实例 (lmoni 图片解析算法)
   final LmoniImageService _lmoniService = LmoniImageService();
@@ -488,6 +504,15 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   StreamSubscription? _jianSnetSubscription;
   StreamSubscription? _jianKmaSubscription;
   StreamSubscription<Map<String, dynamic>>? _foregroundStationSubscription;
+  NiedDisplayCatalogue? _niedTypedCatalogue;
+  (String,int,int,int)? _niedCatalogueIdentity;
+  int? _niedBusEpoch;
+  NiedDisplayView? _niedTypedView;
+  int? _niedExclusiveGeneration;
+  int _niedLastSignal = 0;
+  int _niedLastPreparedSequence = 0;
+  NiedDisplayView? _niedRenderedView;
+  Map<String,NiedDetectionGridCell>? _niedRenderedGrid;
 
   /// NIED lmoni 测站数据订阅
   StreamSubscription? _lmoniStationSub;
@@ -599,8 +624,10 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   final ValueNotifier<int> _seisJsLayerRevision = ValueNotifier<int>(0);
   final ValueNotifier<int> _snetLayerRevision = ValueNotifier<int>(0);
   final ValueNotifier<int> _fdsnLayerRevision = ValueNotifier<int>(0);
-  final ValueNotifier<int> _liveWeatherTileRevision = ValueNotifier<int>(0);
   final ValueNotifier<bool> _blinkNotifier = ValueNotifier<bool>(true);
+  final ValueNotifier<bool> _nativeMapPointerGestures = ValueNotifier<bool>(
+    false,
+  );
   bool _fdsnServicesActive = false;
   String _lastForegroundFdsnConfig = '';
   final Map<String, FdsnMotionSample> _pendingFdsnMotionSamples = {};
@@ -610,10 +637,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   final Map<String, DateTime> _lastFdsnUiUpdateAt = {};
   Timer? _fdsnMotionFlushTimer;
   Timer? _fdsnMotionRestartTimer;
-  Timer? _liveWeatherTileRefreshTimer;
-  String _liveWeatherTileOverlaySignature = '';
-  Duration? _liveWeatherTileRefreshInterval;
-  int _liveWeatherTileVersion = DateTime.now().millisecondsSinceEpoch;
 
   /// NIED 图层是否可见
 
@@ -626,7 +649,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   /// EEW 鏍囪闂儊鐘舵€?
 
   bool get _blinkOn => _blinkNotifier.value;
-  EventAnimationLease? _blinkClockLease;
+  Timer? _blinkTimer;
   EventAnimationLease? _waveAutoZoomClockLease;
   LatLng? _preferredViewCenter;
   double? _preferredDefaultZoom;
@@ -710,7 +733,9 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   String _lastPAlertLayerSignature = '';
   String _lastSeisJsLayerSignature = '';
   String _lastSnetLayerSignature = '';
-  String? _lastEventPointFocusSignature;
+  String? _lastOrdinaryInformationSignature;
+  int? _lastInformationCameraSignature;
+  Set<String> _publishedInformationSignatures = {};
   String _lastCameraDatasetKey = '';
   bool _cameraPolicyQueued = false;
   bool _cameraPolicyForce = false;
@@ -726,13 +751,12 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   final _historyProductCameraGate = HistoryProductCameraGate();
   final _desktopEewCameraGates = <String, EewWaveCameraFollowGate>{};
   List<LatLng> _preferredEventFocusPoints = const [];
-  DateTime? _preferredEventFocusUntil;
   String? _preferredEventFocusSignature;
   Timer? _preferredEventFocusTimer;
   final _preferredInfoFillRevision = ValueNotifier<String?>(null);
   final EewWaveCameraFollowGate _eewWaveCameraFollowGate =
       EewWaveCameraFollowGate();
-  String _lastEewTakeoverSignature = '';
+  Set<String> _activeCameraEewKeys = {};
   String? _lastSelectedHistoryCameraKey;
   int? _lastHistoryProductCameraKey;
   bool _pendingNiedStationFocus = false;
@@ -765,6 +789,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
 
   void _onStationReplayChanged() {
     if (!mounted) return;
+    _checkNiedAuthorityEligibility();
     final modeChanged = _lastStationReplayActive != _stationReplayActive;
     _lastStationReplayActive = _stationReplayActive;
     if (modeChanged) _refreshNiedSourceEventFromTracker();
@@ -844,51 +869,28 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     capture.setEnabled('lpgm', _niedLpgmEnabled);
   }
 
-  void _captureStationFrame(String kind) {
-    if ((kind == 'kma' && _kmaService.nativeActive) ||
-        (kind == 'cwa' && _cwaService.nativeActive) ||
-        (kind == 'seisjs' && _seisjsService.nativeActive))
-      return;
+  void _captureStationFrame(String kind, {bool backgroundRecorded = false}) {
     final hosted =
         BackgroundService().isAndroidConnectionHostedByForegroundService;
+    if (hosted && StationHistoryFrame.kinds.contains(kind)) {
+      // The ingress owner is the only archive producer. A display-only
+      // catalogue is not a request to build a new UI receipt.
+      MapDragTrace.mark('RQ/stations.managedArchive.$kind.uiCaptureSkipped');
+      return;
+    }
+    if (backgroundRecorded ||
+        (kind == 'kma' && _kmaService.nativeActive) ||
+        (kind == 'cwa' && _cwaService.nativeActive) ||
+        (kind == 'seisjs' && _seisjsService.nativeActive)) return;
     if (!hosted && const {'cwa', 'seisjs', 'palert'}.contains(kind)) return;
     final lpgmSnapshot = _latestLpgmSnapshot;
     if (kind == 'lpgm' && lpgmSnapshot == null) return;
     Map<String, dynamic> snapshot() => switch (kind) {
-      'nied' => {
-        ...ForegroundStationPayload.nied(
-          _niedStations,
-          source: _niedSource,
-          includeTrackingHistory: false,
-        ),
-        'detection': {
-          'stage': _latestDetectSnapshot.stage.name,
-          'weakCount': _latestDetectSnapshot.weakCount,
-          'detectedCount': _latestDetectSnapshot.detectedCount,
-          'strongCount': _latestDetectSnapshot.strongCount,
-          'maxShindo': _latestDetectSnapshot.maxShindo,
-          'gridCells': {
-            for (final entry in _latestDetectSnapshot.gridCells.entries)
-              entry.key: {
-                'lat': entry.value.center.latitude,
-                'lng': entry.value.center.longitude,
-                'level': entry.value.level,
-                'shindo': entry.value.shindo,
-              },
-          },
-          'detectedStations': [
-            for (final station in _latestDetectSnapshot.detectedStations)
-              {
-                'code': station.code,
-                'prefecture': station.prefecture,
-                'level': station.level,
-                'jmaShindo': station.jmaShindo,
-                'detectState': station.detectState,
-                'detectReason': station.detectReason,
-              },
-          ],
-        },
-      },
+      'nied' => niedHistorySnapshot(
+        _niedStations,
+        _niedSource,
+        _latestDetectSnapshot,
+      ),
       'kma' => ForegroundStationPayload.kma(
         _kmaStations,
         dataTime: _kmaService.dataTimeNotifier.value,
@@ -947,7 +949,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   );
   final StreamController<void> _tileResetController =
       StreamController<void>.broadcast();
-  final TileErrorRetryController _fanBaseTileRetry = TileErrorRetryController();
 
   void _handleTileLoadError(
     TileImage tile,
@@ -957,21 +958,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     // 瓦片底层 RetryClient 已在 HTTP 层面进行 3 次重试。
     // 避免在此处调用全局 _tileResetController.add(null) 导致全图重置风暴（销毁所有已加载瓦片）。
     debugPrint('[MapTile] tile load error (${tile.coordinates}): $error');
-  }
-
-  void _handleBaseTileLoadError(
-    String tileKey,
-    String tileUrl,
-    TileImage tile,
-    Object error,
-    StackTrace? stackTrace,
-  ) {
-    _handleTileLoadError(tile, error, stackTrace);
-    if (!tileUrl.startsWith('https://tilemap.fanstudio.tech/')) return;
-    _fanBaseTileRetry.reportFailure(
-      tileKey,
-      (key) => mounted && _mapStateProvider?.tileKey == key,
-    );
   }
 
   bool get _showNiedEstimatedEpicenter =>
@@ -1074,10 +1060,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
       _onWhewsSnetEnabledChanged,
     );
     QuakeMapView.whewsKmaEnabledNotifier.addListener(_onWhewsKmaEnabledChanged);
-    QuakeMapView.whewsApiTokenNotifier.addListener(_onWhewsApiTokenChanged);
-    QuakeMapView.whewsAuthorizationSavedNotifier.addListener(
-      _onWhewsAuthorizationSaved,
-    );
     LocationService().positionListenable.addListener(_onUserLocationChanged);
     _latestNiedSourceEvent = _displayNiedSourceEvent;
     _sourceDisplay.value = _latestNiedSourceEvent;
@@ -1265,6 +1247,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
 
   void _onConnectionHostingChanged() {
     if (!mounted) return;
+    _checkNiedAuthorityEligibility();
     if (BackgroundService().isAndroidConnectionHostedByForegroundService) {
       _pauseMapDataServices();
     } else {
@@ -1272,12 +1255,178 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     }
   }
 
+  NiedDisplayView? get _niedOverlayDisplay =>
+      !_stationReplayActive && _niedLayerVisible && _niedMonitorEnabled ? _niedTypedView : null;
+
+  void _checkNiedAuthorityEligibility() {
+    if(!BackgroundService().isAndroidConnectionHostedByForegroundService ||
+        _niedCatalogueIdentity?.$1 != _niedSource || !_niedMonitorEnabled) {
+      _releaseNiedAuthority(reason:'RQ/niedAuthority.release.eligibility');
+    }
+  }
+
+  void _releaseNiedAuthority({bool repaint=true,bool clearCatalogue=false,required String reason}) {
+    final hadView=_niedTypedView!=null;
+    _niedTypedView=null;
+    _niedRenderedView=null;
+    _niedRenderedGrid=null;
+    _niedExclusiveGeneration=null;
+    _niedBusEpoch=null;
+    _niedLastSignal=0;
+    _niedLastPreparedSequence=0;
+    if(clearCatalogue || _niedCatalogueIdentity?.$1!=_niedSource){
+      _niedCatalogueIdentity=null; _niedTypedCatalogue=null;
+    }
+    if(hadView && repaint && mounted) {
+      _lastNiedLayerSignature='';
+      _notifyLayer(_niedLayerRevision);
+      _emitStationSummary(changed:const {'nied','detection'});
+    }
+  }
+
+  // Transients travel in their own ordered FIFO packets; never replayed as initial state.
+  void _onNiedAuthorityControl(Map<String,dynamic> m) {
+    if(widget.weatherOnly || !_niedMonitorEnabled || m['source']!=_niedSource || m['hostedInitialView']==true) return;
+    final seq=m['sequence'], gen=m['generation'], signals=m['signals'];
+    if(seq is! int || gen is! int || signals is! List || signals.any((s)=>s!=null && s is! int)) {
+      throw const FormatException('Malformed hosted NIED signals');
+    }
+    if(_niedBusEpoch!=m['hostedBusEpoch'] || _niedExclusiveGeneration!=gen || seq<=_niedLastSignal) return;
+    _niedLastSignal=seq;
+    for(final s in signals){ if(s==null){ _onNiedShakeExpired(); } else { _onNiedShakeDetected(s as int); } }
+  }
+
+  void _acceptHostedPreparedNied(Map<String,dynamic> m) {
+    if(widget.weatherOnly || !_niedMonitorEnabled || m['source']!=_niedSource) return;
+    final gen=m['generation'] as int,seq=m['sequence'] as int,count=m['count'] as int;
+    final epoch=m['hostedBusEpoch'] as int;
+    if(_niedBusEpoch==epoch && _niedExclusiveGeneration==gen && seq<=_niedLastPreparedSequence) return;
+    final initial=m['hostedInitialView']==true;
+    final catalogue=m['catalogue'] as Uint8List;
+    final rows=HostedNiedRows(m['rows'] as Uint8List,count,catalogue:catalogue);
+    final rawStamp=m['dataTime'] as String?;
+    final stamp=rawStamp==null?null:DateTime.parse(rawStamp);
+    final hasDisplay=m['rqnd']!=null;
+    final key=(_niedSource,epoch,gen,m['catalogueVersion'] as int);
+    NiedDisplayView? view;
+    var det=ShakeDetectionService.idleSnapshot;
+    if(hasDisplay){
+      final obs=NiedDisplayFrame.decode(m['rqnd'] as Uint8List);
+      final grid=NiedDisplayDetectionFrame.decode(m['rqdg'] as Uint8List);
+      if(obs==null || grid==null || obs.count!=count || stamp==null ||
+          obs.frameStampMicros!=stamp.microsecondsSinceEpoch || gen!=obs.generation ||
+          !grid.matchesStationFrame(obs)) throw const FormatException('Mismatched hosted RQND/RQDG');
+      if(_niedCatalogueIdentity!=key) {
+        _niedTypedCatalogue=NiedDisplayCatalogue.fromOwnerBytes(catalogue,obs);
+        _niedCatalogueIdentity=key;
+      }
+      view=_niedTypedCatalogue?.bind(obs,generation:gen,
+        acceptedFrameStampMicros:stamp.microsecondsSinceEpoch,authoritativeLiveVisible:true);
+      if(view==null) throw const FormatException('Hosted NIED catalogue identity mismatch');
+      det=unpackNiedDisplayDetection(grid);
+    }else if(stamp!=null && count>0) {
+      throw const FormatException('Missing hosted NIED observation frame');
+    }else{
+      _niedCatalogueIdentity=null;
+      _niedTypedCatalogue=null;
+    }
+    if(_niedBusEpoch!=epoch || _niedExclusiveGeneration!=gen){
+      _shakeDetection.reset(clearStationState:true,clearStationValues:false,detachStations:true,emitSnapshot:false);
+      _niedLastSignal=0;
+    }
+    final reuse = view!=null && _niedBusEpoch==epoch && _niedExclusiveGeneration==gen && !niedResidentDotsEnabled &&
+        _niedRenderedView!=null && _niedRenderedGrid!=null &&
+        sameNiedTypedStationPaint(_niedRenderedView!,view) &&
+        sameNiedGridPaint(_niedRenderedGrid!,det.gridCells);
+    _niedExclusiveGeneration=gen;
+    _niedBusEpoch=epoch;
+    _niedLastPreparedSequence=seq;
+    _niedStations=rows;
+    _niedTypedView=view;
+    _latestDetectSnapshot=det;
+    if(_usesArrayNied){ QuakeMapView.niedArrayFrameTimeNotifier.value=stamp; }
+    else if(_useYahooSource){_yahooService.dataFrameTime.value=stamp;}
+    else{ NiedMonitorService().dataFrameTime.value=stamp;
+      if(QuakeMapView.niedReplayNotifier.value.enabled) NiedMonitorService().replayFrameTime.value=stamp;}
+    if(!initial && _obsAutomationInputs.hasListeners){
+      final e=m['event'];
+      if(e is Map){
+        DateTime? date(String k) => e[k]==null ? null : DateTime.parse(e[k] as String);
+        _obsAutomationInputs.ingestEventDetection('nied',EventDetection(
+          detectorId:e['detector'] as String,sourceId:e['source'] as String,eventId:e['id'] as String?,
+          state:EventDetectionState.values.byName(e['state'] as String),observedAt:date('observed')!,
+          startedAt:date('started'),updatedAt:date('updated'),endedAt:date('ended'),
+          memberStationIds:List<String>.from(e['members'] as List),detectionScore:(e['score'] as num).toDouble(),
+          maxIntensity:e['max'] as int,reasonCodes:Set<String>.from(e['reasons'] as List),
+          metadata:Map<String,Object?>.from(e['metadata'] as Map)));
+      }
+      _ingestNiedAutomationStations(rows);
+    }
+    if(!initial && _showNiedEstimatedEpicenter) {
+      unawaited(_processNiedSourceEstimation(rows,hostedNativeInput:NativeNiedDetectionOwner.supported));
+    }
+    if(reuse){ _niedRenderedView=view; MapDragTrace.mark('RQ/niedDots.visualSkip'); }
+    else{ _notifyLayer(_niedLayerRevision); }
+    _requestNiedStationFocus();
+    _emitStationSummary(changed:const {'nied','detection'});
+    _syncActivityTimers();
+    MapDragTrace.mark('RQ/niedAuthority.applied');
+  }
+
   void _onForegroundStationData(Map<String, dynamic> payload) {
+    final trace = MapDragTrace.begin(switch (payload['kind']) {
+      'signal' => 'RQ/stations.foreground.signal',
+      'nied' => 'RQ/stations.foreground.nied',
+      'niedAuthorityControl' => 'RQ/niedAuthority.control',
+      'kma' => 'RQ/stations.foreground.kma',
+      'cwa' => 'RQ/stations.foreground.cwa',
+      'snet' => 'RQ/stations.foreground.snet',
+      'seisjs' => 'RQ/stations.foreground.seisjs',
+      'palert' => 'RQ/stations.foreground.palert',
+      'lpgm' => 'RQ/stations.foreground.lpgm',
+      'fdsnStations' => 'RQ/stations.foreground.fdsnStations',
+      'fdsnMotion' => 'RQ/stations.foreground.fdsnMotion',
+      'fdsnStatus' => 'RQ/stations.foreground.fdsnStatus',
+      'volcanoSites' => 'RQ/stations.foreground.volcanoSites',
+      'fanRadar' => 'RQ/stations.foreground.fanRadar',
+      'jmaRadar' => 'RQ/stations.foreground.jmaRadar',
+      'jmaSatelliteCloud' => 'RQ/stations.foreground.jmaSatelliteCloud',
+      'nsmcSatelliteCloud' => 'RQ/stations.foreground.nsmcSatelliteCloud',
+      'cmaPrecipitation' => 'RQ/stations.foreground.cmaPrecipitation',
+      'fanSatellite' => 'RQ/stations.foreground.fanSatellite',
+      'whewsNied' => 'RQ/stations.foreground.whewsNied',
+      'whewsSnet' => 'RQ/stations.foreground.whewsSnet',
+      'whewsKma' => 'RQ/stations.foreground.whewsKma',
+      _ => 'RQ/stations.foreground.other',
+    });
+    try {
+      _acceptForegroundStationData(payload);
+    } finally {
+      MapDragTrace.end(trace);
+    }
+  }
+
+  void _acceptForegroundStationData(Map<String, dynamic> payload) {
     if (!mounted ||
         !BackgroundService().isAndroidConnectionHostedByForegroundService) {
       return;
     }
+    final live = payload['hostedInitialView'] != true;
     final kind = payload['kind']?.toString();
+    if (kind == 'niedPrepared') {
+      _acceptHostedPreparedNied(payload);
+      return;
+    }
+    if (kind == 'niedAuthorityControl') {
+      _onNiedAuthorityControl(payload);
+      return;
+    }
+    if (kind == 'nied' &&
+        payload['source'] == 'yahoo' &&
+        payload['catalogueOnly'] == true) {
+      _acceptHostedYahooCatalogue(payload['stations']);
+      return;
+    }
     final original = payload['originalJson'];
     if (original is Map) {
       final source = switch (kind) {
@@ -1296,26 +1445,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     final rawStations = payload['stations'];
     switch (kind) {
       case 'nied':
-        if (!_niedMonitorEnabled || _usesArrayNied) {
-          return;
-        }
-        final source = payload['source']?.toString();
-        if (source != null && source != _niedSource) return;
-        final stations = ForegroundStationPayload.decodeNied(rawStations);
-        DateTime? frameTime;
-        for (final station in stations) {
-          final stamp = station.lastDataTime;
-          if (stamp != null &&
-              (frameTime == null || stamp.isAfter(frameTime))) {
-            frameTime = stamp;
-          }
-        }
-        if (_useYahooSource) {
-          _yahooService.dataFrameTime.value = frameTime;
-        } else {
-          NiedMonitorService().dataFrameTime.value = frameTime;
-        }
-        _acceptNiedStations(stations);
+        throw StateError('Android NIED observation must arrive as niedPrepared');
       case 'kma':
         if (_usesArrayKma || !_kmaPewsEnabled) return;
         _kmaService.dataTimeNotifier.value = ForegroundStationPayload.frameTime(
@@ -1323,7 +1453,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
         );
         final stations = ForegroundStationPayload.decodeKma(rawStations);
         _kmaStations = stations;
-        _ingestKmaAutomationStations(stations);
+        if (live) _ingestKmaAutomationStations(stations);
         final kmaPayloadSig = payload['layerSignature']?.toString() ?? '';
         final signature = kmaPayloadSig.isNotEmpty
             ? kmaPayloadSig
@@ -1332,9 +1462,12 @@ class _QuakeMapViewState extends State<QuakeMapView> {
           _lastKmaLayerSignature = signature;
           _notifyLayer(_kmaLayerRevision);
         }
-        _requestKmaStationFocus(force: true);
-        _syncActivityTimers();
-        _captureStationFrame('kma');
+        if (live) _requestKmaStationFocus(force: true);
+        if (live) _syncActivityTimers();
+        if (live) _captureStationFrame(
+          'kma',
+          backgroundRecorded: payload['backgroundRecorded'] == true,
+        );
         _emitStationSummary(changed: const {'kma'});
       case 'cwa':
         if (!_tremStationEnabled) return;
@@ -1343,7 +1476,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
         );
         final stations = ForegroundStationPayload.decodeCwa(rawStations);
         _cwaStations = stations;
-        _ingestTremAutomationStations(stations);
+        if (live) _ingestTremAutomationStations(stations);
         final cwaPayloadSig = payload['layerSignature']?.toString() ?? '';
         final signature = cwaPayloadSig.isNotEmpty
             ? cwaPayloadSig
@@ -1352,20 +1485,23 @@ class _QuakeMapViewState extends State<QuakeMapView> {
           _lastCwaLayerSignature = signature;
           _notifyLayer(_cwaLayerRevision);
         }
-        _requestTremStationFocus(force: true);
-        _syncActivityTimers();
-        _captureStationFrame('cwa');
+        if (live) _requestTremStationFocus(force: true);
+        if (live) _syncActivityTimers();
+        if (live) _captureStationFrame(
+          'cwa',
+          backgroundRecorded: payload['backgroundRecorded'] == true,
+        );
         _emitStationSummary(changed: const {'cwa'});
       case 'snet':
         if (_usesArraySnet || !_snetEnabled) return;
         final stations = ForegroundStationPayload.decodeSnet(rawStations);
-        _snetService.ingestExternalStations(stations);
+        _snetService.ingestExternalStations(stations, notify: live);
         final snetSignature = _snetLayerSignature(stations);
         if (snetSignature != _lastSnetLayerSignature) {
           _lastSnetLayerSignature = snetSignature;
           _notifyLayer(_snetLayerRevision);
         }
-        _captureStationFrame('snet');
+        if (live) _captureStationFrame('snet');
         _emitStationSummary(changed: const {'snet'});
       case 'seisjs':
         if (!_wolfxSeisJsEnabled) return;
@@ -1377,7 +1513,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
         _awaitingSeisJsResumeSnapshot = false;
         _seisjsStations = stations;
         if (recheckResumedFrame) _recheckSeisJsResumeDisplay();
-        _ingestSeisJsAutomationStations(stations);
+        if (live) _ingestSeisJsAutomationStations(stations);
         final seisJsPayloadSig = payload['layerSignature']?.toString() ?? '';
         final signature = seisJsPayloadSig.isNotEmpty
             ? seisJsPayloadSig
@@ -1387,33 +1523,47 @@ class _QuakeMapViewState extends State<QuakeMapView> {
           _notifyLayer(_seisJsLayerRevision);
         }
         _emitStationSummary(changed: const {'seisjs'});
-        _captureStationFrame('seisjs');
+        if (live) _captureStationFrame(
+          'seisjs',
+          backgroundRecorded: payload['backgroundRecorded'] == true,
+        );
       case 'palert':
         if (!_pAlertEnabled) return;
-        _pAlertService.dataTimeNotifier.value =
-            ForegroundStationPayload.frameTime(payload);
-        _pAlertService.receivedTimeNotifier.value = DateTime.tryParse(
-          payload['receivedTime']?.toString() ?? '',
-        );
-        final stations = ForegroundStationPayload.decodePAlert(
-          rawStations,
-          nativeDisplay: payload['nativeDisplay'] == true,
-        );
-        _processPAlertSourceEstimation(
-          stations,
-          ForegroundStationPayload.decodePAlertDetectedStationIds(
-            payload,
-            now: DateTime.now(),
-          ),
-        );
+        final decoded = payload[HostedPAlertPreparedDisplay.payloadKey];
+        final prepared = decoded is HostedPAlertPreparedDisplay ? decoded : null;
+        _pAlertService.dataTimeNotifier.value = prepared != null
+            ? prepared.dataTime
+            : ForegroundStationPayload.frameTime(payload);
+        _pAlertService.receivedTimeNotifier.value = prepared != null
+            ? prepared.receivedTime
+            : DateTime.tryParse(payload['receivedTime']?.toString() ?? '');
+        final stations = prepared?.stations ??
+            ForegroundStationPayload.decodePAlert(
+              rawStations,
+              nativeDisplay: payload['nativeDisplay'] == true,
+            );
+        final detectionSuperseded = prepared != null &&
+            payload[HostedPAlertPreparedDisplay.detectionSupersededKey] == true;
+        if (live && !detectionSuperseded) {
+          _processPAlertSourceEstimation(
+            stations,
+            ForegroundStationPayload.decodePAlertDetectedStationIds(
+              payload,
+              now: DateTime.now(),
+            ),
+          );
+        }
         _pAlertStations = stations;
-        _ingestPAlertAutomationStations(stations);
-        _updatePAlertDetectionGrid(
-          ForegroundStationPayload.decodePAlertDetection(
-            payload,
-            now: DateTime.now(),
-          ),
-        );
+        if (live) _ingestPAlertAutomationStations(stations);
+        if (!detectionSuperseded && (live || payload['hostedDetectionStateCurrent'] == true)) {
+          _updatePAlertDetectionGrid(
+            ForegroundStationPayload.decodePAlertDetection(
+              payload,
+              now: DateTime.now(),
+            ),
+            displayOnly: !live,
+          );
+        }
         final pAlertPayloadSig = payload['layerSignature']?.toString() ?? '';
         final signature = pAlertPayloadSig.isNotEmpty
             ? pAlertPayloadSig
@@ -1423,13 +1573,16 @@ class _QuakeMapViewState extends State<QuakeMapView> {
           _notifyLayer(_pAlertLayerRevision);
         }
         _emitStationSummary(changed: const {'palert'});
-        _captureStationFrame('palert');
+        if (live) _captureStationFrame(
+          'palert',
+          backgroundRecorded: payload['backgroundRecorded'] == true,
+        );
       case 'lpgm':
         if (!_niedLpgmEnabled) return;
         final snapshot = ForegroundStationPayload.decodeLpgm(payload);
         if (snapshot == null) return;
         _latestLpgmSnapshot = snapshot;
-        _captureStationFrame('lpgm');
+        if (live) _captureStationFrame('lpgm');
         _emitStationSummary(changed: const {'lpgm'});
       case 'fdsnStations':
         final source = payload['source']?.toString();
@@ -1523,12 +1676,23 @@ class _QuakeMapViewState extends State<QuakeMapView> {
             (payload['source'] ?? 'whews') != _snetSource)
           return;
         final frame = _decodeForegroundWhewsFrame(payload);
-        if (frame != null) _onWhewsSnetFrame(frame);
+        if (frame != null) _onWhewsSnetFrame(frame, live: live);
       case 'whewsKma':
         if (!_usesArrayKma ||
             !_kmaPewsEnabled ||
             (payload['source'] ?? 'whews') != _kmaSource)
           return;
+        if (!live) {
+          _kmaStations = ForegroundStationPayload.decodeKma(payload['initialStations']);
+          _kmaService.dataTimeNotifier.value = ForegroundStationPayload.frameTime(payload);
+          final signature = _kmaLayerSignature(_kmaStations);
+          if (signature != _lastKmaLayerSignature) {
+            _lastKmaLayerSignature = signature;
+            _notifyLayer(_kmaLayerRevision);
+          }
+          _emitStationSummary(changed: const {'kma'});
+          return;
+        }
         final frame = _decodeForegroundWhewsFrame(payload);
         if (frame != null) _onWhewsKmaFrame(frame);
     }
@@ -1671,11 +1835,15 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     );
     _kmaSource = switch (savedKmaSource) {
       'pews_local' => 'pews_local',
-      'fan' => 'fan',
       'whews' => 'whews',
       'jian' => 'jian',
       _ => 'pews',
     };
+    if (savedKmaSource == 'fan') {
+      unawaited(
+        prefs.setString(QuakeMapView.kmaDataSourcePreferenceKey, _kmaSource),
+      );
+    }
     _pAlertEnabled =
         AppEdition.hasPAlertStations &&
         (prefs.getBool(QuakeMapView.pAlertEnabledPreferenceKey) ?? true);
@@ -1700,16 +1868,11 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     FdsnIntensity.scale.value = FdsnIntensity.parseScale(
       prefs.getString(FdsnIntensity.preferenceKey),
     );
-    final whewsToken = QuakeMapView.whewsApiTokenNotifier.value;
-    final whewsAuthorized = whewsToken.trim().isNotEmpty;
     _whewsNiedEnabled =
-        whewsAuthorized &&
         (prefs.getBool(QuakeMapView.whewsNiedEnabledPreferenceKey) ?? false);
     _whewsSnetEnabled =
-        whewsAuthorized &&
         (prefs.getBool(QuakeMapView.whewsSnetEnabledPreferenceKey) ?? false);
     _whewsKmaEnabled =
-        whewsAuthorized &&
         (prefs.getBool(QuakeMapView.whewsKmaEnabledPreferenceKey) ?? false);
     if (_kmaSource == 'whews' && !_whewsKmaEnabled) {
       _kmaSource = 'pews';
@@ -1723,11 +1886,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
         prefs.setString(QuakeMapView.snetDataSourcePreferenceKey, _snetSource),
       );
     }
-    _whewsNiedService.setApiToken(whewsToken);
-    if (_nativeNiedPipeline) _niedPipeline.setApiToken(whewsToken);
-    _whewsSnetService.setApiToken(whewsToken);
-    _whewsKmaService.setApiToken(whewsToken);
-    QuakeMapView.whewsApiTokenNotifier.value = whewsToken;
     _syncStationHistoryCaptureSettings();
     QuakeMapView.tremStationEnabledNotifier.value = _tremStationEnabled;
     QuakeMapView.displayShindo0Notifier.value = _displayShindo0;
@@ -1766,6 +1924,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     if (!mounted) return;
     final visible = BackgroundService().mapUiVisibility.value;
     if (Platform.isAndroid) _backgroundMapGraphics.setWindowVisible(visible);
+    _checkNiedAuthorityEligibility();
     if (visible) {
       _resumeMapDataServices();
     } else {
@@ -1798,9 +1957,8 @@ class _QuakeMapViewState extends State<QuakeMapView> {
       return previous.isNotEmpty;
     }
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final maxAgeMs = liveDisplayLifetime(
-      LiveDisplayLifetime.seisJsStation,
-    ).inMilliseconds;
+    final maxAgeMs = liveDisplayLifetime(LiveDisplayLifetime.seisJsStation)
+        .inMilliseconds;
     final fresh = <SeisJsStation>[];
     for (final station in stations) {
       final stamp = station.lastUpdate?.millisecondsSinceEpoch;
@@ -1887,7 +2045,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
       _syncJmaSatelliteCloudServiceWithOverlay();
       _syncNsmcSatelliteCloudServiceWithOverlay();
       _syncFanSatelliteCloudServiceWithOverlay();
-      _syncLiveWeatherTileRefresh();
       _syncFdsnServicesWithOverlay();
     });
   }
@@ -2034,34 +2191,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     _syncKmaPewsService();
   }
 
-  void _onWhewsApiTokenChanged() {
-    final token = QuakeMapView.whewsApiTokenNotifier.value;
-    _whewsNiedService.setApiToken(token);
-    if (_nativeNiedPipeline) _niedPipeline.setApiToken(token);
-    _whewsSnetService.setApiToken(token);
-    _whewsKmaService.setApiToken(token);
-    if (_kmaService.nativeActive && _kmaSource == 'whews')
-      _syncKmaPewsService();
-  }
-
-  void _onWhewsAuthorizationSaved() {
-    if (!mounted) return;
-    if (_usesWhewsNied) {
-      _whewsNiedService.stop();
-      if (_nativeNiedPipeline) _niedPipeline.stop();
-      _syncNiedMonitorService();
-    }
-    if (_usesWhewsSnet) {
-      _whewsSnetService.stop();
-      _syncSnetService();
-    }
-    if (_usesWhewsKma) {
-      _whewsKmaService.stop();
-      _kmaService.disconnect();
-      _syncKmaPewsService();
-    }
-  }
-
   void _onWhewsNiedStateChanged() {
     if (_nativeNiedPipeline) return;
     if (!_usesWhewsNied) return;
@@ -2135,10 +2264,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     if (NativeStationRuntime.supported) {
       _whewsKmaService.stop();
       _jianKmaService.stop();
-      _kmaService.startNativeSource(
-        _kmaSource,
-        QuakeMapView.whewsApiTokenNotifier.value,
-      );
+      _kmaService.startNativeSource(_kmaSource, '');
       return;
     }
 
@@ -2449,7 +2575,13 @@ class _QuakeMapViewState extends State<QuakeMapView> {
 
   void _refreshNiedLayerIfNeeded(List<NiedStation>? stations) {
     if (!mounted) return;
-    final signature = _niedLayerSignature(stations ?? _niedStations);
+    final target = stations ?? _niedStations;
+    final prepared = identical(target, _niedStations)
+        ? _shakeDetection.preparedLayerSignature
+        : null;
+    final signature = prepared != null && prepared.isNotEmpty
+        ? prepared
+        : _niedLayerSignature(target);
     if (signature == _lastNiedLayerSignature) return;
     _lastNiedLayerSignature = signature;
     _notifyLayer(_niedLayerRevision);
@@ -2501,7 +2633,38 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     }
   }
 
-  void _acceptNiedStations(List<NiedStation>? stations) {
+  void _acceptHostedYahooCatalogue(Object? rawStations) {
+    if (!_niedMonitorEnabled ||
+        _usesArrayNied ||
+        !_useYahooSource ||
+        _niedTypedView != null ||
+        _yahooService.dataFrameTime.value != null) {
+      return;
+    }
+    final trace = MapDragTrace.begin('RQ/stations.niedCatalogueOnly');
+    try {
+      final stations = ForegroundStationPayload.decodeNied(rawStations);
+      if (stations.isEmpty) return;
+      _niedStations = stations;
+      // A catalogue can populate initial layers, but it is not a time
+      // sample and cannot change detector, authority or history state.
+      final signature = _niedLayerSignature(stations);
+      if (signature != _lastNiedLayerSignature) {
+        _lastNiedLayerSignature = signature;
+        _notifyLayer(_niedLayerRevision);
+      }
+      _emitStationSummary(changed: const {'nied'});
+    } finally {
+      MapDragTrace.end(trace);
+    }
+  }
+
+  void _acceptNiedStations(
+    List<NiedStation>? stations, {
+    bool hostedNativeInput = false,
+    bool backgroundRecorded = false,
+  }) {
+    final trace = MapDragTrace.begin('RQ/stations.acceptNied');
     UiPeakProfiler.begin('nied.acceptStations');
     try {
       if (stations != null) {
@@ -2510,18 +2673,41 @@ class _QuakeMapViewState extends State<QuakeMapView> {
           _resetNiedDetectionState(detachStations: true);
         } else {
           _niedStations = stations;
-          _shakeDetection.setStations(stations, background: true);
-          _shakeDetection.processUpdate(background: true);
+          final detectionTrace = MapDragTrace.begin('RQ/stations.niedDetector');
+          try {
+            _shakeDetection.setStations(stations, background: true);
+            _shakeDetection.processUpdate(background: true);
+          } finally {
+            MapDragTrace.end(detectionTrace);
+          }
           _ingestNiedAutomationStations(stations);
-          unawaited(_processNiedSourceEstimation(stations));
+          unawaited(
+            _processNiedSourceEstimation(
+              stations,
+              hostedNativeInput: hostedNativeInput,
+            ),
+          );
           _requestNiedStationFocus();
         }
       }
       _refreshNiedLayerIfNeeded(stations);
-      _captureStationFrame('nied');
+      final recording = StationHistoryCapture.instance;
+      if (backgroundRecorded) {
+        _captureStationFrame('nied', backgroundRecorded: true);
+      } else if (recording.recording && recording.isEnabled('nied')) {
+        final captureTrace = MapDragTrace.begin('RQ/stations.capture.nied');
+        try {
+          _captureStationFrame('nied');
+        } finally {
+          MapDragTrace.end(captureTrace);
+        }
+      } else {
+        _captureStationFrame('nied');
+      }
       _emitStationSummary(changed: const {'nied'});
     } finally {
       UiPeakProfiler.end('nied.acceptStations');
+      MapDragTrace.end(trace);
     }
   }
 
@@ -2823,7 +3009,10 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     }
   }
 
-  Future<void> _processNiedSourceEstimation(List<NiedStation> stations) async {
+  Future<void> _processNiedSourceEstimation(
+    List<NiedStation> stations, {
+    required bool hostedNativeInput,
+  }) async {
     if (!_showNiedEstimatedEpicenter) {
       NiedMonitorService().setPhysicalLayersEnabled(false);
       _clearNiedSourceEstimationState();
@@ -2831,7 +3020,12 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     }
     NiedSourceEstimationResult? result;
     try {
-      result = await _niedSourceEstimationDriver.processStations(stations);
+      Future<NiedSourceEstimationResult?> submit() => hostedNativeInput
+          ? _niedSourceEstimationDriver.processHostedStations(stations)
+          : _niedSourceEstimationDriver.processStations(stations);
+      result = await (MapDragTrace.enabled
+          ? MapDragTrace.measure('RQ/stations.niedEstimateSubmit', submit)
+          : submit());
     } catch (error, stack) {
       FlutterError.reportError(
         FlutterErrorDetails(
@@ -3188,10 +3382,18 @@ class _QuakeMapViewState extends State<QuakeMapView> {
 
   Widget _buildWeatherStationLayer() {
     return Selector<MapStateProvider, (bool, String)>(
-      selector: (context, mapState) => (
-        mapState.isOverlayEnabled('weatherStationLayer'),
-        mapState.weatherStationMode,
-      ),
+      selector: (context, mapState) {
+        final showTemperatureStations =
+            widget.weatherOnly &&
+            widget.weatherMapVisible &&
+            mapState.isOverlayEnabled(globalTemperatureLayerKey) &&
+            mapState.mobileWeatherTemperatureStations;
+        return (
+          showTemperatureStations ||
+              mapState.isOverlayEnabled('weatherStationLayer'),
+          showTemperatureStations ? 'temperature' : mapState.weatherStationMode,
+        );
+      },
       builder: (context, tuple, child) {
         final (enabled, modeKey) = tuple;
         if (!enabled) return const SizedBox.shrink();
@@ -3235,9 +3437,11 @@ class _QuakeMapViewState extends State<QuakeMapView> {
           builder: (context, alerts, child) {
             if (alerts.isEmpty) return const SizedBox.shrink();
             return WeatherAlertMapLayer(
+              key: _weatherAlertLayerKey,
               alerts: alerts,
               selectedAlert: _selectedWeatherAlert,
               onDismiss: () {
+                _weatherAlertPickRevision++;
                 _popupClosedAt = DateTime.now();
                 setState(() => _selectedWeatherAlert = null);
               },
@@ -3290,32 +3494,32 @@ class _QuakeMapViewState extends State<QuakeMapView> {
             ),
           ),
           builder: (context, state, child) {
-            return ValueListenableBuilder<bool>(
-              valueListenable: _blinkNotifier,
-              builder: (context, blinkOn, child) {
-                if (!_niedLayerVisible) return const SizedBox.shrink();
-                return NiedIntensityLayer(
-                  stations: _displayNied,
-                  hideGrid: state.hideGrid,
-                  blinkOn: blinkOn,
-                  displayShindo0: _displayShindo0,
-                  informationFocusDotsOnly: state.informationFocusDotsOnly,
-                  detectionGridCells: _stationReplayActive
-                      ? _replayStations.niedDetection.gridCells
-                      : _latestDetectSnapshot.gridCells,
-                  onGridCellsChanged: (centers) {
-                    _niedGridCellCenters
-                      ..clear()
-                      ..addAll(centers);
-                    _queueCameraPolicyRefresh();
-                    if (_pendingNiedStationFocus) {
-                      _pendingNiedStationFocus = false;
-                      _requestNiedStationFocus(force: true);
-                    } else {
-                      _requestNiedStationFocus();
-                    }
-                  },
-                );
+            if (!_niedLayerVisible) return const SizedBox.shrink();
+            final prepared = _niedOverlayDisplay;
+            final gridCells = _stationReplayActive
+                ? _replayStations.niedDetection.gridCells
+                : _latestDetectSnapshot.gridCells;
+            _niedRenderedView = prepared;
+            _niedRenderedGrid = gridCells;
+            return NiedIntensityLayer(
+              stations: prepared == null ? _displayNied : null,
+              preparedDisplay: prepared,
+              hideGrid: state.hideGrid,
+              blinkListenable: _blinkNotifier,
+              displayShindo0: _displayShindo0,
+              informationFocusDotsOnly: state.informationFocusDotsOnly,
+              detectionGridCells: gridCells,
+              onGridCellsChanged: (centers) {
+                _niedGridCellCenters
+                  ..clear()
+                  ..addAll(centers);
+                _queueCameraPolicyRefresh();
+                if (_pendingNiedStationFocus) {
+                  _pendingNiedStationFocus = false;
+                  _requestNiedStationFocus(force: true);
+                } else {
+                  _requestNiedStationFocus();
+                }
               },
             );
           },
@@ -3331,34 +3535,28 @@ class _QuakeMapViewState extends State<QuakeMapView> {
         return Selector<QuakeProvider, bool>(
           selector: (context, provider) => _hasEewSource(provider, 'kmaEew'),
           builder: (context, hideGrid, child) {
-            return ValueListenableBuilder<bool>(
-              valueListenable: _blinkNotifier,
-              builder: (context, blinkOn, child) {
-                if (!_kmaVisible || _displayKma.isEmpty) {
-                  return const SizedBox.shrink();
+            if (!_kmaVisible || _displayKma.isEmpty) {
+              return const SizedBox.shrink();
+            }
+            return KmaIntensityLayer(
+              stations: _displayKma,
+              preparedGrids: !_stationReplayActive && _kmaService.nativeActive
+                  ? _kmaService.nativeGrids
+                  : null,
+              hideGrid: hideGrid,
+              blinkListenable: _blinkNotifier,
+              displayShindo0: _displayShindo0,
+              onGridCellsChanged: (centers) {
+                _kmaGridCellCenters
+                  ..clear()
+                  ..addAll(centers);
+                _queueCameraPolicyRefresh();
+                if (_pendingKmaStationFocus) {
+                  _pendingKmaStationFocus = false;
+                  _requestKmaStationFocus(force: true);
+                } else {
+                  _requestKmaStationFocus();
                 }
-                return KmaIntensityLayer(
-                  stations: _displayKma,
-                  preparedGrids:
-                      !_stationReplayActive && _kmaService.nativeActive
-                      ? _kmaService.nativeGrids
-                      : null,
-                  hideGrid: hideGrid,
-                  blinkOn: blinkOn,
-                  displayShindo0: _displayShindo0,
-                  onGridCellsChanged: (centers) {
-                    _kmaGridCellCenters
-                      ..clear()
-                      ..addAll(centers);
-                    _queueCameraPolicyRefresh();
-                    if (_pendingKmaStationFocus) {
-                      _pendingKmaStationFocus = false;
-                      _requestKmaStationFocus(force: true);
-                    } else {
-                      _requestKmaStationFocus();
-                    }
-                  },
-                );
               },
             );
           },
@@ -3374,31 +3572,25 @@ class _QuakeMapViewState extends State<QuakeMapView> {
         return Selector<QuakeProvider, bool>(
           selector: (context, provider) => _hasEewSource(provider, 'cwaEew'),
           builder: (context, hideGrid, child) {
-            return ValueListenableBuilder<bool>(
-              valueListenable: _blinkNotifier,
-              builder: (context, blinkOn, child) {
-                if (!_cwaVisible || _displayCwa.isEmpty) {
-                  return const SizedBox.shrink();
+            if (!_cwaVisible || _displayCwa.isEmpty) {
+              return const SizedBox.shrink();
+            }
+            return CwaStationLayer(
+              stations: _displayCwa,
+              preparedGrids: !_stationReplayActive && _cwaService.nativeActive
+                  ? _cwaService.nativeGrids
+                  : null,
+              hideGrid: hideGrid,
+              blinkListenable: _blinkNotifier,
+              displayShindo0: _displayShindo0,
+              onGridCellsChanged: (_) {
+                _queueCameraPolicyRefresh();
+                if (_pendingTremStationFocus) {
+                  _pendingTremStationFocus = false;
+                  _requestTremStationFocus(force: true);
+                } else {
+                  _requestTremStationFocus();
                 }
-                return CwaStationLayer(
-                  stations: _displayCwa,
-                  preparedGrids:
-                      !_stationReplayActive && _cwaService.nativeActive
-                      ? _cwaService.nativeGrids
-                      : null,
-                  hideGrid: hideGrid,
-                  blinkOn: blinkOn,
-                  displayShindo0: _displayShindo0,
-                  onGridCellsChanged: (_) {
-                    _queueCameraPolicyRefresh();
-                    if (_pendingTremStationFocus) {
-                      _pendingTremStationFocus = false;
-                      _requestTremStationFocus(force: true);
-                    } else {
-                      _requestTremStationFocus();
-                    }
-                  },
-                );
               },
             );
           },
@@ -3416,24 +3608,20 @@ class _QuakeMapViewState extends State<QuakeMapView> {
         }
         return Selector<QuakeProvider, bool>(
           selector: (context, provider) => _hasEewSource(provider, 'cwaEew'),
-          builder: (context, hideGrid, child) => ValueListenableBuilder<bool>(
-            valueListenable: _blinkNotifier,
-            builder: (context, blinkOn, child) => PAlertStationLayer(
-              stations: _displayPalert,
-              preparedGrids:
-                  !_stationReplayActive && _pAlertService.nativeActive
-                  ? _pAlertService.nativeGrids
-                  : null,
-              observationTime: _stationReplayActive
-                  ? _quakeProvider!.historyReplay.position
-                  : null,
-              displayShindo0: _displayShindo0,
-              detectionGridCells: _stationReplayActive
-                  ? _replayStations.palertGrid
-                  : _pAlertDetectionGrid.cells,
-              hideGrid: hideGrid,
-              blinkOn: blinkOn,
-            ),
+          builder: (context, hideGrid, child) => PAlertStationLayer(
+            stations: _displayPalert,
+            preparedGrids: !_stationReplayActive && _pAlertService.nativeActive
+                ? _pAlertService.nativeGrids
+                : null,
+            observationTime: _stationReplayActive
+                ? _quakeProvider!.historyReplay.position
+                : null,
+            displayShindo0: _displayShindo0,
+            detectionGridCells: _stationReplayActive
+                ? _replayStations.palertGrid
+                : _pAlertDetectionGrid.cells,
+            hideGrid: hideGrid,
+            blinkListenable: _blinkNotifier,
           ),
         );
       },
@@ -3794,13 +3982,13 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     );
   }
 
-  void _tickBlinkState() {
+  void _tickBlinkState(Timer timer) {
     if (!mounted) return;
     if (!_needsBlinkRepaint) {
       _syncBlinkTimer();
       return;
     }
-    _blinkNotifier.value = !_blinkNotifier.value;
+    _blinkNotifier.value = timer.tick.isEven;
   }
 
   void _syncActivityTimers() {
@@ -3812,17 +4000,14 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   void _syncBlinkTimer() {
     final shouldRun = _needsBlinkRepaint;
     if (shouldRun) {
-      if (_blinkClockLease == null) {
-        EventAnimationClock.instance.blink2Fps.addListener(_tickBlinkState);
-        _blinkClockLease = EventAnimationClock.instance.acquire();
-      }
+      _blinkTimer ??= Timer.periodic(
+        const Duration(milliseconds: 500),
+        _tickBlinkState,
+      );
       return;
     }
-    if (_blinkClockLease != null) {
-      EventAnimationClock.instance.blink2Fps.removeListener(_tickBlinkState);
-      _blinkClockLease?.dispose();
-      _blinkClockLease = null;
-    }
+    _blinkTimer?.cancel();
+    _blinkTimer = null;
     if (!_blinkOn) {
       _blinkNotifier.value = true;
     }
@@ -3951,7 +4136,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     _syncActivityTimers();
     _syncVolcanoMapServiceWithOverlay();
     _syncFdsnServicesWithOverlay();
-    _syncLiveWeatherTileRefresh();
     _syncTyphoonLayerServiceWithOverlay();
     _syncFanRadarServiceWithOverlay();
     _syncPrecipitationServiceWithOverlay();
@@ -4118,6 +4302,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
 
   bool? _lastMobileWeatherViewport;
   void _onMapStateChanged() {
+    _checkNiedAuthorityEligibility();
     final mapState = _mapStateProvider;
     if (mapState?.hasMobileWeatherLayerProfile == true &&
         _lastMobileWeatherViewport != mapState!.isMobileWeatherViewport) {
@@ -4130,7 +4315,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
       product: mapState?.selectedHistoryProduct,
     );
     _syncFdsnServicesWithOverlay();
-    _syncLiveWeatherTileRefresh();
     _syncTyphoonLayerServiceWithOverlay();
     _syncVolcanoMapServiceWithOverlay();
     _syncFanRadarServiceWithOverlay();
@@ -4344,46 +4528,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     _quakeProvider?.setTyphoonLayerEnabled(
       mapState.isOverlayEnabled('typhoonLayer'),
     );
-  }
-
-  void _syncLiveWeatherTileRefresh() {
-    final mapState = _mapStateProvider;
-    final cloud = mapState?.isOverlayEnabled('cloudLayer') == true;
-    final rain = mapState?.isOverlayEnabled('rainLayer') == true;
-    final signature = '$cloud|$rain';
-    final anyLiveLayer = cloud || rain;
-    if (!anyLiveLayer) {
-      _liveWeatherTileRefreshTimer?.cancel();
-      _liveWeatherTileRefreshTimer = null;
-      _liveWeatherTileOverlaySignature = signature;
-      _liveWeatherTileRefreshInterval = null;
-      return;
-    }
-
-    const interval = Duration(minutes: 10);
-    final signatureChanged = signature != _liveWeatherTileOverlaySignature;
-    final intervalChanged = interval != _liveWeatherTileRefreshInterval;
-    _liveWeatherTileOverlaySignature = signature;
-    _liveWeatherTileRefreshInterval = interval;
-
-    if (signatureChanged) {
-      _refreshLiveWeatherTiles();
-    }
-    if (signatureChanged ||
-        intervalChanged ||
-        _liveWeatherTileRefreshTimer == null) {
-      _liveWeatherTileRefreshTimer?.cancel();
-      _liveWeatherTileRefreshTimer = Timer.periodic(
-        interval,
-        (_) => _refreshLiveWeatherTiles(),
-      );
-    }
-  }
-
-  void _refreshLiveWeatherTiles() {
-    _liveWeatherTileVersion = DateTime.now().millisecondsSinceEpoch;
-    // Versioned overlay URLs refresh weather without evicting base-map images.
-    _notifyLayer(_liveWeatherTileRevision);
   }
 
   void _syncFanRadarServiceWithOverlay() {
@@ -4725,11 +4869,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     if (provider == null) return false;
     if (provider.unifiedEvents.isNotEmpty) return true;
     if (_stationDetectionFocus().points.isNotEmpty) return true;
-    if (_preferredEventFocus != null &&
-        _preferredEventFocusUntil != null &&
-        DateTime.now().isBefore(_preferredEventFocusUntil!)) {
-      return true;
-    }
+    if (_preferredEventFocusTimer != null) return true;
     return _hasNiedSourceEstimate;
   }
 
@@ -5071,6 +5211,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
       event.eventId,
       event.titleText,
       event.reportNumText,
+      event.reviewType,
       event.maxIntensity,
       event.warnArea.hashCode,
       if (event.source == 'nowQuakeCencIr') identityHashCode(cencIrData),
@@ -5102,6 +5243,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     bool detachStations = false,
     bool clearStationValues = true,
   }) {
+    _releaseNiedAuthority(clearCatalogue: true, reason: 'RQ/niedAuthority.release.detectorReset');
     _niedArrayObservations.resetState();
     _obsAutomationInputs.clearStationNetwork('nied');
     _shakeDetection.reset(
@@ -5216,50 +5358,111 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   void _requestEventPointFocus(
     QuakeMessage event,
     String signature, {
-    bool force = false,
-    Duration hold = const Duration(seconds: 4),
-    List<LatLng> focusPoints = const [],
-    UnifiedQuakeData? unifiedInfo,
+    required Duration hold,
+    required List<LatLng> focusPoints,
+    required UnifiedQuakeData unifiedInfo,
   }) {
-    if (!mounted) return;
-    // EEW-time information deliveries are explicit focus requests. Visibility
-    // may avoid routine camera work but must not suppress that temporary view.
-    if (!force &&
-        !UiScale.isPhone(context) &&
-        focusPoints.isEmpty &&
-        QuakeCalculator.isUsableMapCoordinate(
-          event.latitude,
-          event.longitude,
-        ) &&
-        (_mapStateProvider?.isPointInEventViewport(
-              LatLng(event.latitude, event.longitude),
-              padding: cencIrViewportPadding(context)!,
-            ) ??
-            false)) {
-      return;
-    }
-    if (!force && signature == _lastEventPointFocusSignature) return;
-    _lastEventPointFocusSignature = signature;
     _preferredEventFocus = event;
     _preferredUnifiedInfoFocus = unifiedInfo;
     _preferredEventFocusPoints = List.unmodifiable(focusPoints);
-    final until = DateTime.now().add(hold);
-    _preferredEventFocusUntil = until;
     _preferredEventFocusSignature = signature;
     _preferredEventFocusTimer?.cancel();
     _preferredEventFocusTimer = Timer(hold, () {
-      _preferredEventFocusTimer = null;
       if (!mounted) return;
-      if (_preferredEventFocusSignature != signature ||
-          _preferredEventFocusUntil != until) {
-        return;
-      }
       _clearPreferredEventFocus();
       _quakeProvider?.setMobileCameraInfoFocus(null);
       _queueCameraPolicyRefresh(force: true);
       setState(() {});
     });
-    _queueCameraPolicyRefresh(force: force);
+    _queueCameraPolicyRefresh(force: true);
+  }
+
+  bool _isActiveCameraInformation(UnifiedQuakeData info) =>
+      _quakeProvider?.unifiedEvents.any(
+        (event) =>
+            event.source == info.source &&
+            event.eventId == info.eventId &&
+            !event.isCanceled,
+      ) ??
+      false;
+
+  void _syncInformationCameraDelivery(
+    QuakeProvider provider,
+    List<UnifiedQuakeData> events,
+    int snapshotSignature,
+  ) {
+    if (_lastInformationCameraSignature == snapshotSignature) return;
+    _lastInformationCameraSignature = snapshotSignature;
+    final currentSignatures = <String>{};
+    final changedInformation = <int>[];
+    for (var i = 0; i < events.length; i++) {
+      final event = events[i];
+      if (event.isEew || event.isVolcanoEvent) continue;
+      final signature = _unifiedInfoFocusSignature(
+        event,
+        cencIrData: provider.cencIrData,
+      );
+      currentSignatures.add(signature);
+      if (!_publishedInformationSignatures.contains(signature)) {
+        changedInformation.add(i);
+      }
+    }
+    _publishedInformationSignatures = currentSignatures;
+
+    final eewKeys = {
+      for (final event in events)
+        if (event.isEew && !event.isCanceled) provider.cameraEewEventKey(event),
+    };
+    final newEew = eewKeys.difference(_activeCameraEewKeys).isNotEmpty;
+    _activeCameraEewKeys = eewKeys;
+    final interrupted = newEew && _preferredEventFocus != null;
+    if (newEew) {
+      _clearPreferredEventFocus();
+      _queueCameraPolicyRefresh(force: true);
+    }
+
+    final index = _latestUnifiedInfoIndex(events);
+    if (index < 0) {
+      _lastOrdinaryInformationSignature = null;
+      return;
+    }
+    final latestInfo = events[index];
+    final signature = _unifiedInfoFocusSignature(
+      latestInfo,
+      cencIrData: provider.cencIrData,
+    );
+    final newOrdinaryFocus = signature != _lastOrdinaryInformationSignature;
+    _lastOrdinaryInformationSignature = signature;
+    if (eewKeys.isNotEmpty) {
+      // An already displayed bulletin may not immediately reclaim the
+      // viewport when the same snapshot introduces a new EEW.
+      if (interrupted) return;
+      final focus = selectEewInformationFocus(events, changedInformation);
+      if (focus == null) return;
+      final mapEvents = provider.unifiedMapEvents;
+      if (focus.index >= mapEvents.length) return;
+      final info = events[focus.index];
+      final mapEvent = mapEvents[focus.index];
+      _requestEventPointFocus(
+        mapEvent,
+        _unifiedInfoFocusSignature(info, cencIrData: provider.cencIrData),
+        hold: focus.hold,
+        focusPoints: _unifiedInfoFocusPoints(provider, info, mapEvent),
+        unifiedInfo: info,
+      );
+      return;
+    }
+
+    if (!newOrdinaryFocus) return;
+    final mapEvents = provider.unifiedMapEvents;
+    if (index < mapEvents.length &&
+        _unifiedInfoFocusPoints(
+          provider,
+          latestInfo,
+          mapEvents[index],
+        ).isNotEmpty) {
+      _queueCameraPolicyRefresh(force: true);
+    }
   }
 
   void _clearPreferredEventFocus() {
@@ -5268,27 +5471,10 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     _preferredEventFocus = null;
     _preferredUnifiedInfoFocus = null;
     _preferredEventFocusPoints = const [];
-    _preferredEventFocusUntil = null;
     _preferredEventFocusSignature = null;
   }
 
-  String? _activePreferredInfoFocusSignature() {
-    final until = _preferredEventFocusUntil;
-    final signature = _preferredEventFocusSignature;
-    if (until == null || signature == null) return null;
-    if (!DateTime.now().isBefore(until)) return null;
-    return signature;
-  }
-
-  String _eewTakeoverSignature(List<UnifiedQuakeData> events) {
-    final ids =
-        events
-            .where((event) => event.isEew)
-            .map((event) => '${event.source}:${event.eventId}')
-            .toList()
-          ..sort();
-    return ids.join('|');
-  }
+  String? _activePreferredInfoFocusSignature() => _preferredEventFocusSignature;
 
   bool _shouldDrawIntensityForEvent(
     UnifiedQuakeData event,
@@ -5349,18 +5535,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     final data = await TopoJsonLoader.loadCnEew();
     if (!mounted || data == null) return;
     _informationCameraGroups.clear();
-    final event = _preferredUnifiedInfoFocus;
-    final mapEvent = _preferredEventFocus;
-    final provider = _quakeProvider;
-    if (event?.source == 'nowQuakeCencIr' &&
-        mapEvent != null &&
-        provider != null) {
-      _preferredEventFocusPoints = _cencIrInfoFocusPoints(
-        provider,
-        event!,
-        mapEvent,
-      );
-    }
     _queueCameraPolicyRefresh(force: true);
   }
 
@@ -5705,16 +5879,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     final mapState = _mapStateProvider;
     if (mapState == null || !mapState.isSeismicViewportVisible) return;
     final info = _preferredUnifiedInfoFocus;
-    final infoStillActive =
-        info != null &&
-        (_quakeProvider?.unifiedEvents.any(
-              (event) =>
-                  event.source == info.source && event.eventId == info.eventId,
-            ) ??
-            false);
-    if (_quakeProvider?.mobileEewCarousel == true &&
-        info != null &&
-        !infoStillActive) {
+    if (info != null && !_isActiveCameraInformation(info)) {
       _clearPreferredEventFocus();
     }
     if (mapState.isGestureAutoFollowPaused) {
@@ -5768,21 +5933,10 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     }
 
     if (eewEvents.isNotEmpty) {
-      if (_preferredEventFocus != null &&
-          _preferredEventFocusUntil != null &&
-          now.isBefore(_preferredEventFocusUntil!)) {
+      if (_preferredEventFocus != null) {
         final focus = _preferredEventFocus!;
         provider.setMobileCameraInfoFocus(_preferredUnifiedInfoFocus);
-        if (_focusAutomaticInfoProduct(
-          provider,
-          mapState,
-          _preferredUnifiedInfoFocus,
-        )) {
-          return;
-        }
         if (_preferredEventFocusPoints.isNotEmpty) {
-          final isCencIrFocus =
-              _preferredUnifiedInfoFocus?.source == 'nowQuakeCencIr';
           final focusAnchor = _preferredEventFocusPoints.length > 1
               ? informationFocusAnchor(
                   _preferredUnifiedInfoFocus,
@@ -5793,23 +5947,28 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                 )
               : null;
           final viewportPadding =
-              (isCencIrFocus || focusAnchor != null) &&
-                  _preferredEventFocusPoints.length > 1
+              focusAnchor != null && _preferredEventFocusPoints.length > 1
               ? cencIrViewportPadding(context) ?? const EdgeInsets.all(50)
               : null;
           mapState.smartMoveToPoints(
             _preferredEventFocusPoints,
             padding: 0.8,
-            minZoom: isCencIrFocus ? 3.0 : 4.5,
-            maxZoom: isCencIrFocus ? 12.0 : 7.5,
+            minZoom: 4.5,
+            maxZoom: 7.5,
             viewportPadding: viewportPadding,
             focusAnchor: focusAnchor,
-            screenOffset: isCencIrFocus ? Offset.zero : _eventFocusOffset(),
+            screenOffset: _eventFocusOffset(),
             sourceTag:
                 'policy-event-area-focus-${_informationFillCameraKey(_preferredUnifiedInfoFocus)}',
             force: force,
             minInterval: const Duration(milliseconds: 1200),
           );
+          return;
+        }
+        if (!QuakeCalculator.isUsableMapCoordinate(
+          focus.latitude,
+          focus.longitude,
+        )) {
           return;
         }
         mapState.smartMoveToEvents(
@@ -6427,13 +6586,14 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     return true;
   }
 
-  void _updatePAlertDetectionGrid(Iterable<PAlertDetectionGridCell> cells) {
+  void _updatePAlertDetectionGrid(Iterable<PAlertDetectionGridCell> cells, {bool displayOnly = false}) {
     final hadGrid = _pAlertDetectionGrid.cells.isNotEmpty;
     final previousSignature = _pAlertDetectionGrid.signature;
     _pAlertDetectionGrid.update(cells);
     if (previousSignature != _pAlertDetectionGrid.signature) {
       _notifyLayer(_pAlertLayerRevision);
     }
+    if (displayOnly) return;
     if (_pAlertDetectionGrid.cells.isEmpty) {
       if (hadGrid) _onPAlertShakeExpired();
     } else {
@@ -6623,6 +6783,13 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   bool _stationSummaryInFlight = false;
   bool _stationSummaryPendingAll = false;
   Set<String>? _stationSummaryPendingChanged;
+  Timer? _stationSummaryCoalesceTimer;
+
+  static bool get _isWidgetTestBinding {
+    final name = WidgetsBinding.instance.runtimeType.toString();
+    return name.contains('TestWidgetsFlutterBinding') ||
+        name.contains('AutomatedTestWidgetsFlutterBinding');
+  }
 
   void _emitStationSummary({Set<String>? changed}) {
     if (widget.onStationDataChanged == null || !mounted) return;
@@ -6635,6 +6802,38 @@ class _QuakeMapViewState extends State<QuakeMapView> {
       }
       return;
     }
+    if (!_stationReplayActive &&
+        !_isWidgetTestBinding &&
+        changed != null &&
+        changed.isNotEmpty) {
+      if (!_stationSummaryPendingAll) {
+        (_stationSummaryPendingChanged ??= <String>{}).addAll(changed);
+      }
+      _stationSummaryCoalesceTimer ??= Timer(
+        const Duration(milliseconds: 220),
+        () {
+          _stationSummaryCoalesceTimer = null;
+          if (!mounted) return;
+          final flushAll = _stationSummaryPendingAll;
+          final flushChanged = _stationSummaryPendingChanged;
+          _stationSummaryPendingAll = false;
+          _stationSummaryPendingChanged = null;
+          _emitStationSummaryNow(changed: flushAll ? null : flushChanged);
+        },
+      );
+      return;
+    }
+    _stationSummaryCoalesceTimer?.cancel();
+    _stationSummaryCoalesceTimer = null;
+    if (changed == null) {
+      _stationSummaryPendingAll = false;
+      _stationSummaryPendingChanged = null;
+    }
+    _emitStationSummaryNow(changed: changed);
+  }
+
+  void _emitStationSummaryNow({Set<String>? changed}) {
+    if (widget.onStationDataChanged == null || !mounted) return;
     if (!StationSummaryProjection.supported) {
       _emitPortableStationSummary();
       return;
@@ -6654,8 +6853,12 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     final owner = _stationSummaryWorker ??= StationSummaryWorker();
     final generation = _stationSummaryGeneration;
     bool update(String source) => changed == null || changed.contains(source);
+    final typedNied = update('nied') && _niedExclusiveGeneration != null
+        ? _niedOverlayDisplay
+        : null;
     final request = StationSummaryRequest(
-      nied: update('nied') ? _displayNied : const [],
+      nied: update('nied') && typedNied == null ? _displayNied : const [],
+      niedDisplay: typedNied,
       // Strip producer-only hold timers at the view transport boundary.
       kma: update('kma')
           ? [
@@ -7009,14 +7212,17 @@ class _QuakeMapViewState extends State<QuakeMapView> {
       debugPrint('ShakeDetection: focus window requested');
     };
     _shakeDetection.onShakeDetected = (shindo) {
+      if (_niedExclusiveGeneration != null) return;
       debugPrint('ShakeDetection: shindo $shindo detected');
       _onNiedShakeDetected(shindo);
     };
     _shakeDetection.onShakeExpired = () {
+      if (_niedExclusiveGeneration != null) return;
       debugPrint('ShakeDetection: shake expired');
       _onNiedShakeExpired();
     };
     _shakeDetection.onDetectionSnapshotChanged = (snapshot) {
+      if (_niedExclusiveGeneration != null) return;
       final oldStage = _latestDetectSnapshot.stage;
       _latestDetectSnapshot = snapshot;
       _captureStationFrame('nied');
@@ -7033,6 +7239,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
       // _niedLayerRevision already updates detection grids and station styles.
     };
     _shakeDetection.onEventDetectionChanged = (detection) {
+      if (_niedExclusiveGeneration != null) return;
       _obsAutomationInputs.ingestEventDetection('nied', detection);
     };
 
@@ -7198,6 +7405,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   }
 
   void _onNiedReplayChanged() {
+    _checkNiedAuthorityEligibility();
     if (_nativeNiedPipeline) {
       _resetNiedDetectionState(detachStations: true);
       _syncNiedMonitorService();
@@ -7379,7 +7587,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     }
   }
 
-  void _onWhewsSnetFrame(WhewsStationFrame frame) {
+  void _onWhewsSnetFrame(WhewsStationFrame frame, {bool live = true}) {
     if (!mounted ||
         !_usesArraySnet ||
         frame.source != _snetSource ||
@@ -7412,7 +7620,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
         ..isActive = valid
         ..lastUpdate = frame.dataTime;
     }
-    _ingestSnetAutomationStations(_whewsSnetStations);
+    if (live) _ingestSnetAutomationStations(_whewsSnetStations);
     final signature = _snetLayerSignature(_whewsSnetStations);
     if (frame.originalJson != null) {
       StationHistoryCapture.instance.restoreOriginal(
@@ -7547,11 +7755,14 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   /// 鍙栨秷璁㈤槄骞跺仠姝㈡墍鏈夌洃娴嬫湇鍔°€?  @override
   @override
   void dispose() {
+    _releaseNiedAuthority(repaint: false, clearCatalogue: true, reason: 'RQ/niedAuthority.release.dispose');
     _displayExpiryLifecycle?.dispose();
     widget.weatherPlayback?.removeListener(_onWeatherPlaybackChanged);
     final previous = _previousWeatherPlayback;
     _previousWeatherPlayback = null;
     _evictWeatherPlaybackCloud(previous);
+    _stationSummaryCoalesceTimer?.cancel();
+    _stationSummaryCoalesceTimer = null;
     _stationSummaryWorker?.dispose();
     _stationSummaryInFlight = false;
     _stationSummaryPendingAll = false;
@@ -7563,8 +7774,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     _quakeProvider?.historyReplay.stationSnapshots.removeListener(
       _onStationReplayChanged,
     );
-    EventAnimationClock.instance.blink2Fps.removeListener(_tickBlinkState);
-    _blinkClockLease?.dispose();
+    _blinkTimer?.cancel();
     EventAnimationClock.instance.second1Fps.removeListener(_syncWaveAutoZoom);
     _waveAutoZoomClockLease?.dispose();
     _stopNiedWaveClock();
@@ -7634,10 +7844,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     QuakeMapView.whewsKmaEnabledNotifier.removeListener(
       _onWhewsKmaEnabledChanged,
     );
-    QuakeMapView.whewsApiTokenNotifier.removeListener(_onWhewsApiTokenChanged);
-    QuakeMapView.whewsAuthorizationSavedNotifier.removeListener(
-      _onWhewsAuthorizationSaved,
-    );
     LocationService().positionListenable.removeListener(_onUserLocationChanged);
     ReplaySourceEstimation.instance.removeListener(_onReplaySourceChanged);
     _sourceDisplay.dispose();
@@ -7664,8 +7870,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     _preferredEventFocusTimer?.cancel();
     _preferredEventFocusTimer = null;
     _preferredInfoFillRevision.dispose();
-    _liveWeatherTileRefreshTimer?.cancel();
-    _liveWeatherTileRefreshTimer = null;
     _stopFdsnServices();
     _fanRadarSubscription?.cancel();
     _precipitationSubscription?.cancel();
@@ -7708,7 +7912,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     _seisJsLayerRevision.dispose();
     _snetLayerRevision.dispose();
     _fdsnLayerRevision.dispose();
-    _liveWeatherTileRevision.dispose();
     _fanRadarLayerRevision.dispose();
     _precipitationLayerRevision.dispose();
     _jmaRadarLayerRevision.dispose();
@@ -7716,9 +7919,9 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     _nsmcSatelliteCloudLayerRevision.dispose();
     _fanSatelliteCloudLayerRevision.dispose();
     _blinkNotifier.dispose();
+    _nativeMapPointerGestures.dispose();
     _cancelStaggeredStartupTimers();
     _backgroundMapGraphics.dispose();
-    _fanBaseTileRetry.dispose();
     _tileResetController.close();
     if (BackgroundService().isBackgroundHandlingEnabled) {
       BackgroundService().mapUiVisibility.removeListener(
@@ -7745,16 +7948,29 @@ class _QuakeMapViewState extends State<QuakeMapView> {
             builder: (context, tileState, child) {
               final keepBasemapGraphics = _backgroundMapGraphics.retained;
               final vectorBasemap =
-                  tileState.tileKey == MapConfig.vectorBasemapKey;
+                  tileState.tileKey == MapConfig.vectorBasemapKey ||
+                  tileState.tileUrl.isEmpty;
+              if ((!vectorBasemap || !keepBasemapGraphics) &&
+                  _nativeMapPointerGestures.value) {
+                WidgetsBinding.instance.addPostFrameCallback((_) {
+                  if (mounted) _nativeMapPointerGestures.value = false;
+                });
+              }
               final mapboxBase =
                   tileState.tileKey == MapConfig.mapboxEewceDarkKey &&
                   MapConfig.hasMapboxAccessToken;
+              final overlayTree = _buildMapOverlayTree(
+                context,
+                keepBasemapGraphics: keepBasemapGraphics,
+                vectorBasemap: vectorBasemap,
+              );
               return Stack(
                 fit: StackFit.expand,
                 children: [
                   ExcludeSemantics(
                     child: FlutterMap(
                       mapController: widget.mapController,
+                      externalPointerGestures: _nativeMapPointerGestures,
                       options: MapOptions(
                         backgroundColor: const Color(0xFF152238),
                         initialCenter: context
@@ -7779,7 +7995,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                           ),
                         ),
                         onMapEvent: _handleMapEvent,
-                        onTap: (tapPosition, latLng) {
+                        onTap: (tapPosition, latLng) async {
                           // 0. 关闭防穿透：刚点击关闭按钮 350ms 内忽略地图穿透事件
                           if (_popupClosedAt != null &&
                               DateTime.now()
@@ -7798,7 +8014,15 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                               .alertItemsNotifier
                               .value;
                           if (alerts.isEmpty) return;
-                          final camera = widget.mapController.camera;
+                          final overlayContext =
+                              _mapOverlayTreeKey.currentContext;
+                          final camera =
+                              (overlayContext == null
+                                  ? null
+                                  : MapInheritedModel.readCamera(
+                                      overlayContext,
+                                    )) ??
+                              widget.mapController.camera;
                           final offset = tapPosition.relative ?? Offset.zero;
 
                           // 检查是否点击在当前打开的弹窗卡片矩形区域内
@@ -7812,12 +8036,15 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                             return; // 弹窗卡片内点击直接拦截
                           }
 
-                          final hit = WeatherAlertMapLayer.hitTest(
-                            alerts,
-                            camera,
-                            offset,
-                            selectedAlert: _selectedWeatherAlert,
-                          );
+                          final layer = _weatherAlertLayerKey.currentState;
+                          if (layer == null) return;
+                          final revision = ++_weatherAlertPickRevision;
+                          final hit = await layer.pick(offset, camera);
+                          if (!mounted ||
+                              revision != _weatherAlertPickRevision ||
+                              !identical(layer, _weatherAlertLayerKey.currentState)) {
+                            return;
+                          }
                           if (hit != null) {
                             if (hit.id != _selectedWeatherAlert?.id) {
                               setState(() => _selectedWeatherAlert = hit);
@@ -7832,817 +8059,56 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                         if (vectorBasemap)
                           VectorBasemapLayer(
                             retainGraphics: keepBasemapGraphics,
+                            overlayChild: overlayTree,
+                            externalPointerGestures: _nativeMapPointerGestures,
                           )
-                        else if (keepBasemapGraphics)
-                          TileLayer(
-                            key: ValueKey(tileState.tileKey),
-                            urlTemplate: tileState.tileUrl,
-                            subdomains: MapConfig.subdomainsByKey(
-                              tileState.tileKey,
+                        else ...[
+                          if (keepBasemapGraphics)
+                            TileLayer(
+                              key: ValueKey(tileState.tileKey),
+                              urlTemplate: tileState.tileUrl,
+                              subdomains: MapConfig.subdomainsByKey(
+                                tileState.tileKey,
+                              ),
+                              userAgentPackageName: 'flutterrhythmquake/1.0',
+                              tileProvider: _basemapTileProvider,
+                              tileDimension: mapboxBase ? 512 : 256,
+                              maxNativeZoom: MapConfig.maxNativeZoomByKey(
+                                tileState.tileKey,
+                              ),
+                              zoomOffset: mapboxBase ? -1 : 0,
+                              tms: MapConfig.isTmsTileKey(tileState.tileKey),
+                              panBuffer:
+                                  MapConfig.isJianTileKey(tileState.tileKey)
+                                  ? 0
+                                  : 1,
+                              keepBuffer: 4,
+                              evictErrorTileStrategy:
+                                  EvictErrorTileStrategy.dispose,
+                              reset: _tileResetController.stream,
+                              errorTileCallback: _handleTileLoadError,
+                              tileDisplay: const TileDisplay.instantaneous(),
                             ),
-                            userAgentPackageName: 'flutterrhythmquake/1.0',
-                            tileProvider: _basemapTileProvider,
-                            tileDimension: mapboxBase ? 512 : 256,
-                            maxNativeZoom: MapConfig.maxNativeZoomByKey(
-                              tileState.tileKey,
+                          if (keepBasemapGraphics &&
+                              tileState.tileKey ==
+                                  MapConfig.jianSatelliteRoadsKey)
+                            TileLayer(
+                              key: const ValueKey('jianTransportation'),
+                              urlTemplate: MapConfig.jianTransportation,
+                              userAgentPackageName: 'flutterrhythmquake/1.0',
+                              tileProvider: _basemapTileProvider,
+                              maxNativeZoom:
+                                  MapConfig.jianTransportationMaxNativeZoom,
+                              panBuffer: 0,
+                              keepBuffer: 4,
+                              evictErrorTileStrategy:
+                                  EvictErrorTileStrategy.dispose,
+                              reset: _tileResetController.stream,
+                              errorTileCallback: _handleTileLoadError,
+                              tileDisplay: const TileDisplay.instantaneous(),
                             ),
-                            zoomOffset: mapboxBase ? -1 : 0,
-                            tms: MapConfig.isTmsTileKey(tileState.tileKey),
-                            panBuffer:
-                                MapConfig.isJianTileKey(tileState.tileKey)
-                                ? 0
-                                : 1,
-                            keepBuffer: 4,
-                            evictErrorTileStrategy:
-                                EvictErrorTileStrategy.dispose,
-                            reset: _tileResetController.stream,
-                            errorTileCallback: _handleTileLoadError,
-                            tileDisplay: const TileDisplay.instantaneous(),
-                          ),
-                        if (keepBasemapGraphics &&
-                            tileState.tileKey ==
-                                MapConfig.jianSatelliteRoadsKey)
-                          TileLayer(
-                            key: const ValueKey('jianTransportation'),
-                            urlTemplate: MapConfig.jianTransportation,
-                            userAgentPackageName: 'flutterrhythmquake/1.0',
-                            tileProvider: _basemapTileProvider,
-                            maxNativeZoom:
-                                MapConfig.jianTransportationMaxNativeZoom,
-                            panBuffer: 0,
-                            keepBuffer: 4,
-                            evictErrorTileStrategy:
-                                EvictErrorTileStrategy.dispose,
-                            reset: _fanBaseTileRetry.reset,
-                            errorTileCallback: (tile, error, stackTrace) =>
-                                _handleBaseTileLoadError(
-                                  tileState.tileKey,
-                                  tileState.tileUrl,
-                                  tile,
-                                  error,
-                                  stackTrace,
-                                ),
-                            tileDisplay: const TileDisplay.instantaneous(),
-                          ),
-                        if (keepBasemapGraphics && vectorBasemap)
-                          const VectorBasemapLabels()
-                        else
-                          const SizedBox.shrink(),
-                        Selector<
-                          MapStateProvider,
-                          ({
-                            bool cloudLayer,
-                            bool windLayer,
-                            bool rainLayer,
-                            bool cnContour,
-                          })
-                        >(
-                          selector: (context, mapState) =>
-                              _weatherOverlayState(mapState),
-                          builder: (context, overlays, child) {
-                            return ValueListenableBuilder<int>(
-                              valueListenable: _liveWeatherTileRevision,
-                              builder: (context, revision, child) {
-                                return Stack(
-                                  children: _buildOptionalOverlayLayers(
-                                    overlays,
-                                  ),
-                                );
-                              },
-                            );
-                          },
-                        ),
-                        Selector<MapStateProvider, bool>(
-                          selector: (context, mapState) => mapState
-                              .isOverlayEnabled('jmaSatelliteCloudLayer'),
-                          builder: (context, visible, child) {
-                            if (!visible) return const SizedBox.shrink();
-                            return ValueListenableBuilder<int>(
-                              valueListenable: _jmaSatelliteCloudLayerRevision,
-                              builder: (context, revision, child) {
-                                return JmaSatelliteCloudLayer(
-                                  frame: _weatherDisplayFrame(
-                                    'jmaSatelliteCloudLayer',
-                                    _latestJmaSatelliteCloudFrame,
-                                  ),
-                                  tileProvider: _jmaSatelliteTileProvider,
-                                  reset: _tileResetController.stream,
-                                  errorTileCallback: _handleTileLoadError,
-                                );
-                              },
-                            );
-                          },
-                        ),
-                        Selector<MapStateProvider, bool>(
-                          selector: (context, mapState) => mapState
-                              .isOverlayEnabled('nsmcSatelliteCloudLayer'),
-                          builder: (context, visible, child) {
-                            if (!visible) return const SizedBox.shrink();
-                            return ValueListenableBuilder<int>(
-                              valueListenable: _nsmcSatelliteCloudLayerRevision,
-                              builder: (context, revision, child) {
-                                return NsmcSatelliteCloudLayer(
-                                  frame: _weatherDisplayFrame(
-                                    'nsmcSatelliteCloudLayer',
-                                    _latestNsmcSatelliteCloudFrame,
-                                  ),
-                                );
-                              },
-                            );
-                          },
-                        ),
-                        Selector<MapStateProvider, bool>(
-                          selector: (context, mapState) =>
-                              mapState.isOverlayEnabled('jmaRadarLayer'),
-                          builder: (context, visible, child) {
-                            if (!visible) return const SizedBox.shrink();
-                            return ValueListenableBuilder<int>(
-                              valueListenable: _jmaRadarLayerRevision,
-                              builder: (context, revision, child) {
-                                return RuntimePaintGate(
-                                  mapOnly: false,
-                                  hideWhen: ProbePainting.withoutRadar,
-                                  child: JmaRadarLayer(
-                                    frame: _weatherDisplayFrame(
-                                      'jmaRadarLayer',
-                                      _latestJmaRadarFrame,
-                                    ),
-                                    tileProvider: _jmaRadarTileProvider,
-                                    reset: _tileResetController.stream,
-                                    errorTileCallback: _handleTileLoadError,
-                                  ),
-                                );
-                              },
-                            );
-                          },
-                        ),
-                        Selector<MapStateProvider, bool>(
-                          selector: (context, mapState) =>
-                              mapState.isOverlayEnabled('radarChinaLayer'),
-                          builder: (context, visible, child) {
-                            if (!visible) return const SizedBox.shrink();
-                            return ValueListenableBuilder<int>(
-                              valueListenable: _fanRadarLayerRevision,
-                              builder: (context, revision, child) {
-                                return RuntimePaintGate(
-                                  mapOnly: false,
-                                  hideWhen: ProbePainting.withoutRadar,
-                                  child: FanRadarLayer(
-                                    frame: _weatherDisplayFrame(
-                                      'radarChinaLayer',
-                                      _latestFanRadarFrame,
-                                    ),
-                                  ),
-                                );
-                              },
-                            );
-                          },
-                        ),
-                        Selector<MapStateProvider, (bool, bool)>(
-                          selector: (context, mapState) => (
-                            mapState.isOverlayEnabled(
-                              'precipitationChinaLayer',
-                            ),
-                            widget.weatherOnly &&
-                                widget.weatherMapVisible &&
-                                mapState.mobileWeatherPrecipitationStations,
-                          ),
-                          builder: (context, layers, child) {
-                            if (!layers.$1) return const SizedBox.shrink();
-                            return ValueListenableBuilder<int>(
-                              valueListenable: _precipitationLayerRevision,
-                              builder: (context, revision, child) {
-                                final frame = _weatherDisplayFrame(
-                                  'precipitationChinaLayer',
-                                  _latestPrecipitationFrame,
-                                );
-                                return Stack(
-                                  fit: StackFit.expand,
-                                  children: [
-                                    FanRadarLayer(frame: frame),
-                                    if (layers.$2 && frame != null)
-                                      PrecipitationStationsLayer(
-                                        time: frame.time,
-                                      ),
-                                  ],
-                                );
-                              },
-                            );
-                          },
-                        ),
-                        Selector<MapStateProvider, bool>(
-                          selector: (context, mapState) =>
-                              mapState.isOverlayEnabled('satelliteCloudLayer'),
-                          builder: (context, visible, child) {
-                            if (!visible) return const SizedBox.shrink();
-                            return ValueListenableBuilder<int>(
-                              valueListenable: _fanSatelliteCloudLayerRevision,
-                              builder: (context, revision, child) {
-                                return FanSatelliteCloudLayer(
-                                  frame: _latestFanSatelliteCloudFrame,
-                                );
-                              },
-                            );
-                          },
-                        ),
-                        Selector<MapStateProvider, bool>(
-                          selector: (context, mapState) =>
-                              mapState.isOverlayEnabled('typhoonLayer'),
-                          builder: (context, visible, child) {
-                            if (!visible) return const SizedBox.shrink();
-                            final provider = context.read<QuakeProvider>();
-                            return ValueListenableBuilder<int>(
-                              valueListenable: provider.typhoonListenable,
-                              builder: (context, _, child) {
-                                return RuntimePaintGate(
-                                  mapOnly: false,
-                                  hideWhen: ProbePainting.withoutTyphoon,
-                                  child: TyphoonLayer(
-                                    typhoons: provider.activeTyphoons,
-                                  ),
-                                );
-                              },
-                            );
-                          },
-                        ),
-                        _buildWeatherStationLayer(),
-                        if (widget.weatherOnly) const UserLocationLayer(),
-                        if (!widget.weatherOnly) ...[
-                          _buildUnifiedIntensityLayerStack(),
-                          Selector<MapStateProvider, bool>(
-                            selector: (context, mapState) =>
-                                mapState.isOverlayEnabled('cnFault'),
-                            builder: (context, visible, child) => visible
-                                ? const ChinaFaultLayer()
-                                : const SizedBox.shrink(),
-                          ),
-                          Selector<MapStateProvider, bool>(
-                            selector: (context, mapState) =>
-                                mapState.isOverlayEnabled('jpFault'),
-                            builder: (context, visible, child) => visible
-                                ? const JapanFaultLayer()
-                                : const SizedBox.shrink(),
-                          ),
-                          RuntimePaintGate(
-                            mapOnly: false,
-                            hideWhen: ProbePainting.withoutStations,
-                            additionalHideWhen:
-                                ProbePainting.withoutNiedStations,
-                            child: _buildNiedStationLayer(),
-                          ),
-                          RuntimePaintGate(
-                            mapOnly: false,
-                            hideWhen: ProbePainting.withoutStations,
-                            additionalHideWhen:
-                                ProbePainting.withoutKmaStations,
-                            child: _buildKmaStationLayer(),
-                          ),
-                          RuntimePaintGate(
-                            mapOnly: false,
-                            hideWhen: ProbePainting.withoutStations,
-                            child: _buildCwaStationLayer(),
-                          ),
-                          RuntimePaintGate(
-                            mapOnly: false,
-                            hideWhen: ProbePainting.withoutStations,
-                            child: _buildPAlertStationLayer(),
-                          ),
-                          RuntimePaintGate(
-                            mapOnly: false,
-                            hideWhen: ProbePainting.withoutStations,
-                            child: _buildSeisJsStationLayer(),
-                          ),
-                          RuntimePaintGate(
-                            mapOnly: false,
-                            hideWhen: ProbePainting.withoutStations,
-                            additionalHideWhen:
-                                ProbePainting.withoutSnetStations,
-                            child: _buildSnetStationLayer(),
-                          ),
-                          RuntimePaintGate(
-                            mapOnly: false,
-                            hideWhen: ProbePainting.withoutStations,
-                            child: _buildFdsnStationLayer(),
-                          ),
-                          if (!_stationReplayActive)
-                            const RuntimePaintGate(
-                              mapOnly: false,
-                              hideWhen: ProbePainting.withoutStations,
-                              child: FssnStationLayer(),
-                            ),
-                          Selector<
-                            QuakeProvider,
-                            (UsgsShakeMapFrame?, String?)
-                          >(
-                            selector: (context, provider) => (
-                              provider.shakeMapFrame,
-                              provider.usgsShakeMap.status,
-                            ),
-                            builder: (context, value, child) =>
-                                UsgsShakeMapLayer(
-                                  frame: value.$1,
-                                  status: value.$2,
-                                  showLegend: false,
-                                ),
-                          ),
-                          Selector<QuakeProvider, (UsgsDyfiFrame?, String?)>(
-                            selector: (_, provider) => (
-                              provider.dyfiMapFrame,
-                              provider.usgsDyfi.status,
-                            ),
-                            builder: (_, value, _) => UsgsDyfiLayer(
-                              frame: value.$1,
-                              status: value.$2,
-                            ),
-                          ),
-                          Selector<QuakeProvider, CencIrData?>(
-                            selector: (context, provider) =>
-                                provider.cencIrData,
-                            builder: (context, irData, child) {
-                              if (irData == null)
-                                return const SizedBox.shrink();
-                              return CencIrLayer(data: irData);
-                            },
-                          ),
-                          const UserLocationLayer(),
-                          ListenableBuilder(
-                            listenable: Listenable.merge([
-                              PAlertSourceState.events,
-                              ReplaySourceEstimation.instance,
-                              UiRuntimeFlags.hideGridOnEewNotifier,
-                              context.read<MapStateProvider>(),
-                              context.read<QuakeProvider>(),
-                            ]),
-                            builder: (context, child) {
-                              final palertSources = _visiblePAlertSources();
-                              if (palertSources.isEmpty) {
-                                return const SizedBox.shrink();
-                              }
-                              return Stack(
-                                children: [
-                                  for (final event in palertSources)
-                                    buildNiedEstimateMapLayers(
-                                      estimate: event.estimate!,
-                                      maxShindo: event.maxShindo,
-                                      accent: const Color(0xFFFFA000),
-                                      waveColor: const Color(0xFFFFA000),
-                                    ),
-                                  MarkerLayer(
-                              markers: [
-                                for (final event in palertSources)
-                                  Marker(
-                                    width: 220,
-                                    height: 56,
-                                    point: LatLng(
-                                      event.estimate!.latitude,
-                                      event.estimate!.longitude,
-                                    ),
-                                    alignment: Alignment.center,
-                                    child: _NiedHypMapCandidateMarkerVisual(
-                                      label:
-                                          event
-                                                  .estimate!
-                                                  .diagnostics['nied_dart_hyp_selected'] ==
-                                              true
-                                          ? '当前'
-                                          : '震源 ${event.estimate!.diagnostics['selected_detection_id'] ?? ''}',
-                                      depthText: _niedHypMapSourceDetail(
-                                        event.estimate!,
-                                      ),
-                                      color: const Color(0xFFFFA000),
-                                      temporary: false,
-                                      selected:
-                                          event
-                                              .estimate!
-                                              .diagnostics['nied_dart_hyp_selected'] ==
-                                          true,
-                                    ),
-                                  ),
-                              ],
-                            ),
-                                ],
-                              );
-                            },
-                          ),
-                          Selector<MapStateProvider, bool>(
-                            selector: (context, mapState) =>
-                                mapState.showEstimatedEpicenter,
-                            builder: (context, visible, child) {
-                              if (!visible) return const SizedBox.shrink();
-                              return ValueListenableBuilder<
-                                SeismicActiveEvent?
-                              >(
-                                valueListenable: _sourceDisplay,
-                                builder: (context, liveEvent, child) {
-                                  final sourceEvent = _displayNiedSourceEvent;
-                                  if (sourceEvent == null) {
-                                    return const SizedBox.shrink();
-                                  }
-                                  return RuntimePaintGate(
-                                    mapOnly: false,
-                                    hideWhen: ProbePainting.withoutInference,
-                                    child: Stack(
-                                      children: [
-                                        _buildSourceCandidateRegionLayer(
-                                          sourceEvent,
-                                        ),
-                                        _buildNiedHypAlgorithmCandidateLayer(
-                                          sourceEvent,
-                                        ),
-                                        _buildEstimatedEpicenterMarkers(
-                                          sourceEvent,
-                                        ),
-                                        _buildSourceTriggerStationLayer(
-                                          sourceEvent,
-                                        ),
-                                      ],
-                                    ),
-                                  );
-                                },
-                              );
-                            },
-                          ),
-                          Selector<QuakeProvider, List<UnifiedQuakeData>>(
-                            selector: (context, provider) => provider
-                                .unifiedEvents
-                                .where((event) => event.isVolcanoEvent)
-                                .toList(growable: false),
-                            builder: (context, volcanoEvents, child) {
-                              // API-pushed volcano events (WHEWS etc.) are not
-                              // tied to the JMA volcano-site overlay switch.
-                              if (volcanoEvents.isNotEmpty) {
-                                return Stack(
-                                  children: [
-                                    VolcanoAshfallLayer(events: volcanoEvents),
-                                    VolcanoLayer(
-                                      sites: _volcanoSitesForEvents(
-                                        volcanoEvents,
-                                      ),
-                                    ),
-                                  ],
-                                );
-                              }
-                              return Selector<MapStateProvider, bool>(
-                                selector: (context, mapState) =>
-                                    mapState.isOverlayEnabled('volcanoLayer'),
-                                builder: (context, visible, child) {
-                                  if (!visible) {
-                                    return const SizedBox.shrink();
-                                  }
-                                  return VolcanoLayer(sites: _volcanoSites);
-                                },
-                              );
-                            },
-                          ),
-                          ValueListenableBuilder<bool>(
-                            valueListenable: _blinkNotifier,
-                            builder: (context, blinkOn, child) {
-                              return Selector<QuakeProvider, int>(
-                                selector: (context, provider) =>
-                                    _unifiedMapUiSignature(provider),
-                                builder: (context, signature, child) {
-                                  final provider = context
-                                      .read<QuakeProvider>();
-                                  final unifiedEvents = provider.unifiedEvents;
-                                  final hasUnified = unifiedEvents.isNotEmpty;
-                                  final cameraDatasetKey = _cameraDatasetKey(
-                                    provider,
-                                  );
-                                  if (cameraDatasetKey !=
-                                      _lastCameraDatasetKey) {
-                                    _lastCameraDatasetKey = cameraDatasetKey;
-                                    _queueCameraPolicyRefresh();
-                                  }
-
-                                  if (!hasUnified) {
-                                    _lastEventPointFocusSignature = null;
-                                    _lastEewTakeoverSignature = '';
-                                    return const SizedBox.shrink();
-                                  }
-
-                                  final hasEew = unifiedEvents.any(
-                                    (e) => e.isEew,
-                                  );
-                                  final eewTakeoverSignature =
-                                      _eewTakeoverSignature(unifiedEvents);
-                                  if (eewTakeoverSignature !=
-                                      _lastEewTakeoverSignature) {
-                                    final previousEewIds =
-                                        _lastEewTakeoverSignature.isEmpty
-                                        ? const <String>{}
-                                        : _lastEewTakeoverSignature
-                                              .split('|')
-                                              .toSet();
-                                    final hasNewEew = eewTakeoverSignature
-                                        .split('|')
-                                        .where((id) => id.isNotEmpty)
-                                        .any(
-                                          (id) => !previousEewIds.contains(id),
-                                        );
-                                    _lastEewTakeoverSignature =
-                                        eewTakeoverSignature;
-                                    if (hasNewEew) {
-                                      _clearPreferredEventFocus();
-                                      _queueCameraPolicyRefresh(force: true);
-                                    }
-                                  }
-                                  final latestInfoIndex =
-                                      _latestUnifiedInfoIndex(unifiedEvents);
-                                  if (latestInfoIndex >= 0) {
-                                    final latestInfo =
-                                        unifiedEvents[latestInfoIndex];
-                                    final signature =
-                                        _unifiedInfoFocusSignature(
-                                          latestInfo,
-                                          cencIrData: provider.cencIrData,
-                                        );
-                                    if (signature !=
-                                        _lastEventPointFocusSignature) {
-                                      final mapEvents =
-                                          provider.unifiedMapEvents;
-                                      _lastEventPointFocusSignature = signature;
-                                      if (hasEew &&
-                                          latestInfoIndex < mapEvents.length) {
-                                        final mapEv =
-                                            mapEvents[latestInfoIndex];
-                                        final areaFocusPoints =
-                                            _unifiedInfoFocusPoints(
-                                              provider,
-                                              latestInfo,
-                                              mapEv,
-                                            );
-                                        if (areaFocusPoints.isNotEmpty) {
-                                          _requestEventPointFocus(
-                                            mapEv,
-                                            signature,
-                                            unifiedInfo: latestInfo,
-                                            force: true,
-                                            hold: const Duration(
-                                              milliseconds: 6500,
-                                            ),
-                                            focusPoints: areaFocusPoints,
-                                          );
-                                        } else if (QuakeCalculator.isUsableMapCoordinate(
-                                          mapEv.latitude,
-                                          mapEv.longitude,
-                                        )) {
-                                          _requestEventPointFocus(
-                                            mapEv,
-                                            signature,
-                                            unifiedInfo: latestInfo,
-                                            force: true,
-                                            hold: const Duration(
-                                              milliseconds: 6500,
-                                            ),
-                                          );
-                                        } else {
-                                          _queueCameraPolicyRefresh(
-                                            force: true,
-                                          );
-                                        }
-                                      } else if (latestInfoIndex <
-                                          mapEvents.length) {
-                                        final areaFocusPoints =
-                                            _unifiedInfoFocusPoints(
-                                              provider,
-                                              latestInfo,
-                                              mapEvents[latestInfoIndex],
-                                            );
-                                        if (areaFocusPoints.isNotEmpty) {
-                                          _queueCameraPolicyRefresh(
-                                            force: true,
-                                          );
-                                        }
-                                      }
-                                    }
-                                  }
-
-                                  final allLayers = <Widget>[];
-                                  final sasmexEvents = unifiedEvents
-                                      .where(
-                                        (event) => event.source == 'sasmex',
-                                      )
-                                      .toList(growable: false);
-                                  if (sasmexEvents.isNotEmpty) {
-                                    allLayers.add(
-                                      SasmexMapLayer(events: sasmexEvents),
-                                    );
-                                  }
-                                  final userPos =
-                                      LocationService().currentPosition;
-                                  final userLatLng = userPos != null
-                                      ? LatLng(
-                                          userPos.latitude,
-                                          userPos.longitude,
-                                        )
-                                      : null;
-                                  if (hasUnified) {
-                                    allLayers.add(
-                                      UnifiedEventWaveLayers(
-                                        events: unifiedEvents,
-                                        mapEvents: provider.unifiedMapEvents,
-                                        userPosition: userLatLng,
-                                        blinkOn: blinkOn,
-                                        waveColor: _unifiedWaveColor,
-                                      ),
-                                    );
-                                  }
-
-                                  // P/S wave circles now drawn at estimated epicenter
-
-                                  return Stack(children: allLayers);
-                                },
-                              );
-                            },
-                          ),
-                          Selector<QuakeProvider, int>(
-                            selector: (context, provider) =>
-                                _unifiedMapUiSignature(provider),
-                            builder: (context, signature, child) {
-                              final provider = context.read<QuakeProvider>();
-                              final selectedCmt = context
-                                  .watch<MapStateProvider>()
-                                  .selectedHistoryEvent;
-                              final cmts = provider.unifiedMapEvents
-                                  .where(
-                                    (e) =>
-                                        e.source == QuakeSourceType.fssnCmt ||
-                                        e.source == QuakeSourceType.cencCmt ||
-                                        e.source == QuakeSourceType.usgsCmt ||
-                                        e.source == QuakeSourceType.jmaCmt ||
-                                        e.source == QuakeSourceType.fnetCmt ||
-                                        e.source ==
-                                            QuakeSourceType.hinetAquaCmt,
-                                  )
-                                  .where(
-                                    (e) =>
-                                        selectedCmt?.eventId != e.eventId ||
-                                        selectedCmt?.source != e.source,
-                                  )
-                                  .map(FssnCmtMarker.fromQuakeMessage)
-                                  .toList();
-                              return FssnCmtLayer(markers: cmts);
-                            },
-                          ),
-                          Selector<
-                            MapStateProvider,
-                            (QuakeMessage?, HistoryMapProduct)
-                          >(
-                            selector: (context, mapProvider) => (
-                              mapProvider.selectedHistoryEvent,
-                              mapProvider.selectedHistoryProduct,
-                            ),
-                            builder: (context, selection, child) {
-                              return HistoryMarkerLayer(event: selection.$1);
-                            },
-                          ),
-                          Selector<
-                            QuakeProvider,
-                            ({
-                              TsunamiMessage? jma,
-                              TsunamiMessage? nmefc,
-                              TsunamiMessage? ptwc,
-                              TsunamiMessage? ntwc,
-                              TsunamiMessage? incois,
-                              TsunamiMessage? cat,
-                              TsunamiMessage? cwa,
-                            })
-                          >(
-                            selector: (context, provider) {
-                              final now = DateTime.now();
-                              TsunamiMessage? visible(
-                                TsunamiMessage? message,
-                              ) => message?.isDisplayableAt(now) == true
-                                  ? message
-                                  : null;
-                              return (
-                                jma: visible(provider.jmaTsunami),
-                                nmefc: visible(provider.nmefcTsunami),
-                                ptwc: visible(provider.ptwcTsunami),
-                                ntwc: visible(provider.ntwcTsunami),
-                                incois: visible(provider.incoisTsunami),
-                                cat: visible(provider.catTsunami),
-                                cwa: visible(provider.cwaTsunami),
-                              );
-                            },
-                            builder: (context, tsunamiData, child) {
-                              final jma = tsunamiData.jma;
-                              final nmefc = tsunamiData.nmefc;
-                              final ptwc = tsunamiData.ptwc;
-                              final ntwc = tsunamiData.ntwc;
-                              final incois = tsunamiData.incois;
-                              final cat = tsunamiData.cat;
-                              final cwa = tsunamiData.cwa;
-                              if (jma == null &&
-                                  nmefc == null &&
-                                  ptwc == null &&
-                                  ntwc == null &&
-                                  incois == null &&
-                                  cat == null &&
-                                  cwa == null) {
-                                return const SizedBox.shrink();
-                              }
-                              return Stack(
-                                children: [
-                                  if (ptwc != null)
-                                    InternationalTsunamiLayer(
-                                      key: const ValueKey('tsunami_ptwc'),
-                                      tsunami: ptwc,
-                                      showObservations:
-                                          !NativeJmaTsunami.supported,
-                                    ),
-                                  if (ntwc != null)
-                                    InternationalTsunamiLayer(
-                                      key: const ValueKey('tsunami_ntwc'),
-                                      tsunami: ntwc,
-                                      showObservations:
-                                          !NativeJmaTsunami.supported,
-                                    ),
-                                  if (incois != null)
-                                    InternationalTsunamiLayer(
-                                      key: const ValueKey('tsunami_incois'),
-                                      tsunami: incois,
-                                      showObservations:
-                                          !NativeJmaTsunami.supported,
-                                    ),
-                                  if (cat != null)
-                                    InternationalTsunamiLayer(
-                                      key: const ValueKey('tsunami_cat'),
-                                      tsunami: cat,
-                                      showObservations:
-                                          !NativeJmaTsunami.supported,
-                                    ),
-                                  if (cwa != null)
-                                    InternationalTsunamiLayer(
-                                      key: const ValueKey('tsunami_cwa'),
-                                      tsunami: cwa,
-                                      showObservations:
-                                          !NativeJmaTsunami.supported,
-                                    ),
-                                  for (final message in [
-                                    nmefc,
-                                    ptwc,
-                                    ntwc,
-                                    incois,
-                                    cat,
-                                    cwa,
-                                  ])
-                                    if (message != null &&
-                                        message.isDisplayableAt(DateTime.now()))
-                                      TsunamiRegionLayer(
-                                        key: ValueKey(
-                                          'tsunami_regions_${message.source.name}',
-                                        ),
-                                        tsunami: message,
-                                      ),
-                                  if (jma != null)
-                                    TsunamiLayer(
-                                      key: const ValueKey('tsunami_jma'),
-                                      tsunami: jma,
-                                      source: 'jp',
-                                    ),
-                                  if (jma != null && NativeJmaTsunami.supported)
-                                    TsunamiGaugeLayer(
-                                      key: const ValueKey('tsunami_jma_gauges'),
-                                      tsunami: jma,
-                                    ),
-                                  if (nmefc != null &&
-                                      !NativeJmaTsunami.supported)
-                                    NmefcTsunamiLayer(
-                                      key: const ValueKey('tsunami_nmefc'),
-                                      tsunami: nmefc,
-                                    ),
-                                ],
-                              );
-                            },
-                          ),
+                          overlayTree,
                         ],
-                        _buildWeatherAlertMapLayer(),
-                        // Metadata must be above every geographic fill, and
-                        // follows the product's visibility in the live camera.
-                        if (!widget.weatherOnly)
-                          Selector<
-                            QuakeProvider,
-                            (UsgsShakeMapFrame?, String?)
-                          >(
-                            selector: (_, provider) => (
-                              provider.shakeMapFrame,
-                              provider.usgsShakeMap.status,
-                            ),
-                            builder: (context, value, _) {
-                              final selected = context
-                                  .watch<MapStateProvider>()
-                                  .selectedHistoryEvent;
-                              return UsgsShakeMapLegend(
-                                frame: value.$1,
-                                status: value.$2,
-                                statusEvent:
-                                    selected?.source == QuakeSourceType.usgs
-                                    ? selected
-                                    : null,
-                              );
-                            },
-                          ),
                       ],
                     ),
                   ),
@@ -8651,9 +8117,544 @@ class _QuakeMapViewState extends State<QuakeMapView> {
             },
           ),
         ),
-        // NIED 鍥炴斁鐘舵€佸彔鍔犲眰
+        // NIED 回放状态叠加层
         if (!widget.weatherOnly) _buildReplayOverlay(),
       ],
+    );
+  }
+
+  Widget _buildMapOverlayTree(
+    BuildContext context, {
+    required bool keepBasemapGraphics,
+    required bool vectorBasemap,
+  }) {
+    return KeyedSubtree(
+      key: _mapOverlayTreeKey,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          if (widget.weatherOnly && widget.weatherMapVisible)
+            Selector<MapStateProvider, bool>(
+              selector: (context, mapState) =>
+                  mapState.isOverlayEnabled(globalTemperatureLayerKey),
+              builder: (context, enabled, child) => enabled
+                  ? const GlobalTemperatureLayer()
+                  : const SizedBox.shrink(),
+            ),
+          if (keepBasemapGraphics && vectorBasemap)
+            const VectorBasemapLabels()
+          else
+            const SizedBox.shrink(),
+          Selector<MapStateProvider, bool>(
+            selector: (context, mapState) =>
+                mapState.isOverlayEnabled('windLayer'),
+            builder: (context, enabled, child) =>
+                enabled ? const GfsWindLayer() : const SizedBox.shrink(),
+          ),
+          Selector<MapStateProvider, bool>(
+            selector: (context, mapState) =>
+                mapState.isOverlayEnabled('jmaSatelliteCloudLayer'),
+            builder: (context, visible, child) {
+              if (!visible) return const SizedBox.shrink();
+              return ValueListenableBuilder<int>(
+                valueListenable: _jmaSatelliteCloudLayerRevision,
+                builder: (context, revision, child) {
+                  return JmaSatelliteCloudLayer(
+                    frame: _weatherDisplayFrame(
+                      'jmaSatelliteCloudLayer',
+                      _latestJmaSatelliteCloudFrame,
+                    ),
+                    tileProvider: _jmaSatelliteTileProvider,
+                    reset: _tileResetController.stream,
+                    errorTileCallback: _handleTileLoadError,
+                  );
+                },
+              );
+            },
+          ),
+          Selector<MapStateProvider, bool>(
+            selector: (context, mapState) =>
+                mapState.isOverlayEnabled('nsmcSatelliteCloudLayer'),
+            builder: (context, visible, child) {
+              if (!visible) return const SizedBox.shrink();
+              return ValueListenableBuilder<int>(
+                valueListenable: _nsmcSatelliteCloudLayerRevision,
+                builder: (context, revision, child) {
+                  return NsmcSatelliteCloudLayer(
+                    frame: _weatherDisplayFrame(
+                      'nsmcSatelliteCloudLayer',
+                      _latestNsmcSatelliteCloudFrame,
+                    ),
+                  );
+                },
+              );
+            },
+          ),
+          Selector<MapStateProvider, bool>(
+            selector: (context, mapState) =>
+                mapState.isOverlayEnabled('jmaRadarLayer'),
+            builder: (context, visible, child) {
+              if (!visible) return const SizedBox.shrink();
+              return ValueListenableBuilder<int>(
+                valueListenable: _jmaRadarLayerRevision,
+                builder: (context, revision, child) {
+                  return RuntimePaintGate(
+                    mapOnly: false,
+                    hideWhen: ProbePainting.withoutRadar,
+                    child: JmaRadarLayer(
+                      frame: _weatherDisplayFrame(
+                        'jmaRadarLayer',
+                        _latestJmaRadarFrame,
+                      ),
+                      tileProvider: _jmaRadarTileProvider,
+                      reset: _tileResetController.stream,
+                      errorTileCallback: _handleTileLoadError,
+                    ),
+                  );
+                },
+              );
+            },
+          ),
+          Selector<MapStateProvider, bool>(
+            selector: (context, mapState) =>
+                mapState.isOverlayEnabled('radarChinaLayer'),
+            builder: (context, visible, child) {
+              if (!visible) return const SizedBox.shrink();
+              return ValueListenableBuilder<int>(
+                valueListenable: _fanRadarLayerRevision,
+                builder: (context, revision, child) {
+                  return RuntimePaintGate(
+                    mapOnly: false,
+                    hideWhen: ProbePainting.withoutRadar,
+                    child: FanRadarLayer(
+                      frame: _weatherDisplayFrame(
+                        'radarChinaLayer',
+                        _latestFanRadarFrame,
+                      ),
+                    ),
+                  );
+                },
+              );
+            },
+          ),
+          Selector<MapStateProvider, (bool, bool)>(
+            selector: (context, mapState) => (
+              mapState.isOverlayEnabled('precipitationChinaLayer'),
+              widget.weatherOnly &&
+                  widget.weatherMapVisible &&
+                  mapState.mobileWeatherPrecipitationStations,
+            ),
+            builder: (context, layers, child) {
+              if (!layers.$1) return const SizedBox.shrink();
+              return ValueListenableBuilder<int>(
+                valueListenable: _precipitationLayerRevision,
+                builder: (context, revision, child) {
+                  final frame = _weatherDisplayFrame(
+                    'precipitationChinaLayer',
+                    _latestPrecipitationFrame,
+                  );
+                  return Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      FanRadarLayer(frame: frame),
+                      if (layers.$2 && frame != null)
+                        PrecipitationStationsLayer(time: frame.time),
+                    ],
+                  );
+                },
+              );
+            },
+          ),
+          Selector<MapStateProvider, bool>(
+            selector: (context, mapState) =>
+                mapState.isOverlayEnabled('satelliteCloudLayer'),
+            builder: (context, visible, child) {
+              if (!visible) return const SizedBox.shrink();
+              return ValueListenableBuilder<int>(
+                valueListenable: _fanSatelliteCloudLayerRevision,
+                builder: (context, revision, child) {
+                  return FanSatelliteCloudLayer(
+                    frame: _latestFanSatelliteCloudFrame,
+                  );
+                },
+              );
+            },
+          ),
+          Selector<MapStateProvider, bool>(
+            selector: (context, mapState) =>
+                mapState.isOverlayEnabled('typhoonLayer'),
+            builder: (context, visible, child) {
+              if (!visible) return const SizedBox.shrink();
+              final provider = context.read<QuakeProvider>();
+              return ValueListenableBuilder<int>(
+                valueListenable: provider.typhoonListenable,
+                builder: (context, _, child) {
+                  return RuntimePaintGate(
+                    mapOnly: false,
+                    hideWhen: ProbePainting.withoutTyphoon,
+                    child: TyphoonLayer(typhoons: provider.activeTyphoons),
+                  );
+                },
+              );
+            },
+          ),
+          _buildWeatherStationLayer(),
+          if (widget.weatherOnly) const UserLocationLayer(),
+          if (!widget.weatherOnly) ...[
+            _buildUnifiedIntensityLayerStack(),
+            Selector<MapStateProvider, bool>(
+              selector: (context, mapState) =>
+                  mapState.isOverlayEnabled('cnFault'),
+              builder: (context, visible, child) =>
+                  visible ? const ChinaFaultLayer() : const SizedBox.shrink(),
+            ),
+            Selector<MapStateProvider, bool>(
+              selector: (context, mapState) =>
+                  mapState.isOverlayEnabled('jpFault'),
+              builder: (context, visible, child) =>
+                  visible ? const JapanFaultLayer() : const SizedBox.shrink(),
+            ),
+            RuntimePaintGate(
+              mapOnly: false,
+              hideWhen: ProbePainting.withoutStations,
+              additionalHideWhen: ProbePainting.withoutNiedStations,
+              child: _buildNiedStationLayer(),
+            ),
+            RuntimePaintGate(
+              mapOnly: false,
+              hideWhen: ProbePainting.withoutStations,
+              additionalHideWhen: ProbePainting.withoutKmaStations,
+              child: _buildKmaStationLayer(),
+            ),
+            RuntimePaintGate(
+              mapOnly: false,
+              hideWhen: ProbePainting.withoutStations,
+              child: _buildCwaStationLayer(),
+            ),
+            RuntimePaintGate(
+              mapOnly: false,
+              hideWhen: ProbePainting.withoutStations,
+              child: _buildPAlertStationLayer(),
+            ),
+            RuntimePaintGate(
+              mapOnly: false,
+              hideWhen: ProbePainting.withoutStations,
+              child: _buildSeisJsStationLayer(),
+            ),
+            RuntimePaintGate(
+              mapOnly: false,
+              hideWhen: ProbePainting.withoutStations,
+              additionalHideWhen: ProbePainting.withoutSnetStations,
+              child: _buildSnetStationLayer(),
+            ),
+            RuntimePaintGate(
+              mapOnly: false,
+              hideWhen: ProbePainting.withoutStations,
+              child: _buildFdsnStationLayer(),
+            ),
+            Selector<QuakeProvider, (UsgsShakeMapFrame?, String?)>(
+              selector: (context, provider) =>
+                  (provider.shakeMapFrame, provider.usgsShakeMap.status),
+              builder: (context, value, child) => UsgsShakeMapLayer(
+                frame: value.$1,
+                status: value.$2,
+                showLegend: false,
+              ),
+            ),
+            Selector<QuakeProvider, (UsgsDyfiFrame?, String?)>(
+              selector: (_, provider) =>
+                  (provider.dyfiMapFrame, provider.usgsDyfi.status),
+              builder: (_, value, _) =>
+                  UsgsDyfiLayer(frame: value.$1, status: value.$2),
+            ),
+            Selector<QuakeProvider, CencIrData?>(
+              selector: (context, provider) => provider.cencIrData,
+              builder: (context, irData, child) {
+                if (irData == null) return const SizedBox.shrink();
+                return CencIrLayer(data: irData);
+              },
+            ),
+            const UserLocationLayer(),
+            ListenableBuilder(
+              listenable: Listenable.merge([
+                PAlertSourceState.events,
+                ReplaySourceEstimation.instance,
+                UiRuntimeFlags.hideGridOnEewNotifier,
+                context.read<MapStateProvider>(),
+                context.read<QuakeProvider>(),
+              ]),
+              builder: (context, child) {
+                final palertSources = _visiblePAlertSources();
+                return buildPAlertInferenceMapLayers(palertSources);
+              },
+            ),
+            Selector<MapStateProvider, bool>(
+              selector: (context, mapState) => mapState.showEstimatedEpicenter,
+              builder: (context, visible, child) {
+                if (!visible) return const SizedBox.shrink();
+                return ValueListenableBuilder<SeismicActiveEvent?>(
+                  valueListenable: _sourceDisplay,
+                  builder: (context, liveEvent, child) {
+                    final sourceEvent = _displayNiedSourceEvent;
+                    if (sourceEvent == null) {
+                      return const SizedBox.shrink();
+                    }
+                    return _InferencePaintGate(
+                      child: Stack(
+                        children: [
+                          _buildSourceCandidateRegionLayer(sourceEvent),
+                          _buildNiedHypAlgorithmCandidateLayer(sourceEvent),
+                          _buildEstimatedEpicenterMarkers(sourceEvent),
+                          _buildSourceTriggerStationLayer(sourceEvent),
+                        ],
+                      ),
+                    );
+                  },
+                );
+              },
+            ),
+            Selector<QuakeProvider, List<UnifiedQuakeData>>(
+              selector: (context, provider) => provider.unifiedEvents
+                  .where((event) => event.isVolcanoEvent)
+                  .toList(growable: false),
+              builder: (context, volcanoEvents, child) {
+                // API-pushed volcano events (WHEWS etc.) are not
+                // tied to the JMA volcano-site overlay switch.
+                if (volcanoEvents.isNotEmpty) {
+                  return Stack(
+                    children: [
+                      VolcanoAshfallLayer(events: volcanoEvents),
+                      VolcanoLayer(
+                        sites: _volcanoSitesForEvents(volcanoEvents),
+                      ),
+                    ],
+                  );
+                }
+                return Selector<MapStateProvider, bool>(
+                  selector: (context, mapState) =>
+                      mapState.isOverlayEnabled('volcanoLayer'),
+                  builder: (context, visible, child) {
+                    if (!visible) {
+                      return const SizedBox.shrink();
+                    }
+                    return VolcanoLayer(sites: _volcanoSites);
+                  },
+                );
+              },
+            ),
+            Selector<QuakeProvider, int>(
+              selector: (context, provider) => _unifiedMapUiSignature(provider),
+              builder: (context, signature, child) {
+                final provider = context.read<QuakeProvider>();
+                final unifiedEvents = provider.unifiedEvents;
+                final hasUnified = unifiedEvents.isNotEmpty;
+                final cameraDatasetKey = _cameraDatasetKey(provider);
+                if (cameraDatasetKey != _lastCameraDatasetKey) {
+                  _lastCameraDatasetKey = cameraDatasetKey;
+                  _queueCameraPolicyRefresh();
+                }
+
+                _syncInformationCameraDelivery(
+                  provider,
+                  unifiedEvents,
+                  signature,
+                );
+                if (!hasUnified) {
+                  return const SizedBox.shrink();
+                }
+
+                final allLayers = <Widget>[];
+                final sasmexEvents = unifiedEvents
+                    .where((event) => event.source == 'sasmex')
+                    .toList(growable: false);
+                if (sasmexEvents.isNotEmpty) {
+                  allLayers.add(SasmexMapLayer(events: sasmexEvents));
+                }
+                final userPos = LocationService().currentPosition;
+                final userLatLng = userPos != null
+                    ? LatLng(userPos.latitude, userPos.longitude)
+                    : null;
+                if (hasUnified) {
+                  allLayers.add(
+                    UnifiedEventWaveLayers(
+                      events: unifiedEvents,
+                      mapEvents: provider.unifiedMapEvents,
+                      userPosition: userLatLng,
+                      blinkOn: _blinkNotifier.value,
+                      blinkListenable: _blinkNotifier,
+                      waveColor: _unifiedWaveColor,
+                    ),
+                  );
+                }
+
+                // P/S wave circles now drawn at estimated epicenter
+
+                return Stack(children: allLayers);
+              },
+            ),
+            Selector<QuakeProvider, int>(
+              selector: (context, provider) => _unifiedMapUiSignature(provider),
+              builder: (context, signature, child) {
+                final provider = context.read<QuakeProvider>();
+                final selectedCmt = context
+                    .watch<MapStateProvider>()
+                    .selectedHistoryEvent;
+                final cmts = provider.unifiedMapEvents
+                    .where(
+                      (e) =>
+                          e.source == QuakeSourceType.fssnCmt ||
+                          e.source == QuakeSourceType.cencCmt ||
+                          e.source == QuakeSourceType.usgsCmt ||
+                          e.source == QuakeSourceType.jmaCmt ||
+                          e.source == QuakeSourceType.fnetCmt ||
+                          e.source == QuakeSourceType.hinetAquaCmt,
+                    )
+                    .where(
+                      (e) =>
+                          selectedCmt?.eventId != e.eventId ||
+                          selectedCmt?.source != e.source,
+                    )
+                    .map(FssnCmtMarker.fromQuakeMessage)
+                    .toList();
+                return FssnCmtLayer(markers: cmts);
+              },
+            ),
+            Selector<MapStateProvider, (QuakeMessage?, HistoryMapProduct)>(
+              selector: (context, mapProvider) => (
+                mapProvider.selectedHistoryEvent,
+                mapProvider.selectedHistoryProduct,
+              ),
+              builder: (context, selection, child) {
+                return HistoryMarkerLayer(event: selection.$1);
+              },
+            ),
+            Selector<
+              QuakeProvider,
+              ({
+                TsunamiMessage? jma,
+                TsunamiMessage? nmefc,
+                TsunamiMessage? ptwc,
+                TsunamiMessage? ntwc,
+                TsunamiMessage? incois,
+                TsunamiMessage? cat,
+                TsunamiMessage? cwa,
+              })
+            >(
+              selector: (context, provider) {
+                final now = DateTime.now();
+                TsunamiMessage? visible(TsunamiMessage? message) =>
+                    message?.isDisplayableAt(now) == true ? message : null;
+                return (
+                  jma: visible(provider.jmaTsunami),
+                  nmefc: visible(provider.nmefcTsunami),
+                  ptwc: visible(provider.ptwcTsunami),
+                  ntwc: visible(provider.ntwcTsunami),
+                  incois: visible(provider.incoisTsunami),
+                  cat: visible(provider.catTsunami),
+                  cwa: visible(provider.cwaTsunami),
+                );
+              },
+              builder: (context, tsunamiData, child) {
+                final jma = tsunamiData.jma;
+                final nmefc = tsunamiData.nmefc;
+                final ptwc = tsunamiData.ptwc;
+                final ntwc = tsunamiData.ntwc;
+                final incois = tsunamiData.incois;
+                final cat = tsunamiData.cat;
+                final cwa = tsunamiData.cwa;
+                if (jma == null &&
+                    nmefc == null &&
+                    ptwc == null &&
+                    ntwc == null &&
+                    incois == null &&
+                    cat == null &&
+                    cwa == null) {
+                  return const SizedBox.shrink();
+                }
+                return Stack(
+                  children: [
+                    if (ptwc != null)
+                      InternationalTsunamiLayer(
+                        key: const ValueKey('tsunami_ptwc'),
+                        tsunami: ptwc,
+                        showObservations: !NativeJmaTsunami.supported,
+                      ),
+                    if (ntwc != null)
+                      InternationalTsunamiLayer(
+                        key: const ValueKey('tsunami_ntwc'),
+                        tsunami: ntwc,
+                        showObservations: !NativeJmaTsunami.supported,
+                      ),
+                    if (incois != null)
+                      InternationalTsunamiLayer(
+                        key: const ValueKey('tsunami_incois'),
+                        tsunami: incois,
+                        showObservations: !NativeJmaTsunami.supported,
+                      ),
+                    if (cat != null)
+                      InternationalTsunamiLayer(
+                        key: const ValueKey('tsunami_cat'),
+                        tsunami: cat,
+                        showObservations: !NativeJmaTsunami.supported,
+                      ),
+                    if (cwa != null)
+                      InternationalTsunamiLayer(
+                        key: const ValueKey('tsunami_cwa'),
+                        tsunami: cwa,
+                        showObservations: !NativeJmaTsunami.supported,
+                      ),
+                    for (final message in [nmefc, ptwc, ntwc, incois, cat, cwa])
+                      if (message != null &&
+                          message.isDisplayableAt(DateTime.now()))
+                        TsunamiRegionLayer(
+                          key: ValueKey(
+                            'tsunami_regions_${message.source.name}',
+                          ),
+                          tsunami: message,
+                        ),
+                    if (jma != null)
+                      TsunamiLayer(
+                        key: const ValueKey('tsunami_jma'),
+                        tsunami: jma,
+                        source: 'jp',
+                      ),
+                    if (jma != null && NativeJmaTsunami.supported)
+                      TsunamiGaugeLayer(
+                        key: const ValueKey('tsunami_jma_gauges'),
+                        tsunami: jma,
+                      ),
+                    if (nmefc != null && !NativeJmaTsunami.supported)
+                      NmefcTsunamiLayer(
+                        key: const ValueKey('tsunami_nmefc'),
+                        tsunami: nmefc,
+                      ),
+                  ],
+                );
+              },
+            ),
+          ],
+          _buildWeatherAlertMapLayer(),
+          // Metadata must be above every geographic fill, and
+          // follows the product's visibility in the live camera.
+          if (!widget.weatherOnly)
+            Selector<QuakeProvider, (UsgsShakeMapFrame?, String?)>(
+              selector: (_, provider) =>
+                  (provider.shakeMapFrame, provider.usgsShakeMap.status),
+              builder: (context, value, _) {
+                final selected = context
+                    .watch<MapStateProvider>()
+                    .selectedHistoryEvent;
+                return UsgsShakeMapLegend(
+                  frame: value.$1,
+                  status: value.$2,
+                  statusEvent: selected?.source == QuakeSourceType.usgs
+                      ? selected
+                      : null,
+                );
+              },
+            ),
+        ],
+      ),
     );
   }
 
@@ -8698,15 +8699,17 @@ class _QuakeMapViewState extends State<QuakeMapView> {
 
   static String _pad2(int n) => n.toString().padLeft(2, '0');
 
-  String _niedHypMapSourceDetail(SourceEstimate estimate) {
+  static String _niedHypMapSourceDetail(SourceEstimate estimate) {
     final currentErrorLevel = _metadataDouble(
       estimate.diagnostics['error_level'],
     );
     final depthStatus = estimate.diagnostics['depth_status']?.toString();
-    final horizontalStatus = estimate.diagnostics['horizontal_status']?.toString();
+    final horizontalStatus = estimate.diagnostics['horizontal_status']
+        ?.toString();
     var detail = estimate.depthKm == null
         ? '--'
-        : (estimate.method == 'palert_route_a_v1' && (depthStatus == 'weak' || horizontalStatus == 'weak')
+        : (estimate.method == 'palert_route_a_v1' &&
+                  (depthStatus == 'weak' || horizontalStatus == 'weak')
               ? '约${estimate.depthKm!.round()}km(弱)'
               : '${estimate.depthKm!.round()}km');
     if (currentErrorLevel != null) {
@@ -8719,6 +8722,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     return buildNiedHypSourceMarkerLayer(
       _niedPublishedSourceEstimates(event),
       primary: event.estimate,
+      eventId: event.eventId,
     );
   }
 
@@ -8763,6 +8767,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
               maxShindo: maxShindo,
               accent: accent,
               waveColor: waveColor,
+              eventId: event.eventId,
               algorithmElapsedSeconds: _displayNiedWaveElapsedForEstimate(
                 estimate,
               ),
@@ -8800,9 +8805,8 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     SourceEstimate estimate,
   ) {
     if (estimate.method == 'nied_gif_kotoho7_js_receiver_v1') {
-      return _metadataDouble(
-            estimate.diagnostics['js_map_max_shindo_class'],
-          )?.floor() ??
+      return _metadataDouble(estimate.diagnostics['js_map_max_shindo_class'])
+              ?.floor() ??
           -1;
     }
     return event.maxShindo;
@@ -8863,7 +8867,9 @@ class _QuakeMapViewState extends State<QuakeMapView> {
 
     return Stack(
       children: [
-        CircleLayer(
+        _InferenceShapes(
+          slot: VectorBasemapGpuLayerSlot.niedInferenceCandidate,
+          eventId: event!.eventId,
           circles: [
             CircleMarker(
               point: point,
@@ -8875,7 +8881,10 @@ class _QuakeMapViewState extends State<QuakeMapView> {
             ),
           ],
         ),
-        MarkerLayer(
+        _InferenceMarkers(
+          slot: VectorBasemapGpuLayerSlot.niedInferenceCandidateLabel,
+          eventIds: [event.eventId],
+          candidateLabel: _candidateRegionMapLabel(status),
           markers: [
             Marker(
               width: 108,
@@ -8967,7 +8976,9 @@ class _QuakeMapViewState extends State<QuakeMapView> {
           'P ${phases.count(EstimatedStationPhase.p)} '
           'S ${phases.count(EstimatedStationPhase.s)} '
           'O ${phases.count(EstimatedStationPhase.other)}',
-      child: StationDotPainterLayer(
+      child: _InferenceShapes(
+        slot: VectorBasemapGpuLayerSlot.niedInferencePhases,
+        eventId: event.eventId,
         dots: [
           for (final item in phases.stations)
             StationDot(
@@ -8984,13 +8995,13 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   }
 
   static double _sourcePhaseStationRadius(BuildContext context) {
-    final zoom = MapCamera.maybeOf(context)?.zoom ?? 4.0;
+    final zoom = MapInheritedModel.maybeZoomOf(context) ?? 4.0;
     final dotSize = (0.9 + (zoom - 3) * 0.95).clamp(0.9, 7.5).toDouble();
     return dotSize / 2;
   }
 
   static double _sourcePhaseStationBorderWidth(BuildContext context) {
-    final zoom = MapCamera.maybeOf(context)?.zoom ?? 4.0;
+    final zoom = MapInheritedModel.maybeZoomOf(context) ?? 4.0;
     final overview = ((zoom - 3.2) / 3.8).clamp(0.0, 1.0).toDouble();
     return (0.45 + overview * 0.70).clamp(0.45, 1.15).toDouble();
   }
@@ -9001,48 +9012,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
         EstimatedStationPhase.s => const Color(0xFF39F29A),
         EstimatedStationPhase.other => const Color(0xFFFFC857),
       };
-
-  List<Widget> _buildOptionalOverlayLayers(
-    ({bool cloudLayer, bool windLayer, bool rainLayer, bool cnContour})
-    overlays,
-  ) {
-    final layers = <Widget>[];
-    void addOverlay(String key, bool enabled) {
-      if (!enabled) return;
-      layers.add(
-        TileLayer(
-          key: ValueKey(_overlayTileLayerKey(key)),
-          urlTemplate: _overlayTileUrlTemplate(key),
-          userAgentPackageName: 'flutterrhythmquake/1.0',
-          tileProvider: _tileProvider,
-          panBuffer: 1,
-          keepBuffer: 3,
-          evictErrorTileStrategy: EvictErrorTileStrategy.dispose,
-          reset: _tileResetController.stream,
-          errorTileCallback: _handleTileLoadError,
-          tileDisplay: const TileDisplay.instantaneous(),
-        ),
-      );
-    }
-
-    addOverlay('cloudLayer', overlays.cloudLayer);
-    if (overlays.windLayer) layers.add(const GfsWindLayer());
-    addOverlay('rainLayer', overlays.rainLayer);
-    addOverlay('cnContour', overlays.cnContour);
-    return layers;
-  }
-
-  String _overlayTileUrlTemplate(String key) {
-    final template = MapConfig.overlayUrlByKey(key);
-    if (!_liveWeatherTileKeys.contains(key)) return template;
-    final separator = template.contains('?') ? '&' : '?';
-    return '$template${separator}rq_live=$_liveWeatherTileVersion';
-  }
-
-  String _overlayTileLayerKey(String key) {
-    if (!_liveWeatherTileKeys.contains(key)) return key;
-    return '$key:$_liveWeatherTileVersion';
-  }
 }
 
 // Reuse the existing HYP display for SREV; no extra status or algorithm text
@@ -9050,6 +9019,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
 Widget buildNiedHypSourceMarkerLayer(
   Iterable<SourceEstimate> sources, {
   SourceEstimate? primary,
+  String eventId = '',
 }) {
   final estimates = sources
       .where(
@@ -9076,10 +9046,12 @@ Widget buildNiedHypSourceMarkerLayer(
         ? raw.toDouble()
         : double.tryParse(raw?.toString() ?? '');
     final depthStatus = estimate.diagnostics['depth_status']?.toString();
-    final horizontalStatus = estimate.diagnostics['horizontal_status']?.toString();
+    final horizontalStatus = estimate.diagnostics['horizontal_status']
+        ?.toString();
     var detail = estimate.depthKm == null
         ? '--'
-        : (estimate.method == 'palert_route_a_v1' && (depthStatus == 'weak' || horizontalStatus == 'weak')
+        : (estimate.method == 'palert_route_a_v1' &&
+                  (depthStatus == 'weak' || horizontalStatus == 'weak')
               ? '约${estimate.depthKm!.round()}km(弱)'
               : '${estimate.depthKm!.round()}km');
     if (error != null && error.isFinite)
@@ -9090,7 +9062,9 @@ Widget buildNiedHypSourceMarkerLayer(
   return RepaintBoundary(
     child: Semantics(
       label: '震源算法有效震源',
-      child: MarkerLayer(
+      child: _InferenceMarkers(
+        slot: VectorBasemapGpuLayerSlot.niedInferenceHyp,
+        eventIds: [for (final _ in estimates) eventId],
         markers: [
           for (final estimate in estimates)
             Marker(
@@ -9121,8 +9095,12 @@ class _NiedHypMapCandidateMarkerVisual extends StatelessWidget {
     required this.color,
     required this.temporary,
     required this.selected,
+    this.renderDiameter,
   });
 
+  final double? renderDiameter;
+  static double diameterAt(double z) =>
+      (5.0 + (z - 3.0) * 1.2).clamp(6.0, 13.0).toDouble();
   final String label;
   final String depthText;
   final Color color;
@@ -9131,8 +9109,9 @@ class _NiedHypMapCandidateMarkerVisual extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final zoom = MapCamera.maybeOf(context)?.zoom ?? 4.0;
-    final diameter = (5.0 + (zoom - 3.0) * 1.2).clamp(6.0, 13.0).toDouble();
+    final diameter =
+        renderDiameter ??
+        diameterAt(MapInheritedModel.maybeZoomOf(context) ?? 4.0);
     final cross = Icon(
       Icons.close,
       size: selected || temporary ? diameter + 8 : diameter + 5,
@@ -9190,6 +9169,8 @@ Widget buildNiedEstimateMapLayers({
   required int maxShindo,
   required Color accent,
   required Color waveColor,
+  bool palert = false,
+  String eventId = '',
   double? algorithmElapsedSeconds,
 }) {
   if (!QuakeCalculator.isUsableMapCoordinate(
@@ -9240,8 +9221,18 @@ Widget buildNiedEstimateMapLayers({
 
   return Stack(
     children: [
-      CircleLayer(circles: circles),
-      MarkerLayer(
+      _InferenceShapes(
+        slot: palert
+            ? VectorBasemapGpuLayerSlot.palertInferenceWave
+            : VectorBasemapGpuLayerSlot.niedInferenceWave,
+        circles: circles,
+        eventId: eventId,
+      ),
+      _InferenceMarkers(
+        slot: palert
+            ? VectorBasemapGpuLayerSlot.palertInferenceEpicenter
+            : VectorBasemapGpuLayerSlot.niedInferenceEpicenter,
+        eventIds: [eventId],
         markers: [
           Marker(
             width: 156,
@@ -9273,6 +9264,9 @@ class _EstimatedEpicenterMarkerVisual extends StatelessWidget {
   final double? depthKm;
   final double? sourceError;
   final bool visible;
+  final double? renderDiameter;
+  static double diameterAt(double z) =>
+      (1.8 + (z - 3) * 1.35).clamp(3.0, 10.0).toDouble();
 
   const _EstimatedEpicenterMarkerVisual({
     required this.color,
@@ -9280,13 +9274,15 @@ class _EstimatedEpicenterMarkerVisual extends StatelessWidget {
     required this.depthKm,
     required this.sourceError,
     this.visible = true,
+    this.renderDiameter,
   });
 
   @override
   Widget build(BuildContext context) {
     if (!visible) return const SizedBox.shrink();
-    final zoom = MapCamera.maybeOf(context)?.zoom ?? 4.0;
-    final dotDiameter = (1.8 + (zoom - 3) * 1.35).clamp(3.0, 10.0).toDouble();
+    final dotDiameter =
+        renderDiameter ??
+        diameterAt(MapInheritedModel.maybeZoomOf(context) ?? 4.0);
     const markerWidth = 156.0;
     final textLeft = markerWidth / 2 + dotDiameter / 2 + 4.0;
     final errorText = sourceError == null

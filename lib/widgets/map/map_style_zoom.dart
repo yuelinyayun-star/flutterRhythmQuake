@@ -1,19 +1,10 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
-import 'package:provider/provider.dart';
 
-import '../../providers/map_state_provider.dart';
-
-/// Read current map zoom for marker/dot sizing without depending on
-/// [MapCamera] InheritedWidget (which rebuilds on every continuous follow tick).
-double mapStyleZoomOf(BuildContext context, {double fallback = 4.0}) {
-  try {
-    final zoom = context.read<MapStateProvider>().mapController?.camera.zoom;
-    if (zoom != null) return zoom;
-  } catch (_) {}
-  return MapCamera.maybeOf(context)?.zoom ?? fallback;
-}
+/// Size markers from the presented map zoom, subscribing only to zoom changes.
+double mapStyleZoomOf(BuildContext context, {double fallback = 4.0}) =>
+    MapInheritedModel.maybeZoomOf(context) ?? fallback;
 
 /// Emit grid centers only when the set actually changes.
 mixin GridCentersEmitMixin<T extends StatefulWidget> on State<T> {

@@ -19,6 +19,8 @@ class WhewsStationFrame {
     required this.dataTime,
     required this.coordinates,
     required this.values,
+    this.receivedAt,
+    this.transitionAt,
     this.source = 'whews',
     this.codes = const [],
     this.names = const [],
@@ -31,6 +33,10 @@ class WhewsStationFrame {
 
   final WhewsStationKind kind;
   final DateTime dataTime;
+  // Actual local ingress time; absent on metadata/expiry frames.
+  final DateTime? receivedAt;
+  // Local expiry/clear of a previously published observation, not a network receipt.
+  final DateTime? transitionAt;
   final List<LatLng> coordinates;
   final List<double> values;
   final String source;
@@ -46,7 +52,7 @@ class WhewsStationFrame {
 class WhewsStationService {
   WhewsStationService({
     required this.kind,
-    required String apiToken,
+    String apiToken = '',
     this.socketFactory = WhewsSocketClient.new,
     StationJsonDecoder? jsonDecoder,
   }) : _apiToken = apiToken.trim(),
@@ -122,15 +128,11 @@ class WhewsStationService {
   void start() {
     _startRequested = true;
     if (_client != null) return;
-    if (_apiToken.isEmpty) {
-      stateNotifier.value = WhewsSocketState.unauthorized;
-      return;
-    }
     _openClient();
   }
 
   void _openClient() {
-    if (_client != null || _apiToken.isEmpty) return;
+    if (_client != null) return;
     final client = socketFactory(
       url: _url,
       apiToken: _apiToken,
@@ -175,6 +177,7 @@ class WhewsStationService {
       WhewsStationFrame(
         kind: kind,
         dataTime: lastTime,
+        transitionAt: DateTime.now().toUtc(),
         coordinates: const [],
         values: const [],
       ),
@@ -202,6 +205,7 @@ class WhewsStationService {
 
   void _handleMessage(dynamic message) {
     if (message is! Map) return;
+    final receivedAt = DateTime.now().toUtc();
     final frame = Map<String, dynamic>.from(message);
     if (frame['type'] == _stationFrameType) {
       StationHistoryCapture.instance.retainOriginal(
@@ -245,6 +249,7 @@ class WhewsStationService {
       WhewsStationFrame(
         kind: kind,
         dataTime: timestamp,
+        receivedAt: receivedAt,
         coordinates: _coordinates,
         values: values,
         pga: pga ?? const [],

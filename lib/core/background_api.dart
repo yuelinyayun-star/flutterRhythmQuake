@@ -73,6 +73,7 @@ enum BackgroundApi {
   final String? details;
 
   bool get availableInEdition => switch (this) {
+    fan || fssn => false,
     globalQuake => AppEdition.hasGlobalQuake,
     jianIcl || chinaEewIcl => AppEdition.hasIcl,
     _ => true,
@@ -94,6 +95,6 @@ enum BackgroundApi {
 
   static Set<BackgroundApi> readManualSelection(List<String>? saved) => {
     for (final api in values)
-      if (saved?.contains(api.name) ?? false) api,
+      if (api.availableInEdition && (saved?.contains(api.name) ?? false)) api,
   };
 }

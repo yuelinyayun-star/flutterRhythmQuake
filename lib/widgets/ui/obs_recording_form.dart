@@ -76,21 +76,20 @@ final obsRecordingEndChoices = <ObsRecordingEndChoice>[
   _quake('cwa-report', 'CWA 地震报告', 'cwa'),
   _quake('kma-report', 'KMA 地震情报', 'kma'),
   _quake('usgs-report', 'USGS 地震情报', 'usgs'),
-  _quake('fssn-report', 'FSSN 地震情报', 'fssn'),
   _quake('ssn-report', 'SSN 地震情报', 'ssn'),
   for (final entry in cmtCatalogSources.entries)
-    ObsRecordingEndChoice(
-      entry.key,
-      cmtCatalogLabel(entry.value),
-      switch (entry.key) {
-        'cencCmt' => 'cenc',
-        'jmaCmt' => 'jma',
-        'usgsCmt' => 'usgs',
-        'fssnCmt' => 'fssn',
-        _ => 'nied',
-      },
-      [_information, _condition(ObsAutomationBlockType.source, entry.key)],
-    ),
+    if (entry.key != 'fssnCmt')
+      ObsRecordingEndChoice(
+        entry.key,
+        cmtCatalogLabel(entry.value),
+        switch (entry.key) {
+          'cencCmt' => 'cenc',
+          'jmaCmt' => 'jma',
+          'usgsCmt' => 'usgs',
+          _ => 'nied',
+        },
+        [_information, _condition(ObsAutomationBlockType.source, entry.key)],
+      ),
   ObsRecordingEndChoice('usgs-shakemap', 'USGS ShakeMap 烈度速报', 'usgs', [
     _information,
     _condition(ObsAutomationBlockType.source, 'usgsShakeMap'),

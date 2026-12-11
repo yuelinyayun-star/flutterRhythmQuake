@@ -1,3 +1,4 @@
+import 'hosted_aux_parse.dart';
 import 'dart:async';
 import 'api_json_decoder.dart';
 
@@ -13,6 +14,8 @@ import '../quake_event_adapter.dart';
 import 'base_source.dart';
 
 class NowQuakeCencIntensityService extends BaseSourceService {
+  // Isolated Cut18: only a caller-owned zone can serve the authentic archived HTTP detail.
+  static final cut18DetailReaderKey = Object();
   static const String preferenceKey =
       'api_source_nowquake_cenc_intensity_enabled';
   static const String _baseUrl = 'https://api-cencint-public.nowquake.cn';
@@ -64,7 +67,8 @@ class NowQuakeCencIntensityService extends BaseSourceService {
   void _openSocket(int serial) {
     if (_manualClose || serial != _connectionSerial) return;
     final channel = connectSourceSocket(
-      Uri.parse(_socketUrl), connectTimeout: const Duration(seconds: 10),
+      Uri.parse(_socketUrl),
+      connectTimeout: const Duration(seconds: 10),
     );
     _channel = channel;
     _receivedSocketPacket = false;
@@ -75,7 +79,11 @@ class NowQuakeCencIntensityService extends BaseSourceService {
         if (!_isCurrent(channel, serial)) return;
         _lastMessageAt = DateTime.now();
         _markSocketHealthy(serial);
-        _handleSocketMessage(raw);
+        if (HostedAuxParse.enabled) {
+          unawaited(_enqueuePacket(raw));
+        } else {
+          _handleSocketMessage(raw);
+        }
       },
       onError: (Object error) {
         if (!_isCurrent(channel, serial)) return;
@@ -121,41 +129,88 @@ class NowQuakeCencIntensityService extends BaseSourceService {
     unawaited(_refreshListIfNeeded(serial));
   }
 
+  Future<void> _parseQueue = Future.value();
+  int _ownerEpoch=0;
+  Future<void> _enqueuePacket(dynamic raw) {
+    // A packet admitted by _isCurrent belongs to the stream even when a
+    // transport error immediately follows. Only explicit owner teardown
+    // revokes pending work; subsequent connections share this ordering.
+    final owner=_ownerEpoch;
+    return _parseQueue = _parseQueue.then((_)async{
+      if(_manualClose || owner!=_ownerEpoch)return;
+      try{
+        final parsed=await HostedAuxParse.run('nowquakePush',raw,_parsePacket);
+        if(!_manualClose && owner==_ownerEpoch)_acceptPacket(parsed);
+      }catch(error){ _log('WebSocket 数据解析失败: $error'); }
+    });
+  }
+  @visibleForTesting
+  Future<void> enqueuePacketForTest(dynamic raw)=>_enqueuePacket(raw);
+
+
+  static (CencIrData, UnifiedQuakeData?, Map<String, dynamic>)? _parsePacket(
+    dynamic raw,
+  ) {
+    final decoded = raw is List<int>
+        ? decodeApiJsonBytes(raw)
+        : decodeApiJson(raw.toString());
+    if (decoded is! Map || decoded['type']?.toString() != 'data') return null;
+    final data = HostedAuxParse.plain(decoded) as Map<String, dynamic>;
+    final detail = CencIrData.fromNowQuakeJson(data);
+    if (detail.reportId.isEmpty ||
+        !detail.instrumentIntensities.any((s) => s.hasUsableCoordinate)) {
+      print('NowQuake: 忽略缺少事件ID或有效测站坐标的推送');
+      return null;
+    }
+    return (detail, unifiedInfoFromJson(data), summaryFromJson(data));
+  }
+
+  void _acceptPacket(
+    (CencIrData, UnifiedQuakeData?, Map<String, dynamic>)? parsed,
+  ) {
+    if (parsed == null) return;
+    final (detail, infoEvent, summary) = parsed;
+    _putDetail(
+      detail.reportId,
+      _NowQuakeDetailCacheEntry(detail, DateTime.now()),
+    );
+    onCencIrData?.call(detail);
+    if (infoEvent != null) emitUnified(infoEvent);
+    _putSummary(detail.reportId, summary);
+    _listRequestSucceeded = true;
+    _emitSummaryList();
+    onListAvailabilityChanged?.call();
+  }
+
   void _handleSocketMessage(dynamic raw) {
     try {
-      final decoded = raw is List<int>
-          ? decodeApiJsonBytes(raw)
-          : decodeApiJson(raw.toString());
-      if (decoded is! Map) return;
-      final data = Map<String, dynamic>.from(decoded);
-      final type = data['type']?.toString() ?? '';
-      if (type == 'heartbeat') return;
-      if (type != 'data') return;
-
-      final detail = CencIrData.fromNowQuakeJson(data);
-      final hasDrawableStation = detail.instrumentIntensities.any(
-        (station) => station.hasUsableCoordinate,
-      );
-      if (detail.reportId.isEmpty || !hasDrawableStation) {
-        _log('忽略缺少事件ID或有效测站坐标的推送');
-        return;
-      }
-      _putDetail(
-        detail.reportId,
-        _NowQuakeDetailCacheEntry(detail, DateTime.now()),
-      );
-      onCencIrData?.call(detail);
-      final infoEvent = unifiedInfoFromJson(data);
-      if (infoEvent != null) emitUnified(infoEvent);
-      final summary = summaryFromJson(data);
-      _putSummary(detail.reportId, summary);
-      _listRequestSucceeded = true;
-      _emitSummaryList();
-      onListAvailabilityChanged?.call();
+      _acceptPacket(_parsePacket(raw));
     } catch (error) {
       _log('WebSocket 数据解析失败: $error');
     }
   }
+
+  static List<Map<String, dynamic>>? _parseList(List<int> bytes) {
+    final decoded = decodeApiJsonBytes(bytes);
+    if (decoded is! List) return null;
+    return [
+      for (final e in decoded)
+        if (e is Map) summaryFromJson(Map<String, dynamic>.from(e)),
+    ];
+  }
+
+  static CencIrData? _parseDetail(List<int> bytes) {
+    final decoded = decodeApiJsonBytes(bytes);
+    return decoded is Map
+        ? CencIrData.fromNowQuakeJson(
+            HostedAuxParse.plain(decoded) as Map<String, dynamic>,
+          )
+        : null;
+  }
+
+  @visibleForTesting
+  Future<CencIrData?> parseDetailResponseForTest(List<int> raw) =>
+      HostedAuxParse.run('nowquakeDetail', raw, _parseDetail);
 
   @visibleForTesting
   void handleSocketMessageForTest(dynamic raw) => _handleSocketMessage(raw);
@@ -181,17 +236,16 @@ class NowQuakeCencIntensityService extends BaseSourceService {
         _log('首次列表请求失败: HTTP ${response.statusCode}');
         return;
       }
-      final decoded = decodeApiJsonBytes(response.bodyBytes);
-      if (decoded is! List) {
+      final items = await HostedAuxParse.run(
+        'nowquakeList',
+        response.bodyBytes,
+        _parseList,
+      );
+      if (_manualClose || serial != _connectionSerial) return;
+      if (items == null) {
         _completeListRequest(success: false);
         _log('首次列表响应格式错误');
         return;
-      }
-      final items = <Map<String, dynamic>>[];
-      for (final item in decoded) {
-        if (item is Map) {
-          items.add(summaryFromJson(Map<String, dynamic>.from(item)));
-        }
       }
       for (final item in items) {
         final id = item['id']?.toString() ?? '';
@@ -228,20 +282,24 @@ class NowQuakeCencIntensityService extends BaseSourceService {
     }
     if (cached != null) _detailCache.remove(normalizedId);
     try {
-      final response = await http
-          .get(Uri.parse('$_baseUrl/event/$normalizedId'))
+      final url = Uri.parse('$_baseUrl/event/$normalizedId');
+      final reader =
+          Zone.current[cut18DetailReaderKey]
+              as Future<http.Response> Function(Uri)?;
+      final response = await (reader == null ? http.get(url) : reader(url))
           .timeout(const Duration(seconds: 15));
       if (_manualClose) return null;
       if (response.statusCode != 200) {
         _log('事件详情请求失败: id=$normalizedId HTTP ${response.statusCode}');
         return null;
       }
-      final decoded = decodeApiJsonBytes(response.bodyBytes);
-      if (decoded is! Map) return null;
-      final detail = CencIrData.fromNowQuakeJson(
-        Map<String, dynamic>.from(decoded),
+      final detail = await HostedAuxParse.run(
+        'nowquakeDetail',
+        response.bodyBytes,
+        _parseDetail,
       );
-      if (detail.reportId.isEmpty) return null;
+      if (_manualClose || detail == null || detail.reportId.isEmpty)
+        return null;
       _putDetail(
         detail.reportId,
         _NowQuakeDetailCacheEntry(detail, DateTime.now()),
@@ -400,6 +458,7 @@ class NowQuakeCencIntensityService extends BaseSourceService {
 
   @override
   void disconnect() {
+    _ownerEpoch++;
     _manualClose = true;
     _connectionSerial++;
     _reconnectTimer?.cancel();

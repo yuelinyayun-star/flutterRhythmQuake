@@ -1,4 +1,6 @@
 import 'dart:typed_data';
+import 'dart:collection';
+import 'package:flutter/services.dart' show StandardMessageCodec;
 
 import 'package:latlong2/latlong.dart';
 
@@ -19,8 +21,9 @@ class NiedSourceStationFrame {
     this._doubles,
     this._reasons,
     this._observations,
-    this._qualityFlags,
-  );
+    this._qualityFlags, {
+    this._srevInputsOnly = false,
+  });
 
   final int catalogueVersion;
   final List<_StationDefinition>? _catalogue;
@@ -29,10 +32,77 @@ class NiedSourceStationFrame {
   final List<String> _reasons;
   final List<(int, NiedGifLayer, NiedGifObservation)> _observations;
   final List<(int, NiedGifLayer, Set<String>)> _qualityFlags;
+  final bool _srevInputsOnly;
 
   int get stationCount => _reasons.length;
   bool get includesCatalogue => _catalogue != null;
   int get numericBytes => _integers.lengthInBytes + _doubles.lengthInBytes;
+}
+
+/// A single self-contained worker-owned typed row block. Flutter only decodes
+/// the details when OBS, estimation or a station detail consumer requests rows.
+class HostedNiedRows extends ListBase<NiedStation> {
+  HostedNiedRows(this.bytes, this._length, {this.catalogue}) {
+    if (_length < 0 || _length > 20000) throw const FormatException('NIED row count');
+  }
+  final Uint8List bytes;
+  final Uint8List? catalogue;
+  final int _length;
+  late final List<NiedStation> _rows = _decode();
+  @override int get length => _length;
+  @override set length(int n) => throw UnsupportedError('readonly NIED frame');
+  @override NiedStation operator [](int i) => _rows[i];
+  @override void operator []=(int i, NiedStation s) => throw UnsupportedError('readonly NIED frame');
+  static Uint8List encodeCatalogue(NiedSourceStationFrame f) {
+    final cat=f._catalogue;
+    if(cat==null) throw StateError('Missing hosted catalogue');
+    final msg=const StandardMessageCodec().encodeMessage([
+      for(var i=0;i<cat.length;i++) [
+        cat[i].id,cat[i].code,cat[i].name,cat[i].coordinate.latitude,cat[i].coordinate.longitude,
+        cat[i].network,cat[i].prefecture,cat[i].scanReliable,cat[i].pixelClusterId,
+        f._integers[i*_integerStride+4],
+      ],
+    ])!;
+    return msg.buffer.asUint8List(msg.offsetInBytes,msg.lengthInBytes);
+  }
+  static List decodeCatalogue(Uint8List bytes) =>
+      const StandardMessageCodec().decodeMessage(ByteData.sublistView(bytes)) as List;
+  static Uint8List encode(NiedSourceStationFrame f, {bool separateCatalogue=false}) {
+    final cat = f._catalogue;
+    if (cat == null || f._srevInputsOnly) throw StateError('Incomplete NIED station frame');
+    final ents = separateCatalogue ? null : [
+      for (final x in cat) [x.id,x.code,x.name,x.coordinate.latitude,x.coordinate.longitude,x.network,x.prefecture,x.scanReliable,x.pixelClusterId],
+    ];
+    final obs = [for(final (i,k,v) in f._observations)
+      [i,k.index,v.layer.index,v.colorPosition,v.shindo,v.pga,v.pgv,v.pgd,v.velocityResponse]];
+    final quality = [for(final (i,k,v) in f._qualityFlags) [i,k.index,v.toList()]];
+    final b = const StandardMessageCodec().encodeMessage(
+      [1,f.catalogueVersion,ents,f._integers,f._doubles,f._reasons,obs,quality])!;
+    return b.buffer.asUint8List(b.offsetInBytes,b.lengthInBytes);
+  }
+  List<NiedStation> _decode() {
+    // Mailbox envelopes prefix a one-byte flag; nested byte views need not be
+    // 8-byte aligned. Typed list decoding requires aligned absolute offsets.
+    // Make this copy only on actual detail/OBS/inference demand.
+    final aligned=bytes.offsetInBytes%8==0 ? bytes : Uint8List.fromList(bytes);
+    final a=const StandardMessageCodec().decodeMessage(ByteData.sublistView(aligned));
+    if(a is! List || a.length!=8 || a[0]!=1) throw const FormatException('Unknown NIED sidecar');
+    final meta = catalogue==null ? a[2] : decodeCatalogue(catalogue!);
+    if(meta is! List || meta.length!=length || a[3] is! Int64List ||
+      (a[3] as Int64List).length!=length*_integerStride || a[4] is! Float64List ||
+      (a[4] as Float64List).length!=length*_doubleStride || a[5] is! List ||
+      (a[5] as List).length!=length) throw const FormatException('Invalid NIED sidecar');
+    final cat=< _StationDefinition>[for(final c in meta)
+      _StationDefinition.fromWire(c as List)];
+    final obs=<(int,NiedGifLayer,NiedGifObservation)>[for(final v in a[6] as List)
+      (v[0] as int,NiedGifLayer.values[v[1] as int],NiedGifObservation(layer:NiedGifLayer.values[v[2] as int],
+      colorPosition:v[3] as double?,shindo:v[4] as double?,pga:v[5] as double?,
+      pgv:v[6] as double?,pgd:v[7] as double?,velocityResponse:v[8] as double?))];
+    final flags=<(int,NiedGifLayer,Set<String>)>[for(final v in a[7] as List)
+      (v[0] as int,NiedGifLayer.values[v[1] as int],Set<String>.from(v[2] as List))];
+    return NiedSourceStationDecoder().apply(NiedSourceStationFrame._(
+      a[1] as int,cat,a[3] as Int64List,a[4] as Float64List,List<String>.from(a[5] as List),obs,flags));
+  }
 }
 
 class _StationDefinition {
@@ -45,6 +115,11 @@ class _StationDefinition {
       prefecture = station.prefecture,
       scanReliable = station.scanReliable,
       pixelClusterId = station.pixelClusterId;
+
+  _StationDefinition.fromWire(List c)
+    : id=c[0] as int,code=c[1] as String,name=c[2] as String,
+      coordinate=LatLng(c[3] as double,c[4] as double),network=c[5] as String,
+      prefecture=c[6] as String,scanReliable=c[7] as bool,pixelClusterId=c[8] as String?;
 
   _StationDefinition.fromRaw(Map raw)
     : id = _rawInt(raw['id']) ?? 0,
@@ -209,6 +284,7 @@ class NiedSourceStationEncoder {
   NiedSourceStationFrame capture(
     List<NiedStation> stations, {
     bool includeCatalogue = false,
+    bool srevInputsOnly = false,
   }) {
     var changed = _catalogue == null || _catalogue!.length != stations.length;
     if (!changed) {
@@ -234,6 +310,30 @@ class NiedSourceStationEncoder {
       final station = stations[index];
       final offset = index * _integerStride;
       integers[offset] = station.level;
+      if (srevInputsOnly) {
+        // Exact input columns read by NativeNiedDetectionOwner and the SREV
+        // event projection. No physical layers or boxed observation entries.
+        final shindo = station.gifObservation?.shindo;
+        var flags =
+            (station.isActive ? 1 : 0) |
+            (station.isRealtimeObservationMissing ? 256 : 0) |
+            (shindo == null ? 0 : 512);
+        integers[offset + 3] = station.triggerStamp;
+        integers[offset + 7] = station.detectState;
+        flags = _writeTime(integers, offset + 10, flags, station.lastUpdate, 4);
+        flags = _writeTime(
+          integers,
+          offset + 11,
+          flags,
+          station.lastDataTime,
+          16,
+        );
+        integers[offset + 13] = flags;
+        doubles[index * _doubleStride] = shindo ?? 0;
+        doubles[index * _doubleStride + 1] = station.activity;
+        reasons[index] = station.detectReason;
+        continue;
+      }
       integers[offset + 1] = station.thresholdCode;
       integers[offset + 2] = station.ascend;
       integers[offset + 3] = station.triggerStamp;
@@ -280,6 +380,7 @@ class NiedSourceStationEncoder {
       reasons,
       observations,
       qualityFlags,
+      srevInputsOnly: srevInputsOnly,
     );
   }
 }
@@ -312,6 +413,42 @@ class NiedSourceStationDecoder {
       final integers = frame._integers;
       final flags = integers[offset + 13];
       station.level = integers[offset];
+      if (frame._srevInputsOnly) {
+        station
+          ..triggerStamp = integers[offset + 3]
+          ..detectState = integers[offset + 7]
+          ..detectReason = frame._reasons[index]
+          ..isActive = flags & 1 != 0
+          ..lastUpdate = _readTime(
+            integers,
+            offset + 10,
+            flags,
+            4,
+            localTimes,
+            utcTimes,
+          )
+          ..lastDataTime = _readTime(
+            integers,
+            offset + 11,
+            flags,
+            16,
+            localTimes,
+            utcTimes,
+          )
+          ..activity = frame._doubles[index * _doubleStride + 1];
+        station.gifObservations.clear();
+        station.gifLayerQualityFlags.clear();
+        if (flags & 512 != 0) {
+          station.gifObservations[NiedGifLayer.realtimeShindo] =
+              NiedGifObservation(shindo: frame._doubles[index * _doubleStride]);
+        }
+        if (flags & 256 != 0) {
+          station.gifLayerQualityFlags[NiedGifLayer.realtimeShindo] = const {
+            'missing',
+          };
+        }
+        continue;
+      }
       station.thresholdCode = integers[offset + 1];
       station.ascend = integers[offset + 2];
       station.triggerStamp = integers[offset + 3];

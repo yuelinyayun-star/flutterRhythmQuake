@@ -15,9 +15,14 @@ void main() {
       tester.view.devicePixelRatio = 1;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
-      SharedPreferences.setMockInitialValues({'map_overlay_cloudLayer': true});
+      SharedPreferences.setMockInitialValues({
+        'map_overlay_cloudLayer': true,
+        'map_overlay_satelliteCloudLayer': true,
+      });
       final quake = QuakeProvider(jmaVolcanoPushEnabled: true);
-      final map = MapStateProvider()..setOverlayEnabled('cloudLayer', true);
+      final map = MapStateProvider()
+        ..setOverlayEnabled('cloudLayer', true)
+        ..setOverlayEnabled('satelliteCloudLayer', true);
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 50)),
       );
@@ -48,7 +53,8 @@ void main() {
         expect(tester.widget<Switch>(toggle).value, isTrue);
         final prefs = await SharedPreferences.getInstance();
         expect(prefs.getBool('map_overlay_$key'), isTrue);
-        expect(map.isOverlayEnabled('cloudLayer'), isTrue);
+        expect(map.isOverlayEnabled('satelliteCloudLayer'), isTrue);
+        expect(map.isOverlayEnabled('cloudLayer'), isFalse);
         await tester.tap(toggle);
         await tester.pumpAndSettle();
         expect(map.isOverlayEnabled(key), isFalse);

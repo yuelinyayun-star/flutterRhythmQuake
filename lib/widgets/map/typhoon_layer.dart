@@ -1,83 +1,30 @@
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:maplibre/maplibre.dart' as ml;
 
 import '../../models/typhoon_data.dart';
+import 'vector_basemap_gpu_overlays.dart';
+
+part 'typhoon_gpu_annotations.dart';
 
 const Color _wind7Color = Color(0xFF00E060);
 const Color _wind10Color = Color(0xFFFFC845);
 const Color _wind12Color = Color(0xFFFF5A52);
 const Color _typhoonWarningLineColor = Color(0xFFF9D805);
 
-class TyphoonLayer extends StatelessWidget {
+class TyphoonLayer extends StatefulWidget {
   final List<TyphoonData> typhoons;
 
   const TyphoonLayer({super.key, required this.typhoons});
 
   @override
-  Widget build(BuildContext context) {
-    final camera = MapCamera.of(context);
-    final zoom = camera.zoom;
-    final scale = _scaleForZoom(zoom);
-    final windPolygons = <Polygon>[];
-    final polylines = <Polyline>[];
-    final historyMarkers = <Marker>[];
-    final visibleTyphoons = <TyphoonData>[];
-
-    _addWarningLines(polylines);
-    historyMarkers.addAll(_warningLineLabels(scale));
-
-    for (final typhoon in typhoons) {
-      if (!typhoon.isActive) continue;
-      final latest = typhoon.latestPoint;
-      if (latest == null || !latest.hasLocation) continue;
-      visibleTyphoons.add(typhoon);
-
-      final historyPoints = typhoon.points
-          .where((point) => point.hasLocation)
-          .toList();
-      final color = _colorForTyphoon(latest);
-      _addHistoryPolylines(polylines, historyPoints);
-
-      _addWindFieldPolygon(windPolygons, latest, latest.radius7, _wind7Color);
-      _addWindFieldPolygon(windPolygons, latest, latest.radius10, _wind10Color);
-      _addWindFieldPolygon(windPolygons, latest, latest.radius12, _wind12Color);
-      _addForecastPolyline(polylines, latest, color);
-      historyMarkers.addAll(_historyMarkers(historyPoints, scale));
-      historyMarkers.addAll(_forecastMarkers(latest, color, scale));
-    }
-
-    if (windPolygons.isEmpty &&
-        polylines.isEmpty &&
-        historyMarkers.isEmpty &&
-        visibleTyphoons.isEmpty) {
-      return const SizedBox.shrink();
-    }
-
-    return RepaintBoundary(
-      child: Stack(
-        children: [
-          if (windPolygons.isNotEmpty) PolygonLayer(polygons: windPolygons),
-          if (polylines.isNotEmpty) PolylineLayer(polylines: polylines),
-          if (historyMarkers.isNotEmpty) MarkerLayer(markers: historyMarkers),
-          if (visibleTyphoons.isNotEmpty)
-            Positioned.fill(
-              child: IgnorePointer(
-                child: CustomPaint(
-                  painter: _TyphoonAnnotationPainter(
-                    typhoons: visibleTyphoons,
-                    camera: camera,
-                  ),
-                ),
-              ),
-            ),
-        ],
-      ),
-    );
-  }
+  State<TyphoonLayer> createState() => _TyphoonLayerState();
 
   static double _scaleForZoom(double zoom) {
     if (zoom <= 3.2) return 0.50;
@@ -416,7 +363,11 @@ class _TyphoonAnnotationPainter extends CustomPainter {
   _TyphoonAnnotationPainter({required this.typhoons, required this.camera});
 
   @override
-  void paint(Canvas canvas, Size size) {
+  void paint(Canvas canvas, Size size) => _walk(canvas, size, null);
+
+  // The same layout decides GPU and CPU placement, including visibility,
+  // multi-storm collisions, screen-edge clamps, label text and measurements.
+  void _walk(Canvas? canvas, Size size, _TyphoonNativeFrame? frame) {
     final origin = camera.pixelOrigin;
     final visible = Offset.zero & size;
     final occupiedLabels = <Rect>[];
@@ -446,12 +397,16 @@ class _TyphoonAnnotationPainter extends CustomPainter {
     }
 
     for (final annotation in annotations) {
-      _drawCenter(
-        canvas,
-        annotation.center,
-        annotation.latLng,
-        _colorForTyphoon(annotation.point),
-      );
+      final color = _colorForTyphoon(annotation.point);
+      if (frame != null) {
+        final radius = _kmToPixels(
+          annotation.latLng,
+          12,
+        ).clamp(3.5, 10.0).toDouble();
+        frame.addEye(annotation.latLng, color, radius);
+      } else {
+        _drawCenter(canvas!, annotation.center, annotation.latLng, color);
+      }
     }
 
     for (final annotation in annotations) {
@@ -466,6 +421,7 @@ class _TyphoonAnnotationPainter extends CustomPainter {
         size,
         occupiedLabels,
         preferLeft,
+        frame,
       );
       occupiedLabels.add(labelRect.inflate(4));
     }
@@ -492,7 +448,7 @@ class _TyphoonAnnotationPainter extends CustomPainter {
   }
 
   Rect _drawLabel(
-    Canvas canvas,
+    Canvas? canvas,
     Offset center,
     LatLng latLng,
     TyphoonData typhoon,
@@ -501,6 +457,7 @@ class _TyphoonAnnotationPainter extends CustomPainter {
     Size size,
     List<Rect> occupiedLabels,
     bool preferredLeft,
+    _TyphoonNativeFrame? frame,
   ) {
     final text = _labelText(typhoon, point);
     final pxPerKm = _pixelsPerKm(latLng);
@@ -564,7 +521,23 @@ class _TyphoonAnnotationPainter extends CustomPainter {
       }
     }
 
-    canvas.drawLine(
+    if (frame != null) {
+      frame.addAnnotation(
+        latLng,
+        text,
+        fontSize,
+        width,
+        best,
+        center,
+        labelScale,
+        index,
+        camera,
+      );
+      measurePainter.dispose();
+      return best.rect;
+    }
+
+    canvas!.drawLine(
       center,
       best.anchor,
       Paint()
@@ -911,4 +884,355 @@ int _powerFromStrong(String strong) {
   if (text.contains('\u5f3a\u70ed\u5e26\u98ce\u66b4')) return 10;
   if (text.contains('\u70ed\u5e26\u98ce\u66b4')) return 8;
   return 0;
+}
+
+class _TyphoonLayerState extends State<TyphoonLayer> {
+  static int _nextGpuGroupSeq = 0;
+
+  late final String _gpuGroupId = 'typhoon_${++_nextGpuGroupSeq}';
+  VectorBasemapGpuOverlayController? _activeGpuController;
+  String? _gpuUploadedSignature;
+  bool _gpuCommitted = false;
+  int _gpuSyncGeneration = 0;
+
+  @override
+  void dispose() {
+    _gpuSyncGeneration++;
+    final controller = _activeGpuController;
+    _activeGpuController = null;
+    if (controller != null && !controller.isDisposed) {
+      unawaited(controller.removeGroup(_gpuGroupId));
+    }
+    super.dispose();
+  }
+
+  void _syncGpuGeometry(
+    BuildContext context,
+    List<Polygon> windPolygons,
+    List<Polyline> polylines,
+    String signature,
+  ) {
+    final gpuScope = VectorBasemapGpuOverlayScope.maybeOf(context);
+    final controller =
+        gpuScope != null &&
+            gpuScope.allowTyphoon &&
+            !gpuScope.controller.isDisposed
+        ? gpuScope.controller
+        : null;
+
+    if (!identical(controller, _activeGpuController)) {
+      final previous = _activeGpuController;
+      _activeGpuController = controller;
+      _gpuUploadedSignature = null;
+      _gpuCommitted = false;
+      _gpuSyncGeneration++;
+      if (previous != null && !previous.isDisposed) {
+        unawaited(previous.removeGroup(_gpuGroupId));
+      }
+    }
+
+    if (controller == null) return;
+
+    if (windPolygons.isEmpty && polylines.isEmpty) {
+      if (_gpuCommitted || _gpuUploadedSignature != null) {
+        _gpuUploadedSignature = null;
+        _gpuCommitted = false;
+        _gpuSyncGeneration++;
+        unawaited(controller.removeGroup(_gpuGroupId));
+      }
+      return;
+    }
+
+    if (_gpuUploadedSignature == signature) return;
+    _gpuUploadedSignature = signature;
+    final generation = ++_gpuSyncGeneration;
+    final features = <Map<String, Object?>>[];
+
+    for (final polygon in windPolygons) {
+      if (polygon.points.length < 3 || polygon.color == null) continue;
+      final ring = <List<double>>[
+        for (final p in polygon.points)
+          if (p.latitude.isFinite && p.longitude.isFinite)
+            [p.longitude, p.latitude],
+      ];
+      if (ring.length < 3) continue;
+      if (ring.first[0] != ring.last[0] || ring.first[1] != ring.last[1]) {
+        ring.add([ring.first[0], ring.first[1]]);
+      }
+      features.add({
+        'type': 'Feature',
+        'geometry': {
+          'type': 'Polygon',
+          'coordinates': [ring],
+        },
+        'properties': {
+          'k': 'poly',
+          'fc': VectorBasemapGpuOverlayController.rgbHex(polygon.color!),
+          'fo': polygon.color!.a.clamp(0.0, 1.0),
+          'bc': VectorBasemapGpuOverlayController.rgbHex(polygon.borderColor),
+          'bo': polygon.borderColor.a.clamp(0.0, 1.0),
+          'bw': polygon.borderStrokeWidth,
+        },
+      });
+    }
+
+    for (final line in polylines) {
+      if (line.points.length < 2) continue;
+      final coords = <List<double>>[
+        for (final p in line.points)
+          if (p.latitude.isFinite && p.longitude.isFinite)
+            [p.longitude, p.latitude],
+      ];
+      if (coords.length < 2) continue;
+      final isDashed = line.pattern != const StrokePattern.solid();
+      if (line.borderStrokeWidth > 0 && line.borderColor.a > 0) {
+        features.add({
+          'type': 'Feature',
+          'geometry': {'type': 'LineString', 'coordinates': coords},
+          'properties': {
+            'k': isDashed ? 'dashed_bg' : 'solid_bg',
+            'c': VectorBasemapGpuOverlayController.rgbHex(line.borderColor),
+            'o': line.borderColor.a.clamp(0.0, 1.0),
+            'w': line.strokeWidth + line.borderStrokeWidth * 2.0,
+          },
+        });
+      }
+      features.add({
+        'type': 'Feature',
+        'geometry': {'type': 'LineString', 'coordinates': coords},
+        'properties': {
+          'k': isDashed ? 'dashed' : 'solid',
+          'c': VectorBasemapGpuOverlayController.rgbHex(line.color),
+          'o': line.color.a.clamp(0.0, 1.0),
+          'w': line.strokeWidth,
+        },
+      });
+    }
+
+    unawaited(
+      controller
+          .upsertGeoJsonGroup(
+            groupId: _gpuGroupId,
+            slot: VectorBasemapGpuLayerSlot.typhoon,
+            data: ml.GeoJsonData.json({
+              'type': 'FeatureCollection',
+              'features': features,
+            }),
+            buildLayers: (sourceId) => [
+              ml.FillStyleLayer(
+                id: 'rq_lyr_${_gpuGroupId}_fill',
+                sourceId: sourceId,
+                filter: const ml.Expression<bool>.raw([
+                  '==',
+                  ['get', 'k'],
+                  'poly',
+                ]),
+                color: const ml.Expression<Color>.raw(['get', 'fc']),
+                opacity: const ml.Expression<num>.raw(['get', 'fo']),
+              ),
+              ml.LineStyleLayer(
+                id: 'rq_lyr_${_gpuGroupId}_poly_line',
+                sourceId: sourceId,
+                filter: const ml.Expression<bool>.raw([
+                  '==',
+                  ['get', 'k'],
+                  'poly',
+                ]),
+                color: const ml.Expression<Color>.raw(['get', 'bc']),
+                opacity: const ml.Expression<num>.raw(['get', 'bo']),
+                width: const ml.Expression<num>.raw(['get', 'bw']),
+              ),
+              ml.LineStyleLayer(
+                id: 'rq_lyr_${_gpuGroupId}_solid_bg',
+                sourceId: sourceId,
+                filter: const ml.Expression<bool>.raw([
+                  '==',
+                  ['get', 'k'],
+                  'solid_bg',
+                ]),
+                color: const ml.Expression<Color>.raw(['get', 'c']),
+                opacity: const ml.Expression<num>.raw(['get', 'o']),
+                width: const ml.Expression<num>.raw(['get', 'w']),
+                cap: const ml.Literal(ml.LineCap.round),
+                join: const ml.Literal(ml.LineJoin.round),
+              ),
+              ml.LineStyleLayer(
+                id: 'rq_lyr_${_gpuGroupId}_solid',
+                sourceId: sourceId,
+                filter: const ml.Expression<bool>.raw([
+                  '==',
+                  ['get', 'k'],
+                  'solid',
+                ]),
+                color: const ml.Expression<Color>.raw(['get', 'c']),
+                opacity: const ml.Expression<num>.raw(['get', 'o']),
+                width: const ml.Expression<num>.raw(['get', 'w']),
+                cap: const ml.Literal(ml.LineCap.round),
+                join: const ml.Literal(ml.LineJoin.round),
+              ),
+              ml.LineStyleLayer(
+                id: 'rq_lyr_${_gpuGroupId}_dashed_bg',
+                sourceId: sourceId,
+                filter: const ml.Expression<bool>.raw([
+                  '==',
+                  ['get', 'k'],
+                  'dashed_bg',
+                ]),
+                color: const ml.Expression<Color>.raw(['get', 'c']),
+                opacity: const ml.Expression<num>.raw(['get', 'o']),
+                width: const ml.Expression<num>.raw(['get', 'w']),
+                dasharray: const ml.Literal([6, 4]),
+              ),
+              ml.LineStyleLayer(
+                id: 'rq_lyr_${_gpuGroupId}_dashed',
+                sourceId: sourceId,
+                filter: const ml.Expression<bool>.raw([
+                  '==',
+                  ['get', 'k'],
+                  'dashed',
+                ]),
+                color: const ml.Expression<Color>.raw(['get', 'c']),
+                opacity: const ml.Expression<num>.raw(['get', 'o']),
+                width: const ml.Expression<num>.raw(['get', 'w']),
+                dasharray: const ml.Literal([6, 4]),
+              ),
+            ],
+          )
+          .then((ok) {
+            if (!mounted ||
+                generation != _gpuSyncGeneration ||
+                !identical(controller, _activeGpuController)) {
+              return;
+            }
+            _gpuCommitted = ok; // Bookkeeping only; never switches the painter.
+            if (!ok) {
+              _gpuUploadedSignature = null;
+              debugPrint('Typhoon native geometry rejected ($_gpuGroupId)');
+            }
+          }),
+    );
+  }
+
+  List<TyphoonData>? _lastModels;
+  double? _lastScale;
+  int _dataRevision = 0;
+  late List<Polygon> _wind;
+  late List<Polyline> _lines;
+  late List<Marker> _markers;
+  late List<TyphoonData> _visible;
+
+  void _prepareScene(double scale) {
+    final changed = !listEquals(_lastModels, widget.typhoons);
+    if (!changed && _lastScale == scale) return;
+    if (changed) {
+      _dataRevision++;
+      _lastModels = List.of(widget.typhoons);
+    }
+    _lastScale = scale;
+    final windPolygons = <Polygon>[];
+    final polylines = <Polyline>[];
+    final historyMarkers = <Marker>[];
+    final visibleTyphoons = <TyphoonData>[];
+
+    TyphoonLayer._addWarningLines(polylines);
+    historyMarkers.addAll(TyphoonLayer._warningLineLabels(scale));
+
+    for (final typhoon in widget.typhoons) {
+      if (!typhoon.isActive) continue;
+      final latest = typhoon.latestPoint;
+      if (latest == null || !latest.hasLocation) continue;
+      visibleTyphoons.add(typhoon);
+      final historyPoints = typhoon.points
+          .where((point) => point.hasLocation)
+          .toList();
+      final color = _colorForTyphoon(latest);
+      TyphoonLayer._addHistoryPolylines(polylines, historyPoints);
+
+      TyphoonLayer._addWindFieldPolygon(
+        windPolygons,
+        latest,
+        latest.radius7,
+        _wind7Color,
+      );
+      TyphoonLayer._addWindFieldPolygon(
+        windPolygons,
+        latest,
+        latest.radius10,
+        _wind10Color,
+      );
+      TyphoonLayer._addWindFieldPolygon(
+        windPolygons,
+        latest,
+        latest.radius12,
+        _wind12Color,
+      );
+      TyphoonLayer._addForecastPolyline(polylines, latest, color);
+      historyMarkers.addAll(TyphoonLayer._historyMarkers(historyPoints, scale));
+      historyMarkers.addAll(
+        TyphoonLayer._forecastMarkers(latest, color, scale),
+      );
+    }
+
+    _wind = windPolygons;
+    _lines = polylines;
+    _markers = historyMarkers;
+    _visible = visibleTyphoons;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final camera = MapCamera.of(context);
+    _prepareScene(TyphoonLayer._scaleForZoom(camera.zoom));
+    final windPolygons = _wind,
+        polylines = _lines,
+        historyMarkers = _markers,
+        visibleTyphoons = _visible;
+    _syncGpuGeometry(context, windPolygons, polylines, '$_dataRevision');
+
+    if (windPolygons.isEmpty &&
+        polylines.isEmpty &&
+        historyMarkers.isEmpty &&
+        visibleTyphoons.isEmpty) {
+      return const SizedBox.shrink();
+    }
+
+    final gpuVectorActive = VectorBasemapGpuOverlayScope.useNativeLayersOf(
+      context,
+    );
+    if (gpuVectorActive) {
+      final controller = _activeGpuController;
+      if (controller == null || controller.isDisposed) {
+        return const SizedBox.shrink();
+      }
+      return _NativeTyphoonAnnotations(
+        key: ObjectKey(controller),
+        controller: controller,
+        groupId: '${_gpuGroupId}_annotations',
+        markers: historyMarkers,
+        active: visibleTyphoons,
+        camera: camera,
+      );
+    }
+
+    return RepaintBoundary(
+      child: Stack(
+        children: [
+          if (windPolygons.isNotEmpty) PolygonLayer(polygons: windPolygons),
+          if (polylines.isNotEmpty) PolylineLayer(polylines: polylines),
+          if (historyMarkers.isNotEmpty) MarkerLayer(markers: historyMarkers),
+          if (visibleTyphoons.isNotEmpty)
+            Positioned.fill(
+              child: IgnorePointer(
+                child: CustomPaint(
+                  painter: _TyphoonAnnotationPainter(
+                    typhoons: visibleTyphoons,
+                    camera: camera,
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 }

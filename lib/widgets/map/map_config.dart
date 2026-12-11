@@ -30,6 +30,17 @@ class MapConfig {
     'tencentWmts',
     'tencentStaticMap',
     'tencentJsMap',
+    'petalLight',
+    'petalDark',
+    'arcgisSatellite',
+    'arcgisTopo',
+    'arcgisHillshade',
+    'demElevation',
+  };
+  static const Set<String> _removedOverlayKeys = {
+    'cloudLayer',
+    'rainLayer',
+    'cnContour',
   };
   static const String _mapboxDefaultUsername = 'mapbox';
   static const String _mapboxDefaultStyleId = 'dark-v11';
@@ -74,61 +85,12 @@ class MapConfig {
   }
 
   static String get mapboxEewceDark {
-    if (!hasMapboxAccessToken) return petalDark;
+    if (!hasMapboxAccessToken) return '';
     final token = Uri.encodeQueryComponent(_mapboxAccessToken);
     return 'https://api.mapbox.com/styles/v1/'
         '$_mapboxUsername/$_mapboxStyleId/tiles/512/{z}/{x}/{y}'
         '?access_token=$token';
   }
-
-  /// FanStudio瓦片服务基础URL
-  static const String _fanBase = 'https://tilemap.fanstudio.tech';
-  static const String _fanCacheRevision = '20260822-zxy';
-
-  /// Petal深色主题瓦片
-  /// 适合夜间模式和地震数据可视化
-  static const String petalDark =
-      '$_fanBase/petaldark/{z}/{x}/{y}?v=$_fanCacheRevision';
-
-  /// Petal浅色主题瓦片
-  /// 适合日间模式，提供清晰的地图底图
-  static const String petalLight =
-      '$_fanBase/petallight/{z}/{x}/{y}?v=$_fanCacheRevision';
-
-  /// ArcGIS卫星影像瓦片
-  /// 提供高分辨率卫星图像
-  static const String arcgisSatellite =
-      '$_fanBase/arcwi/{z}/{x}/{y}?v=$_fanCacheRevision';
-
-  /// ArcGIS地形图瓦片
-  /// 提供详细的地形和地貌信息
-  static const String arcgisTopo =
-      '$_fanBase/arcwob/{z}/{x}/{y}?v=$_fanCacheRevision';
-
-  /// ArcGIS山体阴影瓦片
-  /// 增强地形立体感
-  static const String arcgisHillshade =
-      '$_fanBase/arcwh/{z}/{x}/{y}?v=$_fanCacheRevision';
-
-  /// DEM高程数据
-  /// 提供数字高程模型地形数据
-  static const String demElevation =
-      '$_fanBase/dem/{z}/{x}/{y}?v=$_fanCacheRevision';
-
-  /// 实况云图层
-  /// 实时卫星云图叠加层
-  static const String cloudLayer =
-      '$_fanBase/cloud/{z}/{x}/{y}?v=$_fanCacheRevision';
-
-  /// 实况降水图层
-  /// 实时降水雷达叠加层
-  static const String rainLayer =
-      '$_fanBase/rain/{z}/{x}/{y}?v=$_fanCacheRevision';
-
-  /// 中国境内等高线
-  /// 中国区域等高线地形图
-  static const String cnContour =
-      '$_fanBase/cncl/{z}/{x}/{y}?v=$_fanCacheRevision';
 
   static const String _jianBase = 'https://tilemap.sismotide.top';
   static const String jianSatellite = '$_jianBase/arcwi/{z}/{x}/{y}';
@@ -139,9 +101,8 @@ class MapConfig {
   static const String jianRelief = '$_jianBase/arcshade/{z}/{x}/{y}';
   static const String jianTransportation = '$_jianBase/arctrans/{z}/{x}/{y}';
 
-  /// 当前使用的瓦片URL
-  /// 默认使用Petal浅色主题
-  static String currentTileUrl = petalLight;
+  /// 当前使用的瓦片URL（默认本地矢量底图无需外网瓦片 URL）
+  static String currentTileUrl = '';
 
   /// CartoDB深色主题瓦片
   /// 开源地图服务，适合数据可视化
@@ -156,11 +117,6 @@ class MapConfig {
   /// 所有可用瓦片选项 (显示名 → URL键名)
   static Map<String, String> get baseTileOptions => {
     '矢量地图': vectorBasemapKey,
-    'Petal 浅色': 'petalLight',
-    'Petal 深色': 'petalDark',
-    'ArcGIS 卫星': 'arcgisSatellite',
-    'ArcGIS 地形': 'arcgisTopo',
-    'ArcGIS 山体阴影': 'arcgisHillshade',
     'Jian 卫星影像': 'jianSatellite',
     'Jian 卫星影像 + 路网': jianSatelliteRoadsKey,
     'Jian 海洋底图': 'jianOcean',
@@ -168,20 +124,20 @@ class MapConfig {
     'Jian 地形底图': 'jianTerrain',
     'Jian 自然地形': 'jianPhysical',
     'Jian 彩色晕渲': 'jianRelief',
-    'DEM 高程数据': 'demElevation',
     'Mapbox Dark': mapboxEewceDarkKey,
   };
 
   /// 可选叠加图层 (显示名 -> 图层键名)
   static Map<String, String> get overlayOptions => {
-    '实况云图': 'cloudLayer',
     'GFS 风场': 'windLayer',
-    '实况降水': 'rainLayer',
-    '中国等高线': 'cnContour',
   };
 
   static bool isBaseTileKey(String key) {
     return baseTileOptions.containsValue(key);
+  }
+
+  static bool isRemovedOverlayKey(String key) {
+    return _removedOverlayKeys.contains(key);
   }
 
   static bool isJianTileKey(String key) => _jianBaseTileKeys.contains(key);
@@ -199,11 +155,11 @@ class MapConfig {
   static const int jianTransportationMaxNativeZoom = 13;
 
   static String normalizeBaseTileKey(String key) {
-    if (_removedBaseTileKeys.contains(key)) return 'petalLight';
+    if (_removedBaseTileKeys.contains(key)) return vectorBasemapKey;
     // Hidden-but-still-supported legacy keys (not exposed in UI).
     // Keep them working if user already persisted them locally.
     if (key == 'cartoDark' || key == 'osmTileUrl') return key;
-    return isBaseTileKey(key) ? key : 'petalLight';
+    return isBaseTileKey(key) ? key : vectorBasemapKey;
   }
 
   /// 根据键名获取瓦片URL
@@ -211,16 +167,6 @@ class MapConfig {
     switch (key) {
       case vectorBasemapKey:
         return '';
-      case 'petalDark':
-        return petalDark;
-      case 'petalLight':
-        return petalLight;
-      case 'arcgisSatellite':
-        return arcgisSatellite;
-      case 'arcgisTopo':
-        return arcgisTopo;
-      case 'arcgisHillshade':
-        return arcgisHillshade;
       case 'jianSatellite':
       case jianSatelliteRoadsKey:
         return jianSatellite;
@@ -234,16 +180,8 @@ class MapConfig {
         return jianPhysical;
       case 'jianRelief':
         return jianRelief;
-      case 'demElevation':
-        return demElevation;
-      case 'cloudLayer':
-        return cloudLayer;
-      case 'rainLayer':
-        return rainLayer;
       case 'windLayer':
         return '';
-      case 'cnContour':
-        return cnContour;
       case 'cartoDark':
         return cartoDark;
       case mapboxEewceDarkKey:
@@ -251,7 +189,7 @@ class MapConfig {
       case 'osmTileUrl':
         return osmTileUrl;
       default:
-        return petalLight;
+        return '';
     }
   }
 

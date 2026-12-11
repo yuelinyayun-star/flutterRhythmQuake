@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../../hosted_catalogue_trace.dart';
 import '../api_json_decoder.dart';
 import 'dart:convert';
 import 'dart:math' show min;
@@ -42,6 +43,9 @@ class CwaEqlistService {
   static final CwaEqlistService _instance = CwaEqlistService._internal();
   factory CwaEqlistService() => _instance;
   CwaEqlistService._internal();
+
+  /// Independent instance per hosted configuration (including in-flight HTTP).
+  CwaEqlistService.hosted();
   @visibleForTesting
   CwaEqlistService.forTesting(http.Client client) : _client = client;
 
@@ -107,7 +111,10 @@ class CwaEqlistService {
         return;
       }
 
-      final data = decodeApiJsonBytes(resp.bodyBytes);
+      final data = measureCatalogueParse(
+        'cwa.decode',
+        () => decodeApiJsonBytes(resp.bodyBytes),
+      );
       if (data is! List) {
         // Preserve the diagnostic excerpt, only decode text on an invalid shape.
         final raw = utf8.decode(resp.bodyBytes);
@@ -122,13 +129,14 @@ class CwaEqlistService {
           ? Map<String, dynamic>.from(data.first as Map)
           : null;
 
-      _latestList.clear();
-      for (final entry in data) {
-        if (entry is! Map) continue;
-        final parsed = _parseCwaItem(Map<String, dynamic>.from(entry));
-        if (parsed != null) _latestList.add(parsed);
-      }
-
+      measureCatalogueParse('cwa.models', () {
+        _latestList.clear();
+        for (final entry in data) {
+          if (entry is! Map) continue;
+          final parsed = _parseCwaItem(Map<String, dynamic>.from(entry));
+          if (parsed != null) _latestList.add(parsed);
+        }
+      });
       onListUpdated?.call(_latestList);
       onStatusChanged?.call(true);
       if (currentPayload != null) {
@@ -234,7 +242,10 @@ class CwaEqlistService {
         const Duration(seconds: 6),
       );
       if (resp.statusCode != 200) return null;
-      final decoded = decodeApiJsonBytes(resp.bodyBytes);
+      final decoded = measureCatalogueParse(
+        'cwa.detail',
+        () => decodeApiJsonBytes(resp.bodyBytes),
+      );
       if (decoded is! Map) return null;
       final detail = Map<String, dynamic>.from(decoded);
       return CwaReportIntensities.countyRanks(detail).isEmpty ? null : detail;

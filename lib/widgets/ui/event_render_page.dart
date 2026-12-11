@@ -364,9 +364,14 @@ class _EventRenderPageState extends State<EventRenderPage> {
                 raw.longitude,
               ) ||
           !_hasUsableEpicenter) {
-        return raw;
+        return _activeEvent.hasKmaDisplayLocation
+            ? raw.copyWith(location: _activeEvent.displayHypocenter)
+            : raw;
       }
       return raw.copyWith(
+        location: _activeEvent.hasKmaDisplayLocation
+            ? _activeEvent.displayHypocenter
+            : raw.location,
         latitude: _activeEvent.lat,
         longitude: _activeEvent.lng,
       );
@@ -383,7 +388,7 @@ class _EventRenderPageState extends State<EventRenderPage> {
     return QuakeMessage(
       source: source,
       eventId: _activeEvent.eventId,
-      location: _activeEvent.hypocenter,
+      location: _activeEvent.displayHypocenter,
       magnitude: _activeEvent.magnitude,
       latitude: _activeEvent.lat ?? double.nan,
       longitude: _activeEvent.lng ?? double.nan,
@@ -1019,7 +1024,7 @@ class _EventRenderPageState extends State<EventRenderPage> {
       ),
       children: [
         if (_tileKey == MapConfig.vectorBasemapKey)
-          const VectorBasemapLayer()
+          const VectorBasemapLayer(preferCpuCanvas: true)
         else
           TileLayer(
             key: ValueKey('$_tileKey-$_tileGeneration'),

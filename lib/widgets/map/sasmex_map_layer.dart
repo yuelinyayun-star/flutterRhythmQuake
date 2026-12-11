@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 
 import '../../core/event_animation_clock.dart';
+import 'cut17_product_geojson_group.dart';
+import 'vector_basemap_gpu_overlays.dart';
 import '../../models/sasmex_map_geometry.dart';
 import '../../models/unified_quake_data.dart';
 import '../../services/ntp_service.dart';
@@ -67,6 +69,8 @@ class _SasmexMapLayerState extends State<SasmexMapLayer> {
       builder: (context, tick, _) {
         final now = widget.displayClock?.call() ?? NtpService().now;
         final polygons = <Polygon>[];
+        final native = VectorBasemapGpuOverlayScope.useNativeLayersOf(context);
+        final selections = <(SasmexStateGeometry, bool)>[];
         for (final event in widget.events) {
           final animation = SasmexMapAnimation.at(event, now);
           if (animation == null) continue;
@@ -78,6 +82,10 @@ class _SasmexMapLayerState extends State<SasmexMapLayer> {
               : const Color(0xFFA16207);
           final state = _catalog?.stateFor(event);
           if (state != null) {
+            if (native) {
+              selections.add((state, animation.severe));
+              continue;
+            }
             for (final rings in state.polygons) {
               polygons.add(
                 Polygon(
@@ -91,6 +99,26 @@ class _SasmexMapLayerState extends State<SasmexMapLayer> {
             }
           }
         }
+        if (native) {
+          if (selections.isEmpty) return const SizedBox.shrink();
+          return ProductGeoJsonGroup(
+            group: 'sasmex',
+            slot: VectorBasemapGpuLayerSlot.sasmex,
+            revision: _SasmexRevision(selections),
+            layers: productPolygonLayers,
+            features: () => [
+              for (final (state, severe) in selections)
+                for (final rings in state.polygons)
+                  productFeature('Polygon', productRings(rings), {
+                    'fc': severe ? '#EF4444' : '#EAB308',
+                    'fo': .3,
+                    'bc': severe ? '#B91C1C' : '#A16207',
+                    'bo': .8,
+                    'bw': 2,
+                  }),
+            ],
+          );
+        }
         if (polygons.isEmpty) return const SizedBox.shrink();
         return IgnorePointer(
           child: PolygonLayer(polygons: polygons, polygonLabels: false),
@@ -98,4 +126,21 @@ class _SasmexMapLayerState extends State<SasmexMapLayer> {
       },
     ),
   );
+}
+
+class _SasmexRevision {
+  const _SasmexRevision(this.states);
+  final List<(SasmexStateGeometry, bool)> states;
+  @override
+  int get hashCode => Object.hashAll(states);
+  @override
+  bool operator ==(Object other) {
+    if (other is! _SasmexRevision || other.states.length != states.length) {
+      return false;
+    }
+    for (var i = 0; i < states.length; i++) {
+      if (states[i] != other.states[i]) return false;
+    }
+    return true;
+  }
 }

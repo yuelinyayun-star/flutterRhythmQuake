@@ -1022,6 +1022,7 @@ impl Identity {
                 "maxIntensity",
                 "className",
                 "warnArea",
+                "reportedMaxIntensityAreas",
                 "isWarn",
                 "isFinal",
                 "isAssumption",

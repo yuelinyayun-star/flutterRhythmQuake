@@ -2,16 +2,26 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
+
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart' show LatLng;
+import 'package:maplibre/maplibre.dart' as ml;
 import 'package:url_launcher/url_launcher.dart';
+
+import '../../core/utils/world_wrap.dart';
+import '../../models/weather_alert_badge_catalog.dart';
 import '../../models/weather_alert_map_item.dart';
 import '../../services/sources/china_weather_alert_map_service.dart';
+import 'vector_basemap_gpu_overlays.dart';
+import 'weather_alert_badge_pictograms.dart';
+import 'weather_alert_badge_title_layout.dart';
 
 /// 全国气象灾害预警地图图层组件
 ///
-/// 严格遵循中国气象局（CMA）与国家标准 GB/T 28564-2012 规范：
+/// 信号识别参考中国天气网编码、GB/T 27962-2011 和已核实地方规范：
 /// 1. 多边形图层：按预警等级绘制半透明色块，选中区域绘制白色轮廓；
 /// 2. 国标四宫格气象徽章：按 LOD 视距过滤算法（省级 Zoom 4~5、市级 Zoom 4~8、县级 Zoom >=6.8）
 ///    在预警中心点精准绘制 40×36 标准四宫格气象徽章（图形符号 + 竖排中文 + 等级字 + 英文全称）；
@@ -36,7 +46,7 @@ class WeatherAlertMapLayer extends StatefulWidget {
   });
 
   @override
-  State<WeatherAlertMapLayer> createState() => _WeatherAlertMapLayerState();
+  WeatherAlertMapLayerState createState() => WeatherAlertMapLayerState();
 
   /// 计算随地图缩放级别动态变化的图标缩放系数（远景 0.85x ~ 近景 1.28x）
   static double getBadgeZoomScale(double zoom) {
@@ -45,7 +55,10 @@ class WeatherAlertMapLayer extends StatefulWidget {
   }
 
   /// 计算当前打开的弹窗卡片在屏幕上的绝对矩形包围盒（显示在预警图标右侧，避免遮挡图标）
-  static Rect? getPopupCardRect(WeatherAlertMapItem? selected, MapCamera camera) {
+  static Rect? getPopupCardRect(
+    WeatherAlertMapItem? selected,
+    MapCamera camera,
+  ) {
     if (selected == null) return null;
     final pt = camera.latLngToScreenOffset(selected.center);
     final zoomScale = getBadgeZoomScale(camera.zoom);
@@ -66,6 +79,7 @@ class WeatherAlertMapLayer extends StatefulWidget {
     MapCamera camera,
     Offset screenOffset, {
     WeatherAlertMapItem? selectedAlert,
+    bool includeBadges = true,
   }) {
     // 0. 防穿透拦截：如果点击落在当前弹窗卡片区域内，绝不触发下层任何多边形或徽章
     if (selectedAlert != null) {
@@ -84,7 +98,8 @@ class WeatherAlertMapLayer extends StatefulWidget {
     double closestDist = double.infinity;
     final badgeHitRadiusPx = 28.0 * zoomScale;
 
-    for (final alert in alerts) {
+    for (final alert
+        in includeBadges ? alerts : const <WeatherAlertMapItem>[]) {
       if (!alert.isIconVisibleAtZoom(zoom)) continue;
       final centerPx = camera.latLngToScreenOffset(alert.center);
       final dx = centerPx.dx - screenOffset.dx;
@@ -99,20 +114,514 @@ class WeatherAlertMapLayer extends StatefulWidget {
 
     // 2. 次优先检测多边形面
     for (final alert in alerts.reversed) {
-      if (alert.containsLocation(tapLatLng)) return alert;
+      if (alert.hasMapWarningLevel && alert.containsLocation(tapLatLng)) {
+        return alert;
+      }
     }
 
     return null;
   }
 }
 
-class _WeatherAlertMapLayerState extends State<WeatherAlertMapLayer> {
+typedef _WeatherAlertPolygonState = ({
+  Color color,
+  bool selected,
+  List<List<LatLng>> rings,
+});
+
+class WeatherAlertMapLayerState extends State<WeatherAlertMapLayer> {
+  static int _nextGpuGroupSeq = 0;
+
   final _polygonImage = _WeatherAlertPolygonImage();
+  late final String _gpuPolyGroupId = 'walert_poly_${++_nextGpuGroupSeq}';
+  late final String _gpuBadgeGroupId = 'walert_bdg_${++_nextGpuGroupSeq}';
+  VectorBasemapGpuOverlayController? _activeGpuController;
+  String? _gpuUploadedBadgeSignature;
+  List<_WeatherAlertPolygonState>? _gpuUploadedPolygons;
+  int _gpuPolygonGeneration = 0;
+  bool _gpuPolyCommitted = false;
+  bool _gpuBadgeCommitted = false;
+  int _gpuSyncGeneration = 0;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncGpuOverlay();
+  }
+
+  @override
+  void didUpdateWidget(covariant WeatherAlertMapLayer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncGpuOverlay();
+  }
 
   @override
   void dispose() {
+    _gpuSyncGeneration++;
+    _gpuPolygonGeneration++;
+    final controller = _activeGpuController;
+    _activeGpuController = null;
+    if (controller != null && !controller.isDisposed) {
+      unawaited(controller.removeGroup(_gpuPolyGroupId));
+      unawaited(controller.removeGroup(_gpuBadgeGroupId));
+    }
     _polygonImage.dispose();
     super.dispose();
+  }
+
+  // Query the actual rendered symbols, not the nearest projected center.
+  // Native query iteration is not guaranteed to be topmost-first.
+  static String? topRenderedBadgeId(
+    Iterable<ml.RenderedFeature> hits,
+    List<String> layers,
+  ) {
+    var layerRank = -1;
+    num sortKey = double.negativeInfinity;
+    String? id;
+    for (final hit in hits) {
+      final rank = layers.indexOf(hit.layerId ?? '');
+      final key = hit.properties['sk'];
+      final reportId = hit.properties['alertId'];
+      if (rank < 0 || key is! num || reportId is! String) continue;
+      if (rank > layerRank || (rank == layerRank && key > sortKey)) {
+        layerRank = rank;
+        sortKey = key;
+        id = reportId;
+      }
+    }
+    return id;
+  }
+
+  List<String> get _badgeLayers => [
+    for (var lod = 0; lod < 3; lod++) 'rq_lyr_${_gpuBadgeGroupId}_lod$lod',
+  ];
+
+  Future<WeatherAlertMapItem?> pick(Offset point, MapCamera camera) async {
+    final nativeOnly = VectorBasemapGpuOverlayScope.useNativeLayersOf(context);
+    final active = _activeGpuController;
+    final useNativeBadges =
+        nativeOnly ||
+        (active != null && !active.isDisposed && _gpuBadgeCommitted);
+    if (!useNativeBadges) {
+      return WeatherAlertMapLayer.hitTest(
+        widget.alerts,
+        camera,
+        point,
+        selectedAlert: widget.selectedAlert,
+      );
+    }
+    final card = WeatherAlertMapLayer.getPopupCardRect(
+      widget.selectedAlert,
+      camera,
+    );
+    if (card != null && card.inflate(8.0).contains(point)) return null;
+    final native = active?.nativeMap;
+    if (native != null && _gpuBadgeCommitted) {
+      final layers = _badgeLayers;
+      final List<ml.RenderedFeature> hits;
+      try {
+        hits = await native.queryRenderedFeatures(
+          ml.QueryGeometry.point(point),
+          layerIds: layers,
+        );
+      } catch (error) {
+        debugPrint('Weather alert rendered badge query failed: $error');
+        // Do not guess the selected report after a native query failure.
+        return null;
+      }
+      if (!mounted || !identical(active, _activeGpuController)) return null;
+      final id = topRenderedBadgeId(hits, layers);
+      if (id != null) {
+        for (final alert in widget.alerts) {
+          if (alert.id == id) return alert;
+        }
+        return null; // The visible report was withdrawn while the query ran.
+      }
+    }
+    return WeatherAlertMapLayer.hitTest(
+      widget.alerts,
+      camera,
+      point,
+      selectedAlert: widget.selectedAlert,
+      includeBadges: false,
+    );
+  }
+
+  static int _lodRankForAlert(WeatherAlertMapItem alert) {
+    final aid = alert.aid;
+    if (aid.startsWith('10101') ||
+        aid.startsWith('10102') ||
+        aid.startsWith('10103') ||
+        aid.startsWith('10104') ||
+        aid.length <= 5) {
+      return 0;
+    }
+    if (aid.length <= 7) return 1;
+    return 2;
+  }
+
+  // Badge metadata can stay unchanged while the provider revises a boundary.
+  // Compare ordered coordinates exactly; a geometry-only update must not
+  // republish the badge source or change the style/layer order.
+  void _syncGpuPolygons(
+    VectorBasemapGpuOverlayController controller,
+    List<WeatherAlertMapItem> alerts,
+    String selectedId,
+  ) {
+    final next = <_WeatherAlertPolygonState>[
+      for (final alert in alerts)
+        if (alert.hasMapWarningLevel && alert.polygons.isNotEmpty)
+          (
+            color: alert.levelColor,
+            selected: alert.id == selectedId,
+            rings: alert.polygons,
+          ),
+    ];
+    final previous = _gpuUploadedPolygons;
+    if (previous != null && previous.length == next.length) {
+      var same = true;
+      for (var i = 0; i < next.length && same; i++) {
+        final a = previous[i], b = next[i];
+        same =
+            a.color == b.color &&
+            a.selected == b.selected &&
+            a.rings.length == b.rings.length;
+        for (var j = 0; j < a.rings.length && same; j++) {
+          same = listEquals(a.rings[j], b.rings[j]);
+        }
+      }
+      if (same) return;
+    }
+    // Detach the last submitted snapshot from any mutable input lists.
+    _gpuUploadedPolygons = [
+      for (final entry in next)
+        (
+          color: entry.color,
+          selected: entry.selected,
+          rings: [for (final ring in entry.rings) List<LatLng>.of(ring)],
+        ),
+    ];
+    final generation = ++_gpuPolygonGeneration;
+    final polyFeatures = <Map<String, Object?>>[];
+    for (final entry in next) {
+      final hex = VectorBasemapGpuOverlayController.rgbHex(entry.color);
+      for (final points in entry.rings) {
+        if (points.length < 3) continue;
+        final ring = <List<double>>[
+          for (final p in points)
+            if (p.latitude.isFinite && p.longitude.isFinite)
+              [p.longitude, p.latitude],
+        ];
+        if (ring.length < 3) continue;
+        if (ring.first[0] != ring.last[0] || ring.first[1] != ring.last[1]) {
+          ring.add([ring.first[0], ring.first[1]]);
+        }
+        polyFeatures.add({
+          'type': 'Feature',
+          'geometry': {
+            'type': 'Polygon',
+            'coordinates': [ring],
+          },
+          'properties': {
+            'c': hex,
+            'o': entry.selected ? 0.45 : 0.38,
+            'sel': entry.selected ? 1 : 0,
+          },
+        });
+      }
+    }
+
+    unawaited(
+      controller
+          .upsertGeoJsonGroup(
+            groupId: _gpuPolyGroupId,
+            slot: VectorBasemapGpuLayerSlot.weatherAlerts,
+            data: ml.GeoJsonData.json({
+              'type': 'FeatureCollection',
+              'features': polyFeatures,
+            }),
+            buildLayers: (sourceId) => [
+              ml.FillStyleLayer(
+                id: 'rq_lyr_${_gpuPolyGroupId}_fill',
+                sourceId: sourceId,
+                color: const ml.Expression<Color>.raw(['get', 'c']),
+                opacity: const ml.Expression<num>.raw(['get', 'o']),
+              ),
+              ml.LineStyleLayer(
+                id: 'rq_lyr_${_gpuPolyGroupId}_sel',
+                sourceId: sourceId,
+                filter: const ml.Expression<bool>.raw([
+                  '==',
+                  ['get', 'sel'],
+                  1,
+                ]),
+                color: const ml.Literal(Colors.white),
+                width: const ml.Literal(2.5),
+              ),
+            ],
+          )
+          .then((ok) {
+            if (!mounted ||
+                generation != _gpuPolygonGeneration ||
+                !identical(controller, _activeGpuController)) {
+              return;
+            }
+            if (!ok) _gpuUploadedPolygons = null;
+            if (ok != _gpuPolyCommitted) {
+              setState(() => _gpuPolyCommitted = ok);
+            }
+          }),
+    );
+  }
+
+  void _syncGpuOverlay() {
+    final gpuScope = VectorBasemapGpuOverlayScope.maybeOf(context);
+    final controller = gpuScope != null && !gpuScope.controller.isDisposed
+        ? gpuScope.controller
+        : null;
+
+    if (!identical(controller, _activeGpuController)) {
+      final previous = _activeGpuController;
+      _activeGpuController = controller;
+      _gpuUploadedBadgeSignature = null;
+      _gpuUploadedPolygons = null;
+      _gpuPolygonGeneration++;
+      _gpuPolyCommitted = false;
+      _gpuBadgeCommitted = false;
+      _gpuSyncGeneration++;
+      if (previous != null && !previous.isDisposed) {
+        unawaited(previous.removeGroup(_gpuPolyGroupId));
+        unawaited(previous.removeGroup(_gpuBadgeGroupId));
+      }
+    }
+
+    if (controller == null) return;
+
+    final alerts = widget.alerts;
+    if (alerts.isEmpty) {
+      if (_gpuPolyCommitted ||
+          _gpuBadgeCommitted ||
+          _gpuUploadedBadgeSignature != null ||
+          _gpuUploadedPolygons != null) {
+        _gpuUploadedBadgeSignature = null;
+        _gpuUploadedPolygons = null;
+        _gpuPolygonGeneration++;
+        _gpuPolyCommitted = false;
+        _gpuBadgeCommitted = false;
+        _gpuSyncGeneration++;
+        unawaited(controller.removeGroup(_gpuPolyGroupId));
+        unawaited(controller.removeGroup(_gpuBadgeGroupId));
+      }
+      return;
+    }
+
+    final selectedId = widget.selectedAlert?.id ?? '';
+    _syncGpuPolygons(controller, alerts, selectedId);
+    // Keep logical marker size; rasterize badge text at least at 2x.
+    final dpr = ((MediaQuery.devicePixelRatioOf(context) * 2).round() / 2)
+        .clamp(2.0, 3.0);
+    final sigBuf = StringBuffer()
+      ..write(alerts.length)
+      ..write('|')
+      ..write(selectedId)
+      ..write('|')
+      ..write(dpr.toStringAsFixed(1));
+    for (final a in alerts) {
+      sigBuf
+        ..write('|')
+        ..write(a.id)
+        ..write(':')
+        ..writeAll([
+          a.aid,
+          a.typeCode,
+          a.levelCode,
+          a.signalType,
+          a.signalLevel,
+          a.center.latitude,
+          a.center.longitude,
+        ], ':');
+    }
+    final sig = sigBuf.toString();
+    if (_gpuUploadedBadgeSignature == sig) return;
+    _gpuUploadedBadgeSignature = sig;
+    final generation = ++_gpuSyncGeneration;
+
+    final badgeFeatures = <Map<String, Object?>>[];
+    final imageBuilders =
+        <
+          String,
+          FutureOr<({ui.Image image, double pixelRatio, bool sdf})> Function()
+        >{};
+
+    for (var i = 0; i < alerts.length; i++) {
+      final alert = alerts[i];
+      final isSelected = alert.id == selectedId;
+      if (alert.badgeSpec == null) continue;
+      final lat = alert.center.latitude;
+      final lon = alert.center.longitude;
+      if (!lat.isFinite || !lon.isFinite) continue;
+      final imgId =
+          'rq_wa_catalog1_${alert.typeCode}_${alert.levelCode}_${Uri.encodeComponent(alert.signalType)}_${Uri.encodeComponent(alert.signalLevel)}_${isSelected ? 1 : 0}@${dpr.toStringAsFixed(1)}';
+      if (!controller.hasRegisteredImage(imgId) &&
+          !imageBuilders.containsKey(imgId)) {
+        final sampleAlert = alert;
+        final sampleSelected = isSelected;
+        imageBuilders[imgId] = () {
+          const size = Size(44.0, 40.0);
+          final pxW = math.max(1, (size.width * dpr).ceil());
+          final pxH = math.max(1, (size.height * dpr).ceil());
+          final recorder = ui.PictureRecorder();
+          final canvas = Canvas(recorder)..scale(dpr, dpr);
+          _WeatherAlertSingleBadgePainter(
+            alert: sampleAlert,
+            scale: 1.0,
+            isSelected: sampleSelected,
+          ).paint(canvas, size);
+          final picture = recorder.endRecording();
+          final image = picture.toImageSync(pxW, pxH);
+          picture.dispose();
+          return (image: image, pixelRatio: dpr, sdf: false);
+        };
+      }
+      badgeFeatures.add({
+        'type': 'Feature',
+        'geometry': {
+          'type': 'Point',
+          'coordinates': [lon, lat],
+        },
+        'properties': {
+          'img': imgId,
+          'alertId': alert.id,
+          'lod': _lodRankForAlert(alert),
+          'sel': isSelected ? 1.15 : 1.0,
+          'sk': isSelected ? 10000.0 + i : i.toDouble(),
+        },
+      });
+    }
+
+    const badgeSizeExpr = ml.Expression<num>.raw([
+      'interpolate',
+      ['linear'],
+      ['zoom'],
+      2.5,
+      [
+        '*',
+        0.85,
+        ['get', 'sel'],
+      ],
+      8.0,
+      [
+        '*',
+        1.28,
+        ['get', 'sel'],
+      ],
+    ]);
+
+    if (badgeFeatures.isEmpty) {
+      if (_gpuBadgeCommitted) setState(() => _gpuBadgeCommitted = false);
+      unawaited(controller.removeGroup(_gpuBadgeGroupId));
+      return;
+    }
+    unawaited(
+      Future<bool>(() async {
+        if (imageBuilders.isNotEmpty) {
+          final ok = await controller.ensureImages(imageBuilders);
+          if (!ok) return false;
+        }
+        // A slower atlas upload must not resurrect a stale or withdrawn alert.
+        if (!mounted ||
+            generation != _gpuSyncGeneration ||
+            !identical(controller, _activeGpuController))
+          return false;
+        return controller.upsertGeoJsonGroup(
+          groupId: _gpuBadgeGroupId,
+          slot: VectorBasemapGpuLayerSlot.weatherAlerts,
+          data: ml.GeoJsonData.json({
+            'type': 'FeatureCollection',
+            'features': badgeFeatures,
+          }),
+          buildLayers: (sourceId) => [
+            ml.SymbolStyleLayer(
+              id: 'rq_lyr_${_gpuBadgeGroupId}_lod0',
+              sourceId: sourceId,
+              filter: const ml.Expression<bool>.raw([
+                '==',
+                ['get', 'lod'],
+                0,
+              ]),
+              iconImage: const ml.Expression<String>.raw(['get', 'img']),
+              iconSize: badgeSizeExpr,
+              sortKey: const ml.Expression<num>.raw(['get', 'sk']),
+              zOrder: const ml.Literal(ml.SymbolZOrder.source),
+              iconAllowOverlap: const ml.Literal(true),
+              iconIgnorePlacement: const ml.Literal(true),
+              iconAnchor: const ml.Literal(ml.IconAnchor.center),
+              iconPitchAlignment: const ml.Literal(
+                ml.IconPitchAlignment.viewport,
+              ),
+              iconRotationAlignment: const ml.Literal(
+                ml.IconRotationAlignment.viewport,
+              ),
+            ),
+            ml.SymbolStyleLayer(
+              id: 'rq_lyr_${_gpuBadgeGroupId}_lod1',
+              sourceId: sourceId,
+              minZoom: 4.0,
+              filter: const ml.Expression<bool>.raw([
+                '==',
+                ['get', 'lod'],
+                1,
+              ]),
+              iconImage: const ml.Expression<String>.raw(['get', 'img']),
+              iconSize: badgeSizeExpr,
+              sortKey: const ml.Expression<num>.raw(['get', 'sk']),
+              zOrder: const ml.Literal(ml.SymbolZOrder.source),
+              iconAllowOverlap: const ml.Literal(true),
+              iconIgnorePlacement: const ml.Literal(true),
+              iconAnchor: const ml.Literal(ml.IconAnchor.center),
+              iconPitchAlignment: const ml.Literal(
+                ml.IconPitchAlignment.viewport,
+              ),
+              iconRotationAlignment: const ml.Literal(
+                ml.IconRotationAlignment.viewport,
+              ),
+            ),
+            ml.SymbolStyleLayer(
+              id: 'rq_lyr_${_gpuBadgeGroupId}_lod2',
+              sourceId: sourceId,
+              minZoom: 5.8,
+              filter: const ml.Expression<bool>.raw([
+                '==',
+                ['get', 'lod'],
+                2,
+              ]),
+              iconImage: const ml.Expression<String>.raw(['get', 'img']),
+              iconSize: badgeSizeExpr,
+              sortKey: const ml.Expression<num>.raw(['get', 'sk']),
+              zOrder: const ml.Literal(ml.SymbolZOrder.source),
+              iconAllowOverlap: const ml.Literal(true),
+              iconIgnorePlacement: const ml.Literal(true),
+              iconAnchor: const ml.Literal(ml.IconAnchor.center),
+              iconPitchAlignment: const ml.Literal(
+                ml.IconPitchAlignment.viewport,
+              ),
+              iconRotationAlignment: const ml.Literal(
+                ml.IconRotationAlignment.viewport,
+              ),
+            ),
+          ],
+        );
+      }).then((ok) {
+        if (!mounted ||
+            generation != _gpuSyncGeneration ||
+            !identical(controller, _activeGpuController)) {
+          return;
+        }
+        if (ok != _gpuBadgeCommitted) {
+          setState(() => _gpuBadgeCommitted = ok);
+        }
+      }),
+    );
   }
 
   @override
@@ -122,66 +631,93 @@ class _WeatherAlertMapLayerState extends State<WeatherAlertMapLayer> {
       _polygonImage.clear();
       return const SizedBox.shrink();
     }
+    final selected = widget.selectedAlert;
+    final gpuActive =
+        _activeGpuController != null && !_activeGpuController!.isDisposed;
+    final nativeOnly = VectorBasemapGpuOverlayScope.useNativeLayersOf(context);
+    final gpuPolys = nativeOnly || (gpuActive && _gpuPolyCommitted);
+    final gpuBadges = nativeOnly || (gpuActive && _gpuBadgeCommitted);
+
+    if (gpuPolys && gpuBadges && !_gpuBadgeCommitted && selected == null) {
+      return const SizedBox.shrink();
+    }
+
     final camera = MapCamera.of(context);
     final zoom = camera.zoom;
 
-    // 筛选当前缩放等级下可见的预警图标（严格遵循 CMA 官方分级 LOD 规则）
-    final visibleAlerts =
-        alerts.where((a) => a.isIconVisibleAtZoom(zoom)).toList();
-    final selected = widget.selectedAlert;
+    final polygonAlerts = alerts.every((a) => a.hasMapWarningLevel)
+        ? alerts
+        : alerts.where((a) => a.hasMapWarningLevel).toList();
+    final visibleAlerts = gpuBadges
+        ? const <WeatherAlertMapItem>[]
+        : alerts.where((a) => a.isIconVisibleAtZoom(zoom)).toList();
 
     return Stack(
       fit: StackFit.expand,
       children: [
-        // 1. 预警多边形区域染色层（纯渲染，无手势，点击由父层 MapOptions.onTap 处理）
-        RepaintBoundary(
-          child: CustomPaint(
-            painter: _WeatherAlertPolygonPainter(
-              alerts: alerts,
-              camera: camera,
-              selectedAlertId: selected?.id,
-              image: _polygonImage,
-              pixelRatio: MediaQuery.devicePixelRatioOf(context),
+        if (!gpuPolys)
+          RepaintBoundary(
+            child: CustomPaint(
+              painter: _WeatherAlertPolygonPainter(
+                alerts: polygonAlerts,
+                camera: camera,
+                selectedAlertId: selected?.id,
+                image: _polygonImage,
+                pixelRatio: MediaQuery.devicePixelRatioOf(context),
+              ),
+              size: Size.infinite,
+              isComplex: true,
+              willChange: false,
             ),
-            size: Size.infinite,
-            isComplex: true,
-            willChange: false,
           ),
-        ),
 
-        // 2. 国标四宫格气象徽章图层（随缩放动态平滑缩放，放大地图时更清晰饱满）
-        () {
-          final zoomScale = WeatherAlertMapLayer.getBadgeZoomScale(zoom);
-          return MarkerLayer(
-            markers: visibleAlerts.map((alert) {
-              final isSelected = alert.id == selected?.id;
-              final selectedScale = isSelected ? 1.15 : 1.0;
-              final totalScale = zoomScale * selectedScale;
-              final markerW = 44.0 * totalScale;
-              final markerH = 40.0 * totalScale;
+        if (!gpuBadges)
+          () {
+            final zoomScale = WeatherAlertMapLayer.getBadgeZoomScale(zoom);
+            return MarkerLayer(
+              markers: visibleAlerts.map((alert) {
+                final isSelected = alert.id == selected?.id;
+                final selectedScale = isSelected ? 1.15 : 1.0;
+                final totalScale = zoomScale * selectedScale;
+                final markerW = 44.0 * totalScale;
+                final markerH = 40.0 * totalScale;
 
-              return Marker(
-                point: alert.center,
-                width: markerW,
-                height: markerH,
-                alignment: Alignment.center,
-                child: MouseRegion(
-                  cursor: SystemMouseCursors.click,
-                  child: CustomPaint(
-                    painter: _WeatherAlertSingleBadgePainter(
-                      alert: alert,
-                      scale: totalScale,
-                      isSelected: isSelected,
+                return Marker(
+                  point: alert.center,
+                  width: markerW,
+                  height: markerH,
+                  alignment: Alignment.center,
+                  child: MouseRegion(
+                    cursor: SystemMouseCursors.click,
+                    child: CustomPaint(
+                      painter: _WeatherAlertSingleBadgePainter(
+                        alert: alert,
+                        scale: totalScale,
+                        isSelected: isSelected,
+                      ),
+                      size: Size.infinite,
                     ),
-                    size: Size.infinite,
                   ),
-                ),
-              );
-            }).toList(),
-          );
-        }(),
+                );
+              }).toList(),
+            );
+          }(),
 
-        // 3. 选中预警弹窗详情卡片（以屏幕像素锚定在预警中心上方，彻底规避 MarkerLayer 缩放形变）
+        if (gpuBadges && _gpuBadgeCommitted)
+          MouseRegion(
+            opaque: false,
+            hitTestBehavior: HitTestBehavior.deferToChild,
+            cursor: SystemMouseCursors.click,
+            child: CustomPaint(
+              painter: _NativeWeatherBadgePointerArea(
+                alerts,
+                camera,
+                selected?.id,
+              ),
+              size: Size.infinite,
+            ),
+          ),
+
         if (selected != null) ...[
           () {
             final cardRect = WeatherAlertMapLayer.getPopupCardRect(
@@ -204,10 +740,47 @@ class _WeatherAlertMapLayerState extends State<WeatherAlertMapLayer> {
       ],
     );
   }
-
 }
 
+// Hit-test only, never draws a second copy of the GPU badge. Keeping the
+// region local to the symbol also leaves the map cursor elsewhere unchanged.
+class _NativeWeatherBadgePointerArea extends CustomPainter {
+  const _NativeWeatherBadgePointerArea(
+    this.alerts,
+    this.camera,
+    this.selectedId,
+  );
 
+  final List<WeatherAlertMapItem> alerts;
+  final MapCamera camera;
+  final String? selectedId;
+
+  @override
+  bool hitTest(Offset point) {
+    final scale = WeatherAlertMapLayer.getBadgeZoomScale(camera.zoom);
+    for (final alert in alerts) {
+      if (!alert.isIconVisibleAtZoom(camera.zoom)) continue;
+      final center = camera.latLngToScreenOffset(
+        WorldWrap.latLngClosestToCamera(alert.center, camera),
+      );
+      final factor = scale * (alert.id == selectedId ? 1.15 : 1);
+      final rect = Rect.fromCenter(
+        center: center,
+        width: 44 * factor,
+        height: 40 * factor,
+      );
+      if (rect.contains(point)) return true;
+    }
+    return false;
+  }
+
+  @override
+  void paint(Canvas canvas, Size size) {}
+
+  @override
+  bool shouldRepaint(covariant _NativeWeatherBadgePointerArea oldDelegate) =>
+      false;
+}
 
 class _WeatherAlertPolygonImage extends ChangeNotifier {
   static const _maxZoomDelta = 0.5;
@@ -223,6 +796,9 @@ class _WeatherAlertPolygonImage extends ChangeNotifier {
   double? _pixelRatio;
   double? _rescaledZoom;
   Timer? _settleTimer;
+  int _asyncGeneration = 0;
+  bool _asyncRendering = false;
+  bool _disposed = false;
 
   bool draw(Canvas canvas, Rect viewport, _WeatherAlertPolygonPainter painter) {
     final camera = painter.camera;
@@ -233,33 +809,64 @@ class _WeatherAlertPolygonImage extends ChangeNotifier {
         identical(_alerts, painter.alerts) &&
         _crs == camera.crs &&
         _pixelRatio == painter.pixelRatio) {
+      final scale = camera.getZoomScale(zoom, anchorZoom);
+      final coverage = Rect.fromPoints(
+        _bounds.topLeft * scale,
+        _bounds.bottomRight * scale,
+      );
+      final fullyCovers =
+          coverage.left <= viewport.left &&
+          coverage.top <= viewport.top &&
+          coverage.right >= viewport.right &&
+          coverage.bottom >= viewport.bottom;
       final canRescale =
           supportsRescale &&
           (anchorZoom - zoom).abs() <= _maxZoomDelta &&
           (_rescaledZoom != zoom || _settleTimer != null);
-      if (anchorZoom == zoom || canRescale) {
-        final scale = camera.getZoomScale(zoom, anchorZoom);
-        final coverage = Rect.fromPoints(
-          _bounds.topLeft * scale,
-          _bounds.bottomRight * scale,
-        );
-        if (coverage.left <= viewport.left &&
-            coverage.top <= viewport.top &&
-            coverage.right >= viewport.right &&
-            coverage.bottom >= viewport.bottom) {
-          if (anchorZoom != zoom) {
-            _settleAt(zoom);
-          } else {
-            _cancelSettle();
-          }
-          _drawImage(canvas, coverage.shift(-viewport.topLeft));
-          return true;
+      if ((anchorZoom == zoom || canRescale) && fullyCovers) {
+        if (anchorZoom != zoom) {
+          _settleAt(zoom);
+        } else {
+          _cancelSettle();
         }
+        _drawImage(canvas, coverage.shift(-viewport.topLeft));
+        return true;
+      }
+
+      // Reuse the existing world-space mask while rasterizing the updated
+      // viewport/zoom asynchronously so fast zoom/pan never stalls on toImageSync.
+      if (supportsRescale && _image != null && coverage.overlaps(viewport)) {
+        _drawImage(canvas, coverage.shift(-viewport.topLeft));
+        _scheduleAsyncRaster(viewport, painter);
+        return true;
       }
     }
 
     clear();
+    final prepared = _recordScene(viewport, painter);
+    if (prepared == null) return false;
+    try {
+      if (prepared.drawn) {
+        _image = prepared.picture.toImageSync(prepared.width, prepared.height);
+      }
+    } finally {
+      prepared.picture.dispose();
+    }
+    _alerts = painter.alerts;
+    _crs = camera.crs;
+    _zoom = zoom;
+    _pixelRatio = painter.pixelRatio;
+    _bounds = prepared.bounds;
+    _drawImage(canvas, prepared.bounds.shift(-viewport.topLeft));
+    return true;
+  }
+
+  ({ui.Picture picture, Rect bounds, int width, int height, bool drawn})?
+  _recordScene(Rect viewport, _WeatherAlertPolygonPainter painter) {
+    final camera = painter.camera;
+    final zoom = camera.zoom;
     final ratio = painter.pixelRatio;
+    final supportsRescale = camera.crs.runtimeType == Epsg3857;
     final expansion = supportsRescale
         ? camera.getZoomScale(zoom, zoom - _maxZoomDelta)
         : 1.0;
@@ -272,10 +879,12 @@ class _WeatherAlertPolygonImage extends ChangeNotifier {
     final top = (padded.top * ratio).floor() / ratio;
     final width = ((padded.right - left) * ratio).ceil();
     final height = ((padded.bottom - top) * ratio).ceil();
-    if (width > _textureLimit ||
+    if (width <= 0 ||
+        height <= 0 ||
+        width > _textureLimit ||
         height > _textureLimit ||
         width * height > _pixelLimit) {
-      return false;
+      return null;
     }
 
     final bounds = Rect.fromLTWH(left, top, width / ratio, height / ratio);
@@ -285,18 +894,57 @@ class _WeatherAlertPolygonImage extends ChangeNotifier {
       ..translate(-left, -top);
     final drawn = painter.drawWorld(scene, bounds);
     final picture = recorder.endRecording();
-    try {
-      if (drawn) _image = picture.toImageSync(width, height);
-    } finally {
-      picture.dispose();
+    return (
+      picture: picture,
+      bounds: bounds,
+      width: width,
+      height: height,
+      drawn: drawn,
+    );
+  }
+
+  void _scheduleAsyncRaster(
+    Rect viewport,
+    _WeatherAlertPolygonPainter painter,
+  ) {
+    if (_asyncRendering || _disposed) return;
+    final prepared = _recordScene(viewport, painter);
+    if (prepared == null) return;
+    if (!prepared.drawn) {
+      prepared.picture.dispose();
+      return;
     }
-    _alerts = painter.alerts;
-    _crs = camera.crs;
-    _zoom = zoom;
-    _pixelRatio = ratio;
-    _bounds = bounds;
-    _drawImage(canvas, bounds.shift(-viewport.topLeft));
-    return true;
+    _asyncRendering = true;
+    final generation = ++_asyncGeneration;
+    final alerts = painter.alerts;
+    final crs = painter.camera.crs;
+    final zoom = painter.camera.zoom;
+    final ratio = painter.pixelRatio;
+    prepared.picture
+        .toImage(prepared.width, prepared.height)
+        .then((newImage) {
+          prepared.picture.dispose();
+          if (_disposed || generation != _asyncGeneration) {
+            newImage.dispose();
+            return;
+          }
+          _asyncRendering = false;
+          _cancelSettle();
+          _image?.dispose();
+          _image = newImage;
+          _alerts = alerts;
+          _crs = crs;
+          _zoom = zoom;
+          _pixelRatio = ratio;
+          _bounds = prepared.bounds;
+          notifyListeners();
+        })
+        .catchError((Object _) {
+          prepared.picture.dispose();
+          if (!_disposed && generation == _asyncGeneration) {
+            _asyncRendering = false;
+          }
+        });
   }
 
   void _drawImage(Canvas canvas, Rect destination) {
@@ -329,6 +977,8 @@ class _WeatherAlertPolygonImage extends ChangeNotifier {
   }
 
   void clear() {
+    _asyncGeneration++;
+    _asyncRendering = false;
     _cancelSettle();
     _image?.dispose();
     _image = null;
@@ -341,6 +991,7 @@ class _WeatherAlertPolygonImage extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     clear();
     super.dispose();
   }
@@ -427,7 +1078,10 @@ class _WeatherAlertPolygonPainter extends CustomPainter {
             points[0] = first.dx;
             points[1] = first.dy;
           }
-          var left = first.dx, right = first.dx, top = first.dy, bottom = first.dy;
+          var left = first.dx,
+              right = first.dx,
+              top = first.dy,
+              bottom = first.dy;
           for (var i = 1; i < polygon.length; i++) {
             final point = camera.projectAtZoom(polygon[i], _projectionZoom);
             if (points != null) {
@@ -533,15 +1187,23 @@ class _WeatherAlertSingleBadgePainter extends CustomPainter {
 
     final levelColor = alert.levelColor;
     final textColor = alert.onLevelTextColor;
-    final frameBorderColor = isSelected ? Colors.white : const Color(0xFF3F444E);
+    final frameBorderColor = isSelected
+        ? Colors.white
+        : const Color(0xFF3F444E);
 
     // 1. 整体投影阴影（选中时高亮光晕）
     final shadowPaint = Paint()
       ..color = isSelected
           ? levelColor.withValues(alpha: 0.8)
           : Colors.black.withValues(alpha: 0.5)
-      ..maskFilter = MaskFilter.blur(BlurStyle.normal, (isSelected ? 6.0 : 2.5) * scale);
-    canvas.drawRRect(rrect.shift(Offset(0, (isSelected ? 0 : 1.2) * scale)), shadowPaint);
+      ..maskFilter = MaskFilter.blur(
+        BlurStyle.normal,
+        (isSelected ? 6.0 : 2.5) * scale,
+      );
+    canvas.drawRRect(
+      rrect.shift(Offset(0, (isSelected ? 0 : 1.2) * scale)),
+      shadowPaint,
+    );
 
     // 2. 切割圆角区域并在内部绘制 4 个象限
     canvas.save();
@@ -552,84 +1214,104 @@ class _WeatherAlertSingleBadgePainter extends CustomPainter {
 
     // 【象限 1：左上 - 图形符号区（浅银灰色背景）】
     final q1Rect = Rect.fromLTRB(rect.left, rect.top, splitX, splitY);
-    final q1Paint = Paint()..color = const Color(0xFFE2E4E8);
+    final q1Background = alert.signalLevel == '白色'
+        ? const Color(0xFF48535F)
+        : const Color(0xFFE2E4E8);
+    final q1Paint = Paint()..color = q1Background;
     canvas.drawRect(q1Rect, q1Paint);
 
     // 绘制灾害几何图形符号
-    _drawHazardSymbol(canvas, q1Rect, alert.signalType, levelColor, scale);
+    final badge = alert.badgeSpec!;
+    _drawHazardSymbol(
+      canvas,
+      q1Rect,
+      badge.kind,
+      levelColor,
+      q1Background,
+      scale,
+    );
 
     // 【象限 2：右上 - 竖排中文名称区（等级色背景）】
     final q2Rect = Rect.fromLTRB(splitX, rect.top, rect.right, splitY);
     final q2Paint = Paint()..color = levelColor;
     canvas.drawRect(q2Rect, q2Paint);
 
-    // 绘制竖排中文（如 大/雾、暴/雨、雷/电）
     final chars = alert.verticalChineseChars;
-    final charCount = chars.length;
-    final charFontSize = (charCount <= 2 ? 8.8 : 7.2) * scale;
-    final charStyle = TextStyle(
+    final chineseStyle = TextStyle(
       color: textColor,
-      fontSize: charFontSize,
       fontWeight: FontWeight.w900,
-      fontFamily: 'MPLUSRounded1c',
-      fontFamilyFallback: const ['Microsoft YaHei', 'PingFang SC', 'sans-serif'],
-      height: 1.05,
+      fontFamily: 'RQWeatherAlertHan',
+      fontFamilyFallback: const [
+        'Noto Sans CJK SC',
+        'Noto Sans SC',
+        'Microsoft YaHei',
+        'PingFang SC',
+        'MPLUSRounded1c',
+      ],
+      height: 1,
     );
-
-    for (var i = 0; i < charCount; i++) {
-      final span = TextSpan(text: chars[i], style: charStyle);
-      final tp = TextPainter(text: span, textDirection: TextDirection.ltr)..layout();
-      final charY = q2Rect.top + (q2Rect.height / (charCount + 1)) * (i + 1) - tp.height / 2;
-      tp.paint(canvas, Offset(q2Rect.center.dx - tp.width / 2, charY));
-      tp.dispose();
+    final sandstorm = badge.kind == WeatherAlertBadgeKind.sandstorm;
+    final q2Text = q2Rect.deflate((sandstorm ? .75 : 1.1) * scale);
+    if (chars.length >= 3 && !q2Text.isEmpty) {
+      _paintBadgeChineseTitle(
+        canvas,
+        q2Text,
+        chars,
+        chineseStyle,
+        scale,
+        wideGlyphs: sandstorm,
+      );
+    } else if (chars.isNotEmpty && !q2Text.isEmpty) {
+      final lineGap = math.min(
+        0.75 * scale,
+        q2Text.height / chars.length * .16,
+      );
+      final glyphFontSize = math.min(
+        8.8 * scale,
+        (q2Text.height - lineGap * (chars.length - 1)) / chars.length,
+      );
+      final glyphs = [
+        for (final c in chars)
+          _badgeTextPainter(c, chineseStyle.copyWith(fontSize: glyphFontSize)),
+      ];
+      _paintBadgeTextLines(canvas, q2Text, glyphs, lineGap: lineGap);
+      for (final glyph in glyphs) {
+        glyph.dispose();
+      }
     }
 
     // 【象限 3：左下 - 单字等级区（等级色背景）】
-    final q3Rect = Rect.fromLTRB(rect.left, splitY, splitX * 0.95 + rect.left * 0.05, rect.bottom);
-    final q3Paint = Paint()..color = levelColor;
-    canvas.drawRect(q3Rect, q3Paint);
-
-    final levelSpan = TextSpan(
-      text: alert.levelSingleChar,
-      style: TextStyle(
-        color: textColor,
-        fontSize: 7.8 * scale,
-        fontWeight: FontWeight.w900,
-        fontFamily: 'MPLUSRounded1c',
-        fontFamilyFallback: const ['Microsoft YaHei', 'PingFang SC', 'sans-serif'],
-      ),
+    final q3Rect = Rect.fromLTRB(
+      rect.left,
+      splitY,
+      splitX * 0.95 + rect.left * 0.05,
+      rect.bottom,
     );
-    final levelTp = TextPainter(text: levelSpan, textDirection: TextDirection.ltr)..layout();
-    levelTp.paint(
-      canvas,
-      Offset(q3Rect.center.dx - levelTp.width / 2, q3Rect.center.dy - levelTp.height / 2),
+    canvas.drawRect(q3Rect, Paint()..color = levelColor);
+    final levelGlyph = _badgeTextPainter(
+      alert.levelSingleChar,
+      chineseStyle.copyWith(fontSize: 7.8 * scale),
     );
-    levelTp.dispose();
+    _paintBadgeTextLines(canvas, q3Rect.deflate(1.1 * scale), [levelGlyph]);
+    levelGlyph.dispose();
 
     // 【象限 4：右下 - 英文全称区（等级色背景）】
     final q4Rect = Rect.fromLTRB(q3Rect.right, splitY, rect.right, rect.bottom);
-    final q4Paint = Paint()..color = levelColor;
-    canvas.drawRect(q4Rect, q4Paint);
-
-    final engText = alert.englishName;
-    final engFontSize = (engText.length > 8 ? 4.6 : 5.4) * scale;
-    final engSpan = TextSpan(
-      text: engText,
-      style: TextStyle(
+    canvas.drawRect(q4Rect, Paint()..color = levelColor);
+    _paintEnglishBadgeText(
+      canvas,
+      q4Rect.deflate(1.0 * scale),
+      alert.englishName,
+      TextStyle(
         color: textColor,
-        fontSize: engFontSize,
+        fontSize: 5.4 * scale,
         fontWeight: FontWeight.w900,
         fontFamily: 'JetBrainsMono',
         fontFamilyFallback: const ['sans-serif'],
-        letterSpacing: -0.2,
+        letterSpacing: -0.15 * scale,
+        height: 1,
       ),
     );
-    final engTp = TextPainter(text: engSpan, textDirection: TextDirection.ltr)..layout();
-    engTp.paint(
-      canvas,
-      Offset(q4Rect.center.dx - engTp.width / 2, q4Rect.center.dy - engTp.height / 2),
-    );
-    engTp.dispose();
 
     // 绘制内部分割线
     final gridLinePaint = Paint()
@@ -637,9 +1319,21 @@ class _WeatherAlertSingleBadgePainter extends CustomPainter {
       ..strokeWidth = (isSelected ? 1.4 : 1.0) * scale
       ..style = PaintingStyle.stroke;
 
-    canvas.drawLine(Offset(splitX, rect.top), Offset(splitX, splitY), gridLinePaint);
-    canvas.drawLine(Offset(rect.left, splitY), Offset(rect.right, splitY), gridLinePaint);
-    canvas.drawLine(Offset(q3Rect.right, splitY), Offset(q3Rect.right, rect.bottom), gridLinePaint);
+    canvas.drawLine(
+      Offset(splitX, rect.top),
+      Offset(splitX, splitY),
+      gridLinePaint,
+    );
+    canvas.drawLine(
+      Offset(rect.left, splitY),
+      Offset(rect.right, splitY),
+      gridLinePaint,
+    );
+    canvas.drawLine(
+      Offset(q3Rect.right, splitY),
+      Offset(q3Rect.right, rect.bottom),
+      gridLinePaint,
+    );
 
     canvas.restore();
 
@@ -651,14 +1345,153 @@ class _WeatherAlertSingleBadgePainter extends CustomPainter {
     canvas.drawRRect(rrect, framePaint);
   }
 
+  static void _paintBadgeChineseTitle(
+    Canvas canvas,
+    Rect box,
+    List<String> glyphs,
+    TextStyle style,
+    double scale, {
+    bool wideGlyphs = false,
+  }) {
+    final cells = layoutWeatherAlertBadgeTitle(
+      glyphs,
+      box,
+      scale,
+      gapRatio: wideGlyphs ? .26 : .55,
+    );
+    if (cells.isEmpty) return;
+    var fontSize = 8.8 * scale;
+    for (final cell in cells) {
+      fontSize = math.min(
+        fontSize,
+        math.min(cell.bounds.width, cell.bounds.height),
+      );
+    }
+    final painters = [
+      for (final cell in cells)
+        _badgeTextPainter(cell.glyph, style.copyWith(fontSize: fontSize)),
+    ];
+    var fit = 1.0;
+    for (var i = 0; i < cells.length; i++) {
+      fit = math.min(fit, _badgeFit(cells[i].bounds, [painters[i]]));
+    }
+    canvas.save();
+    canvas.clipRect(box);
+    for (var i = 0; i < cells.length; i++) {
+      final p = painters[i];
+      canvas.save();
+      final center = cells[i].bounds.center;
+      canvas.translate(center.dx, center.dy);
+      final widthStretch = wideGlyphs
+          ? math.min(1.22, cells[i].bounds.width / (p.width * fit))
+          : 1.0;
+      canvas.scale(fit * widthStretch, fit);
+      p.paint(canvas, Offset(-p.width / 2, -p.height / 2));
+      canvas.restore();
+      p.dispose();
+    }
+    canvas.restore();
+  }
+
+  static TextPainter _badgeTextPainter(String text, TextStyle style) =>
+      TextPainter(
+        text: TextSpan(text: text, style: style),
+        textDirection: TextDirection.ltr,
+        locale: const Locale('zh', 'CN'),
+        maxLines: 1,
+      )..layout();
+
+  static double _badgeFit(
+    Rect box,
+    List<TextPainter> lines, {
+    double lineGap = 0,
+  }) {
+    final width = lines.fold<double>(0, (w, p) => math.max(w, p.width));
+    final height =
+        lines.fold<double>(0, (h, p) => h + p.height) +
+        lineGap * (lines.length - 1);
+    if (width <= 0 || height <= 0 || box.isEmpty) return 0;
+    return math.min(1.0, math.min(box.width / width, box.height / height));
+  }
+
+  static void _paintBadgeTextLines(
+    Canvas canvas,
+    Rect box,
+    List<TextPainter> lines, {
+    double lineGap = 0,
+  }) {
+    final fit = _badgeFit(box, lines, lineGap: lineGap);
+    if (fit <= 0) return;
+    final totalHeight =
+        lines.fold<double>(0, (h, p) => h + p.height) +
+        lineGap * (lines.length - 1);
+    canvas.save();
+    // Guard the quadrant after measuring, rather than relying on clipping to fit.
+    canvas.clipRect(box.inflate(0.35));
+    canvas.translate(box.center.dx, box.center.dy);
+    canvas.scale(fit);
+    var top = -totalHeight / 2;
+    for (final line in lines) {
+      line.paint(canvas, Offset(-line.width / 2, top));
+      top += line.height + lineGap;
+    }
+    canvas.restore();
+  }
+
+  static void _paintEnglishBadgeText(
+    Canvas canvas,
+    Rect box,
+    String text,
+    TextStyle style,
+  ) {
+    final words = text.trim().split(RegExp(r'\s+'));
+    if (words.isEmpty || words.first.isEmpty) return;
+    var best = [_badgeTextPainter(words.join(' '), style)];
+    var bestFit = _badgeFit(box, best);
+    // Prefer complete whole words on two lines when that gives larger text.
+    for (var i = 1; i < words.length; i++) {
+      final candidate = [
+        _badgeTextPainter(words.take(i).join(' '), style),
+        _badgeTextPainter(words.skip(i).join(' '), style),
+      ];
+      final fit = _badgeFit(box, candidate);
+      if (fit > bestFit) {
+        for (final p in best) {
+          p.dispose();
+        }
+        best = candidate;
+        bestFit = fit;
+      } else {
+        for (final p in candidate) {
+          p.dispose();
+        }
+      }
+    }
+    _paintBadgeTextLines(canvas, box, best);
+    for (final p in best) {
+      p.dispose();
+    }
+  }
+
   /// 绘制气象国标几何图案符号
   static void _drawHazardSymbol(
     Canvas canvas,
     Rect bounds,
-    String type,
+    WeatherAlertBadgeKind kind,
     Color levelColor,
+    Color fieldColor,
     double scale,
   ) {
+    if (paintWeatherAlertSpecialPictogram(
+      canvas,
+      bounds,
+      kind,
+      levelColor,
+      fieldColor,
+      scale,
+    )) {
+      return;
+    }
     final cx = bounds.center.dx;
     final cy = bounds.center.dy;
     final symbolPaint = Paint()
@@ -666,7 +1499,7 @@ class _WeatherAlertSingleBadgePainter extends CustomPainter {
       ..isAntiAlias = true
       ..style = PaintingStyle.fill;
 
-    if (type.contains('雾') || type.contains('霾')) {
+    if (kind == WeatherAlertBadgeKind.fog) {
       // 大雾/霾：3 条水平圆角横杠（完全对齐国标与截图）
       final barW = 12.0 * scale;
       final barH = 2.4 * scale;
@@ -676,12 +1509,17 @@ class _WeatherAlertSingleBadgePainter extends CustomPainter {
 
       for (var i = 0; i < 3; i++) {
         final r = RRect.fromRectAndRadius(
-          Rect.fromLTWH(cx - barW / 2, startY + i * (barH + barGap), barW, barH),
+          Rect.fromLTWH(
+            cx - barW / 2,
+            startY + i * (barH + barGap),
+            barW,
+            barH,
+          ),
           Radius.circular(1.2 * scale),
         );
         canvas.drawRRect(r, symbolPaint);
       }
-    } else if (type.contains('雷') || type.contains('闪电')) {
+    } else if (kind == WeatherAlertBadgeKind.lightning) {
       // 雷电：闪电折线
       final boltPath = ui.Path()
         ..moveTo(cx + 1.5 * scale, cy - 7.5 * scale)
@@ -692,15 +1530,32 @@ class _WeatherAlertSingleBadgePainter extends CustomPainter {
         ..lineTo(cx + 0.5 * scale, cy - 0.5 * scale)
         ..close();
       canvas.drawPath(boltPath, symbolPaint);
-    } else if (type.contains('雨')) {
+    } else if (kind == WeatherAlertBadgeKind.rain) {
       // 暴雨/大雨：雨云 + 雨滴
       final cloudPath = ui.Path()
-        ..addOval(Rect.fromCircle(center: Offset(cx - 2.5 * scale, cy - 2.5 * scale), radius: 3.5 * scale))
-        ..addOval(Rect.fromCircle(center: Offset(cx + 2.5 * scale, cy - 2.0 * scale), radius: 4.2 * scale))
-        ..addRRect(RRect.fromRectAndRadius(
-          Rect.fromLTWH(cx - 5.5 * scale, cy - 3.0 * scale, 11.0 * scale, 4.5 * scale),
-          Radius.circular(2.0 * scale),
-        ));
+        ..addOval(
+          Rect.fromCircle(
+            center: Offset(cx - 2.5 * scale, cy - 2.5 * scale),
+            radius: 3.5 * scale,
+          ),
+        )
+        ..addOval(
+          Rect.fromCircle(
+            center: Offset(cx + 2.5 * scale, cy - 2.0 * scale),
+            radius: 4.2 * scale,
+          ),
+        )
+        ..addRRect(
+          RRect.fromRectAndRadius(
+            Rect.fromLTWH(
+              cx - 5.5 * scale,
+              cy - 3.0 * scale,
+              11.0 * scale,
+              4.5 * scale,
+            ),
+            Radius.circular(2.0 * scale),
+          ),
+        );
       canvas.drawPath(cloudPath, symbolPaint);
 
       // 下方雨滴线
@@ -709,20 +1564,22 @@ class _WeatherAlertSingleBadgePainter extends CustomPainter {
         ..strokeWidth = 1.3 * scale
         ..strokeCap = StrokeCap.round
         ..style = PaintingStyle.stroke;
-      canvas.drawLine(Offset(cx - 3.5 * scale, cy + 3.0 * scale), Offset(cx - 4.5 * scale, cy + 6.5 * scale), dropPaint);
-      canvas.drawLine(Offset(cx, cy + 3.0 * scale), Offset(cx - 1.0 * scale, cy + 6.5 * scale), dropPaint);
-      canvas.drawLine(Offset(cx + 3.5 * scale, cy + 3.0 * scale), Offset(cx + 2.5 * scale, cy + 6.5 * scale), dropPaint);
-    } else if (type.contains('风') || type.contains('台风')) {
-      // 大风/台风：风向流线
-      final windPaint = Paint()
-        ..color = levelColor
-        ..strokeWidth = 1.4 * scale
-        ..strokeCap = StrokeCap.round
-        ..style = PaintingStyle.stroke;
-      canvas.drawLine(Offset(cx - 5.5 * scale, cy - 3.5 * scale), Offset(cx + 4.0 * scale, cy - 3.5 * scale), windPaint);
-      canvas.drawLine(Offset(cx - 4.0 * scale, cy), Offset(cx + 5.5 * scale, cy), windPaint);
-      canvas.drawLine(Offset(cx - 5.5 * scale, cy + 3.5 * scale), Offset(cx + 2.0 * scale, cy + 3.5 * scale), windPaint);
-    } else if (type.contains('雪') || type.contains('寒潮') || type.contains('结冰') || type.contains('霜冻')) {
+      canvas.drawLine(
+        Offset(cx - 3.5 * scale, cy + 3.0 * scale),
+        Offset(cx - 4.5 * scale, cy + 6.5 * scale),
+        dropPaint,
+      );
+      canvas.drawLine(
+        Offset(cx, cy + 3.0 * scale),
+        Offset(cx - 1.0 * scale, cy + 6.5 * scale),
+        dropPaint,
+      );
+      canvas.drawLine(
+        Offset(cx + 3.5 * scale, cy + 3.0 * scale),
+        Offset(cx + 2.5 * scale, cy + 6.5 * scale),
+        dropPaint,
+      );
+    } else if (kind == WeatherAlertBadgeKind.snow) {
       // 雪/结冰：六角雪花
       final snowPaint = Paint()
         ..color = levelColor
@@ -733,28 +1590,16 @@ class _WeatherAlertSingleBadgePainter extends CustomPainter {
         final rad = i * math.pi / 3;
         final cosV = math.cos(rad) * 6.0 * scale;
         final sinV = math.sin(rad) * 6.0 * scale;
-        canvas.drawLine(Offset(cx - cosV, cy - sinV), Offset(cx + cosV, cy + sinV), snowPaint);
+        canvas.drawLine(
+          Offset(cx - cosV, cy - sinV),
+          Offset(cx + cosV, cy + sinV),
+          snowPaint,
+        );
       }
-    } else if (type.contains('火')) {
-      // 火险：火焰
-      final firePath = ui.Path()
-        ..moveTo(cx, cy - 7.0 * scale)
-        ..quadraticBezierTo(cx + 5.5 * scale, cy - 1.0 * scale, cx + 4.5 * scale, cy + 5.0 * scale)
-        ..quadraticBezierTo(cx, cy + 7.5 * scale, cx - 4.5 * scale, cy + 5.0 * scale)
-        ..quadraticBezierTo(cx - 5.5 * scale, cy - 1.0 * scale, cx, cy - 7.0 * scale)
-        ..close();
-      canvas.drawPath(firePath, symbolPaint);
     } else {
-      // 通用警报：圆角感叹号
-      canvas.drawCircle(Offset(cx, cy + 4.0 * scale), 1.3 * scale, symbolPaint);
-      final exR = RRect.fromRectAndRadius(
-        Rect.fromLTWH(cx - 1.2 * scale, cy - 6.0 * scale, 2.4 * scale, 7.5 * scale),
-        Radius.circular(1.0 * scale),
-      );
-      canvas.drawRRect(exR, symbolPaint);
+      assert(false, 'Unimplemented catalog pictogram: $kind');
     }
   }
-
 }
 
 /// 预警详细信息浮动卡片（高质感毛玻璃风格）
@@ -762,10 +1607,7 @@ class _WeatherAlertPopupCard extends StatefulWidget {
   final WeatherAlertMapItem alert;
   final VoidCallback onClose;
 
-  const _WeatherAlertPopupCard({
-    required this.alert,
-    required this.onClose,
-  });
+  const _WeatherAlertPopupCard({required this.alert, required this.onClose});
 
   @override
   State<_WeatherAlertPopupCard> createState() => _WeatherAlertPopupCardState();
@@ -780,14 +1622,18 @@ class _WeatherAlertPopupCardState extends State<_WeatherAlertPopupCard> {
   @override
   void initState() {
     super.initState();
-    _detailFuture = ChinaWeatherAlertMapService().fetchAlertDetail(widget.alert.fileId);
+    _detailFuture = ChinaWeatherAlertMapService().fetchAlertDetail(
+      widget.alert.fileId,
+    );
   }
 
   @override
   void didUpdateWidget(covariant _WeatherAlertPopupCard oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.alert.fileId != widget.alert.fileId) {
-      _detailFuture = ChinaWeatherAlertMapService().fetchAlertDetail(widget.alert.fileId);
+      _detailFuture = ChinaWeatherAlertMapService().fetchAlertDetail(
+        widget.alert.fileId,
+      );
     }
   }
 
@@ -879,8 +1725,10 @@ class _WeatherAlertPopupCardState extends State<_WeatherAlertPopupCard> {
                         // 独立高灵敏关闭按键（30x30 大点击命中区）
                         MouseRegion(
                           cursor: SystemMouseCursors.click,
-                          onEnter: (_) => setState(() => _isCloseHovered = true),
-                          onExit: (_) => setState(() => _isCloseHovered = false),
+                          onEnter: (_) =>
+                              setState(() => _isCloseHovered = true),
+                          onExit: (_) =>
+                              setState(() => _isCloseHovered = false),
                           child: GestureDetector(
                             behavior: HitTestBehavior.opaque,
                             onTap: widget.onClose,
@@ -997,11 +1845,16 @@ class _WeatherAlertPopupCardState extends State<_WeatherAlertPopupCard> {
                           child: GestureDetector(
                             behavior: HitTestBehavior.opaque,
                             onTap: () {
-                              final messenger = ScaffoldMessenger.maybeOf(context);
-                              final textToCopy = detail?.issueContent.isNotEmpty == true
+                              final messenger = ScaffoldMessenger.maybeOf(
+                                context,
+                              );
+                              final textToCopy =
+                                  detail?.issueContent.isNotEmpty == true
                                   ? detail!.issueContent
                                   : alert.title;
-                              Clipboard.setData(ClipboardData(text: textToCopy));
+                              Clipboard.setData(
+                                ClipboardData(text: textToCopy),
+                              );
                               messenger?.showSnackBar(
                                 const SnackBar(
                                   content: Text('预警信息已复制到剪贴板'),
@@ -1053,12 +1906,15 @@ class _WeatherAlertPopupCardState extends State<_WeatherAlertPopupCard> {
                         const SizedBox(width: 8),
                         MouseRegion(
                           cursor: SystemMouseCursors.click,
-                          onEnter: (_) => setState(() => _isDetailHovered = true),
-                          onExit: (_) => setState(() => _isDetailHovered = false),
+                          onEnter: (_) =>
+                              setState(() => _isDetailHovered = true),
+                          onExit: (_) =>
+                              setState(() => _isDetailHovered = false),
                           child: GestureDetector(
                             behavior: HitTestBehavior.opaque,
                             onTap: () async {
-                              final url = detail?.detailWebUrl ??
+                              final url =
+                                  detail?.detailWebUrl ??
                                   'http://www.weather.com.cn/alarm/newalarmcontent.shtml?file=${alert.fileId}';
                               final uri = Uri.parse(url);
                               if (await canLaunchUrl(uri)) {

@@ -1,5 +1,7 @@
 import 'quake_message.dart';
 
+const kmaInformationTitle = '韩国气象厅地震信息';
+
 /// The information card's established agency/type/status labels. Manual map
 /// display reuses these UI labels instead of inventing a catalogue-only title.
 String catalogInformationTitle(QuakeMessage event) {
@@ -44,7 +46,7 @@ String catalogInformationTitle(QuakeMessage event) {
     case QuakeSourceType.usp:
       return '巴西圣保罗大学';
     case QuakeSourceType.kma_eq:
-      return '기상청 지진 정보';
+      return kmaInformationTitle;
     case QuakeSourceType.ningxia:
       return '宁夏地震局';
     case QuakeSourceType.guangxi:

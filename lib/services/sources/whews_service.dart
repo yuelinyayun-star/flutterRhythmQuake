@@ -22,7 +22,7 @@ import 'whews_socket_client.dart';
 
 class WhewsService extends BaseSourceService {
   WhewsService({
-    required String apiToken,
+    String apiToken = '',
     JmaAshfallForecastService? ashfallForecastService,
     NoaaTsunamiAreaService? noaaTsunamiAreaService,
     IncoisTsunamiDetailService? incoisTsunamiDetailService,
@@ -42,8 +42,6 @@ class WhewsService extends BaseSourceService {
            tsunamiBulletinService ?? TsunamiBulletinService();
 
   static const String enabledPreferenceKey = 'api_source_whews_enabled';
-  static const String apiAuthorizedPreferenceKey =
-      'api_source_whews_authorized';
   // 当前国内站的 /ws/all 已合并 CEA/CEA-PR 与其他预警、情报源。
   // 测站仍按各自的专用路径由 BackgroundStationConnection 管理。
   static const String aggregateUrl = 'wss://api.2v8.cn/ws/all';
@@ -130,15 +128,11 @@ class WhewsService extends BaseSourceService {
   void connect() {
     _connectionRequested = true;
     if (_running) return;
-    if (_apiToken.isEmpty) {
-      onStatusChanged?.call(SourceStatus.error);
-      return;
-    }
     _openClients();
   }
 
   void _openClients() {
-    if (_running || _apiToken.isEmpty) return;
+    if (_running) return;
     _running = true;
     _connectionGeneration++;
     _states
@@ -443,7 +437,7 @@ class WhewsService extends BaseSourceService {
     final event = QuakeEventAdapter.convertWhews(source, data);
     if (event == null) return;
     _emitUnifiedWithAshfallEnrichment(
-      unifiedCatalogSources.containsKey(event.source)
+      event.source == 'kmaEew' || unifiedCatalogSources.containsKey(event.source)
           ? event.copyWith(isSnapshot: isInitialSnapshot)
           : event,
     );

@@ -504,7 +504,7 @@ void main() {
     expect(raw['maxIntensity'], 'Ⅳ');
   });
 
-  test('WHEWS KMA EEW uses KST shockTime when originTime is epoch', () {
+  test('WHEWS KMA EEW uses UTC+8 shockTime when originTime is epoch', () {
     final raw = <String, dynamic>{
       'id': 'KMA-EEW-1',
       'updates': 2,
@@ -525,7 +525,7 @@ void main() {
 
     expect(event, isNotNull);
     expect(event!.source, 'kmaEew');
-    expect(event.timeZone, 9);
+    expect(event.timeZone, 8);
     expect(event.originTime, DateTime(2026, 7, 26, 15, 30));
     expect(event.reportTime, DateTime(2026, 7, 26, 15, 30, 4));
     expect(event.maxIntensity, 'Ⅴ');

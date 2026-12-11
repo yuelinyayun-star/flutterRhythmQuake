@@ -1,10 +1,13 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
+
 import '../../services/sources/kma_monitor.dart';
 import 'ka_kma_marker_style.dart';
 import 'map_style_zoom.dart';
 import 'station_dot_painter_layer.dart';
+import 'station_gpu_overlay_layers.dart';
 import '../../services/sources/native_station_display.dart';
 
 class KmaIntensityLayer extends StatefulWidget {
@@ -12,6 +15,7 @@ class KmaIntensityLayer extends StatefulWidget {
   final List<NativeStationGrid>? preparedGrids;
   final bool hideGrid;
   final bool blinkOn;
+  final ValueListenable<bool>? blinkListenable;
   final bool displayShindo0;
   final void Function(List<LatLng> centers)? onGridCellsChanged;
 
@@ -21,6 +25,7 @@ class KmaIntensityLayer extends StatefulWidget {
     this.preparedGrids,
     this.hideGrid = false,
     this.blinkOn = true,
+    this.blinkListenable,
     this.displayShindo0 = false,
     this.onGridCellsChanged,
   });
@@ -69,6 +74,7 @@ class _KmaIntensityLayerState extends State<KmaIntensityLayer>
 
     final dots = <StationDot>[];
     final iconMarkers = <Marker>[];
+    final gpuBadges = <GpuBadgeMarker>[];
 
     for (var station in data) {
       final level = station.holdLevel;
@@ -91,14 +97,35 @@ class _KmaIntensityLayerState extends State<KmaIntensityLayer>
           ),
         );
       } else if (showLabel) {
+        final markerColor = KaKmaMarkerStyle.markerColorForLevel(level);
+        final isHigh = level >= 7;
+        final label = KaKmaMarkerStyle.mmiForLevel(level).toString();
+        final fg = KaKmaMarkerStyle.foregroundForLevel(level);
+        final fontSize = KaKmaMarkerStyle.labelFontSizeForLevel(level);
         iconMarkers.add(
           Marker(
             width: KaKmaMarkerStyle.labeledMarkerSize,
             height: KaKmaMarkerStyle.labeledMarkerSize,
             point: station.coordinate,
-            child: _KmaLabeledMarker(
-              color: KaKmaMarkerStyle.markerColorForLevel(level),
-              level: level,
+            child: _KmaLabeledMarker(color: markerColor, level: level),
+          ),
+        );
+        gpuBadges.add(
+          GpuBadgeMarker(
+            coordinate: station.coordinate,
+            spriteKey: 'kma_lvl_v2_$level',
+            logicalSize: const Size.square(kStationBadgeMaxLogicalSize),
+            sortKey: level.toDouble(),
+            paintSprite: (canvas, size) => paintCircularStationBadge(
+              canvas,
+              size,
+              fillColor: markerColor,
+              borderColor: Colors.white,
+              borderWidth: (isHigh ? 2.0 : 1.0) * kStationBadgeSpriteScale,
+              label: label,
+              textColor: fg,
+              fontSize: fontSize * kStationBadgeSpriteScale,
+              fontWeight: FontWeight.w900,
             ),
           ),
         );
@@ -120,9 +147,30 @@ class _KmaIntensityLayerState extends State<KmaIntensityLayer>
     return Stack(
       children: [
         if (showGrids)
-          PolygonLayer(polygons: _buildGridPolygons(widget.blinkOn)),
-        StationDotPainterLayer(dots: dots, sizeWithCameraZoom: true),
-        if (iconMarkers.isNotEmpty) MarkerLayer(markers: iconMarkers),
+          GpuDetectionGridLayer(
+            cells: _buildGpuGridCells(),
+            blinkOn: widget.blinkOn,
+            blinkListenable: widget.blinkListenable,
+            visibleOpacity: 0.8,
+            fallbackBuilder: (_) => PolygonLayer(
+              polygons: _buildGridPolygons(
+                widget.blinkListenable?.value ?? widget.blinkOn,
+              ),
+            ),
+          ),
+        StationDotPainterLayer(
+          traceLabel: 'kmaDots',
+          dots: dots,
+          sizeWithCameraZoom: true,
+        ),
+        GpuBadgeMarkerLayer(
+          traceLabel: 'kmaBadges',
+          markers: gpuBadges,
+          iconSizeExpression: kStationBadgeZoomSizeExpression,
+          fallbackBuilder: (_) => iconMarkers.isEmpty
+              ? const SizedBox.shrink()
+              : MarkerLayer(markers: iconMarkers),
+        ),
       ],
     );
   }
@@ -170,6 +218,45 @@ class _KmaIntensityLayerState extends State<KmaIntensityLayer>
     }
   }
 
+  List<GpuDetectionGridCell> _buildGpuGridCells() {
+    if (widget.preparedGrids case final prepared?) {
+      return [
+        for (final cell in prepared)
+          GpuDetectionGridCell(
+            points: cell.points,
+            color: _gridColor(cell.level),
+            strokeWidth: 2.0,
+          ),
+      ];
+    }
+    const step = 0.99;
+    return [
+      for (final cell in _heldGridCells.values)
+        GpuDetectionGridCell(
+          points: [
+            LatLng(
+              cell.center.latitude - step / 2,
+              cell.center.longitude - step / 2,
+            ),
+            LatLng(
+              cell.center.latitude + step / 2,
+              cell.center.longitude - step / 2,
+            ),
+            LatLng(
+              cell.center.latitude + step / 2,
+              cell.center.longitude + step / 2,
+            ),
+            LatLng(
+              cell.center.latitude - step / 2,
+              cell.center.longitude + step / 2,
+            ),
+          ],
+          color: _gridColor(cell.level),
+          strokeWidth: 2.0,
+        ),
+    ];
+  }
+
   List<Polygon> _buildGridPolygons(bool blinkOn) {
     if (widget.preparedGrids case final prepared?) {
       return [
@@ -177,9 +264,8 @@ class _KmaIntensityLayerState extends State<KmaIntensityLayer>
           Polygon(
             points: cell.points,
             borderStrokeWidth: 2.0,
-            borderColor: _gridColor(
-              cell.level,
-            ).withValues(alpha: blinkOn ? 0.8 : 0.0),
+            borderColor: _gridColor(cell.level)
+                .withValues(alpha: blinkOn ? 0.8 : 0.0),
             color: Colors.transparent,
           ),
       ];

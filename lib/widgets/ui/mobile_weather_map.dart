@@ -39,12 +39,11 @@ const weatherMapLayers = <WeatherMapLayer>[
     source: '中国天气网 · 1小时降水实况',
     icon: Icons.water_drop_outlined,
   ),
-  (key: 'rainLayer', label: '实况降水瓦片', source: '现有地图降水产品', icon: Icons.grain),
   (
-    key: 'cloudLayer',
-    label: '实况云图瓦片',
-    source: '现有地图云图产品',
-    icon: Icons.cloud_outlined,
+    key: globalTemperatureLayerKey,
+    label: '全球气温',
+    source: 'WeatherAPI.com · 2 米模型气温（℃）',
+    icon: Icons.thermostat,
   ),
   (
     key: 'jmaSatelliteCloudLayer',
@@ -173,6 +172,9 @@ class _MobileWeatherMapState extends State<MobileWeatherMap> {
       map.setMobileWeatherPrecipitationStations(
         prefs.getBool(mobileWeatherPrecipitationStationsKey) ?? false,
       );
+      map.setMobileWeatherTemperatureStations(
+        prefs.getBool(mobileWeatherTemperatureStationsKey) ?? false,
+      );
       BackgroundService().syncWeatherMapLayers();
       if (mounted) setState(() => _ready = true);
     } catch (error) {
@@ -219,19 +221,27 @@ class _MobileWeatherMapState extends State<MobileWeatherMap> {
     }
   }
 
-  void _solo(String key, {String? mode}) => _apply({
+  void _solo(String key) => _apply({
     for (final candidate in mobileWeatherLayerKeys) candidate: candidate == key,
-  }, mode: mode);
+  });
 
-  Future<void> _setPrecipitationStations(bool enabled) async {
+  Future<void> _setStationData(bool enabled, {required bool temperature}) async {
     if (_saving || !_ready) return;
     setState(() => _saving = true);
     try {
       final prefs = await SharedPreferences.getInstance();
-      if (!await prefs.setBool(mobileWeatherPrecipitationStationsKey, enabled)) {
+      final key = temperature
+          ? mobileWeatherTemperatureStationsKey
+          : mobileWeatherPrecipitationStationsKey;
+      if (!await prefs.setBool(key, enabled)) {
         throw StateError('配置保存失败');
       }
-      if (mounted) _map!.setMobileWeatherPrecipitationStations(enabled);
+      if (!mounted) return;
+      if (temperature) {
+        _map!.setMobileWeatherTemperatureStations(enabled);
+      } else {
+        _map!.setMobileWeatherPrecipitationStations(enabled);
+      }
     } catch (error) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -242,6 +252,31 @@ class _MobileWeatherMapState extends State<MobileWeatherMap> {
       if (mounted) setState(() => _saving = false);
     }
   }
+
+  Widget _stationDataSwitch({
+    required String label,
+    required bool enabled,
+    required bool temperature,
+  }) => Row(
+    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+    children: [
+      Text(label, style: const TextStyle(color: Colors.white, fontSize: 13)),
+      Semantics(
+        label: label,
+        child: Switch.adaptive(
+          key: ValueKey(
+            temperature
+                ? 'temperature-station-data'
+                : 'precipitation-station-data',
+          ),
+          value: enabled,
+          onChanged: !_ready || _saving
+              ? null
+              : (value) => _setStationData(value, temperature: temperature),
+        ),
+      ),
+    ],
+  );
 
   void _showLayers() {
     showModalBottomSheet<void>(
@@ -511,12 +546,16 @@ class _MobileWeatherMapState extends State<MobileWeatherMap> {
         : 14.0;
     return Selector<MapStateProvider, String>(
       selector: (_, m) =>
-          '${[for (final e in weatherMapLayers) m.mobileWeatherLayerEnabled(e.key)].join()}|${m.mobileWeatherStationMode}|${m.mobileWeatherPrecipitationStations}',
+          '${[for (final e in weatherMapLayers) m.mobileWeatherLayerEnabled(e.key)].join()}|${m.mobileWeatherStationMode}|${m.mobileWeatherPrecipitationStations}|${m.mobileWeatherTemperatureStations}',
       builder: (context, _, child) {
         final map = context.read<MapStateProvider>();
         final enabled = weatherMapLayers
             .where((e) => map.mobileWeatherLayerEnabled(e.key))
             .toList();
+        final showPrecipitation =
+            map.mobileWeatherLayerEnabled('precipitationChinaLayer');
+        final showTemperature =
+            map.mobileWeatherLayerEnabled(globalTemperatureLayerKey);
         return Stack(
           children: [
             Positioned(
@@ -597,7 +636,7 @@ class _MobileWeatherMapState extends State<MobileWeatherMap> {
                             '云图',
                             Icons.cloud_outlined,
                           ),
-                          ('weatherStationLayer', '气温', Icons.thermostat),
+                          (globalTemperatureLayerKey, '气温', Icons.thermostat),
                           ('windLayer', '风场', Icons.air),
                           (
                             'weatherAlertLayer',
@@ -626,12 +665,7 @@ class _MobileWeatherMapState extends State<MobileWeatherMap> {
                               ),
                               onPressed: _saving || !_ready
                                   ? null
-                                  : () => _solo(
-                                      item.$1,
-                                      mode: item.$1 == 'weatherStationLayer'
-                                          ? 'temperature'
-                                          : null,
-                                    ),
+                                  : () => _solo(item.$1),
                               child: Column(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
@@ -747,25 +781,17 @@ class _MobileWeatherMapState extends State<MobileWeatherMap> {
                             },
                           ),
                     ),
-                    if (map.mobileWeatherLayerEnabled('precipitationChinaLayer'))
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          const Text(
-                            '站点数据',
-                            style: TextStyle(color: Colors.white, fontSize: 13),
-                          ),
-                          Semantics(
-                            label: '站点数据',
-                            child: Switch.adaptive(
-                              key: const ValueKey('precipitation-station-data'),
-                              value: map.mobileWeatherPrecipitationStations,
-                              onChanged: !_ready || _saving
-                                  ? null
-                                  : _setPrecipitationStations,
-                            ),
-                          ),
-                        ],
+                    if (showPrecipitation)
+                      _stationDataSwitch(
+                        label: showTemperature ? '降水站点数据' : '站点数据',
+                        enabled: map.mobileWeatherPrecipitationStations,
+                        temperature: false,
+                      ),
+                    if (showTemperature)
+                      _stationDataSwitch(
+                        label: showPrecipitation ? '气温站点数据' : '站点数据',
+                        enabled: map.mobileWeatherTemperatureStations,
+                        temperature: true,
                       ),
                     MobileWeatherPlaybackControls(controller: _playback),
                   ],

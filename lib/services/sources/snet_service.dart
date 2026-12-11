@@ -45,6 +45,12 @@ class SnetService {
   Stream<List<SnetStation>> get stationStreamFromCallback =>
       _stationController.stream;
 
+  // Bind the receipt to this exact emission; clears never acquire a timestamp.
+  final _receipts = Expando<DateTime>();
+  DateTime? receiptFor(List<SnetStation> rows) => _receipts[rows];
+  final _clearTimes = Expando<DateTime>();
+  DateTime? transitionFor(List<SnetStation> rows) => _clearTimes[rows];
+
   List<SnetStation> _stations = [];
   List<SnetStation> get stations => _stations;
 
@@ -304,6 +310,7 @@ class SnetService {
       debugPrint('[S-net] ✗ 瓦片下载/拼接失败');
       return false;
     }
+    final receivedAt = DateTime.now().toUtc();
     stopwatch.reset();
     _processImageData(rawRgba);
     _lastBasetime = basetime;
@@ -311,7 +318,9 @@ class SnetService {
     stopwatch.stop();
 
     onDataUpdated?.call(_stations);
-    _stationController.add(List.unmodifiable(_stations));
+    final rows = List<SnetStation>.unmodifiable(_stations);
+    _receipts[rows] = receivedAt;
+    _stationController.add(rows);
     return true;
   }
 
@@ -488,19 +497,22 @@ class SnetService {
   bool get isMonitoring => _isMonitoring;
 
   void clearStations() {
+    final hadObservation = _lastBasetime != null;
     _lastBasetime = null;
     _lastValidtime = null;
     _stations.clear();
     onDataUpdated?.call(_stations);
-    _stationController.add(const []);
+    final cleared = List<SnetStation>.empty(growable:true);
+    if (hadObservation) _clearTimes[cleared] = DateTime.now().toUtc();
+    _stationController.add(cleared);
   }
 
   /// Accepts a snapshot fetched by the Android foreground connection host.
   /// This only replaces the UI-isolate view; the foreground isolate remains
   /// responsible for the network request and image parsing.
-  void ingestExternalStations(List<SnetStation> stations) {
+  void ingestExternalStations(List<SnetStation> stations, {bool notify = true}) {
     _stations = List<SnetStation>.from(stations);
-    onDataUpdated?.call(_stations);
+    if (notify) onDataUpdated?.call(_stations);
   }
 
   void dispose() {

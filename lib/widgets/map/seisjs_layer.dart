@@ -1,9 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
+import 'package:maplibre/maplibre.dart' as ml;
+
 import '../../core/intensity_calculator.dart';
 import '../../services/sources/seisjs_service.dart';
 import 'map_style_zoom.dart';
 import 'station_dot_painter_layer.dart';
+import 'station_gpu_overlay_layers.dart';
 
 int seisJsMapIntensityLevel(double intensity) {
   if (!intensity.isFinite) return 0;
@@ -61,6 +64,7 @@ class SeisJsLayer extends StatelessWidget {
 
     final dots = <StationDot>[];
     final iconMarkers = <Marker>[];
+    final gpuBadges = <GpuBadgeMarker>[];
 
     for (var station in data) {
       final intensity =
@@ -73,16 +77,44 @@ class SeisJsLayer extends StatelessWidget {
       if (active) {
         final label = intensity.toString();
         final markerSize = seisJsMarkerSizeForLabel(label, zoom);
+        final color = _getColor(intensity);
+        final isHigh = intensity >= 5;
         iconMarkers.add(
           Marker(
             width: markerSize.width,
             height: markerSize.height,
             point: station.coordinate,
             child: _IntensityMarker(
-              color: _getColor(intensity),
+              color: color,
               label: label,
               intensity: intensity,
               markerSize: markerSize,
+            ),
+          ),
+        );
+        const baseSize = 24.0;
+        const baseScale = baseSize / 14.0;
+        gpuBadges.add(
+          GpuBadgeMarker(
+            coordinate: station.coordinate,
+            spriteKey: 'seisjs_lvl_$intensity',
+            logicalSize: const Size.square(baseSize),
+            sortKey: intensity.toDouble(),
+            paintSprite: (canvas, size) => paintRoundedRectStationBadge(
+              canvas,
+              size,
+              fillColor: color.withValues(alpha: 0.75),
+              borderColor: isHigh
+                  ? Colors.white
+                  : Colors.white.withValues(alpha: 0.4),
+              borderWidth: (isHigh ? 1.5 : 0.8) * baseScale,
+              cornerRadius: 3 * baseScale,
+              label: label,
+              textColor: color.computeLuminance() > 0.42
+                  ? Colors.black
+                  : Colors.white,
+              fontSize: (isHigh ? 8.0 : 6.5) * baseScale,
+              horizontalPadding: (label.length >= 2 ? 2.0 : 1.0) * baseScale,
             ),
           ),
         );
@@ -102,8 +134,24 @@ class SeisJsLayer extends StatelessWidget {
 
     return Stack(
       children: [
-        StationDotPainterLayer(dots: dots),
-        if (iconMarkers.isNotEmpty) MarkerLayer(markers: iconMarkers),
+        StationDotPainterLayer(traceLabel: 'seisjsDots', dots: dots),
+        GpuBadgeMarkerLayer(
+          traceLabel: 'seisjsBadges',
+          markers: gpuBadges,
+          // Matches seisJsMarkerDotSizeForZoom(fmZoom) / 24.0 with mlZoom = fmZoom - 1.
+          iconSizeExpression: const ml.Expression<num>.raw([
+            'interpolate',
+            ['linear'],
+            ['zoom'],
+            3.0,
+            16.0 / 24.0,
+            8.714285714285714,
+            1.0,
+          ]),
+          fallbackBuilder: (_) => iconMarkers.isEmpty
+              ? const SizedBox.shrink()
+              : MarkerLayer(markers: iconMarkers),
+        ),
       ],
     );
   }

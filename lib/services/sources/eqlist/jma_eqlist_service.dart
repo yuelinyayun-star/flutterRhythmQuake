@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../../hosted_catalogue_trace.dart';
 import '../api_json_decoder.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -32,6 +33,9 @@ class JmaEqlistService {
   static final JmaEqlistService _instance = JmaEqlistService._internal();
   factory JmaEqlistService() => _instance;
   JmaEqlistService._internal();
+
+  /// Independent instance per hosted configuration (including in-flight HTTP).
+  JmaEqlistService.hosted();
   @visibleForTesting
   JmaEqlistService.forTesting(this._client);
   http.Client? _client;
@@ -85,11 +89,16 @@ class JmaEqlistService {
         return;
       }
 
-      final list = decodeApiJsonResponse(resp) as List?;
+      final list =
+          measureCatalogueParse('jma.decode', () => decodeApiJsonResponse(resp))
+              as List?;
       onStatusChanged?.call(true);
       if (list == null || list.isEmpty) return;
 
-      final items = _parseReports(list).toList();
+      final items = measureCatalogueParse(
+        'jma.models',
+        () => _parseReports(list).toList(),
+      );
       if (items.isNotEmpty) onListUpdated?.call(items);
     } catch (e) {
       debugPrint('JMA Eqlist fetch error: $e');

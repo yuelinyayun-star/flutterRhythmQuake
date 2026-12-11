@@ -9,6 +9,7 @@ import '../../services/sources/shake_detection_service.dart';
 import '../../services/sources/lpgm_monitor_service.dart';
 import '../../models/snet_station.dart';
 import '../ui/station_dashboard.dart';
+import 'nied_display_catalogue.dart';
 
 /// Binds native sidebar selections to existing UI station views. This bridge
 /// serializes inputs; it does not choose maxima, rank stations, assign regions
@@ -18,6 +19,7 @@ class StationSummaryProjection {
   final _native = NativeStationSummary();
   List<NiedDetectVisualArea> _areas = const [];
   List<NiedStation> _niedCatalogueViews = const [];
+  (int, int, int)? _niedPackedCatalogue;
 
   StationSummaryData project({
     required List<NiedStation> nied,
@@ -30,6 +32,7 @@ class StationSummaryProjection {
     required LpgmSnapshot? lpgm,
     required DateTime windowEnd,
     NativeKaHistorySession? niedProducer,
+    NiedDisplayView? niedDisplay,
     SeisJsPreparedSummary? seisjsSummary,
     PAlertPreparedSummary? palertSummary,
     Set<String>? changed,
@@ -42,10 +45,53 @@ class StationSummaryProjection {
         }
       }, regions: [for (final s in seisjs) s.region]);
     }
-    if (update('nied') || update('detection')) {
+    if ((update('nied') || update('detection')) && niedDisplay != null) {
+      final key = (
+        niedDisplay.frame.generation,
+        niedDisplay.catalogue.signature,
+        niedDisplay.length,
+      );
+      if (key == _niedPackedCatalogue) {
+        _native.niedLevels(niedDisplay.length, (rows) {
+          for (var i = 0; i < niedDisplay.length; i++) {
+            rows[i * 2] = niedDisplay.levelAt(i);
+            rows[i * 2 + 1] = niedDisplay.isActiveAt(i) ? 1 : 0;
+          }
+        });
+      } else {
+        _native.update(
+          1,
+          niedDisplay.length,
+          (rows) {
+            for (var i = 0; i < niedDisplay.length; i++) {
+              final p = i * 5;
+              final level = niedDisplay.levelAt(i).toDouble();
+              final coordinate = niedDisplay.coordinateAt(i);
+              rows[p] = level;
+              rows[p + 1] = level;
+              rows[p + 2] = niedDisplay.isActiveAt(i) ? 1 : 0;
+              rows[p + 3] = coordinate.latitude;
+              rows[p + 4] = coordinate.longitude;
+            }
+          },
+          codes: [
+            for (var i = 0; i < niedDisplay.length; i++) niedDisplay.codeAt(i),
+          ],
+          regions: [
+            for (var i = 0; i < niedDisplay.length; i++)
+              niedDisplay.prefectureAt(i),
+          ],
+        );
+        _niedPackedCatalogue = key;
+        _niedCatalogueViews = const [];
+      }
+    } else if (update('nied') || update('detection')) {
       // FFI catalogue lifecycle only; these are existing UI views, not a
       // second set of station/detection state. Final metadata is sent once.
-      var sameCatalogue = nied.length == _niedCatalogueViews.length;
+      var sameCatalogue =
+          _niedPackedCatalogue == null &&
+          nied.length == _niedCatalogueViews.length;
+      _niedPackedCatalogue = null;
       if (sameCatalogue) {
         for (var i = 0; i < nied.length; i++) {
           final s = nied[i], old = _niedCatalogueViews[i];
@@ -162,7 +208,11 @@ class StationSummaryProjection {
         ..seisJsMaxStation = seisjsSummary == null
             ? selected(seisjs, indices[1])
             : seisjsSummary.maximum
-        ..niedMaxStation = selected(nied, indices[2])
+        ..niedMaxStation = niedDisplay == null
+            ? selected(nied, indices[2])
+            : (indices[2] < 0
+                  ? null
+                  : niedDisplay.materializeSummaryStation(indices[2]))
         ..treaMaxStation = selected(cwa, indices[3])
         ..kmaMaxStation = selected(kma, indices[4])
         ..pAlertMaxStation = palertSummary == null

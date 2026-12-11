@@ -1,3 +1,4 @@
+import 'hosted_aux_parse.dart';
 import 'dart:async';
 import 'api_json_decoder.dart';
 import 'dart:convert';
@@ -94,8 +95,7 @@ class TyphoonService {
   Future<List<TyphoonData>> fetchById(String tfid) async {
     final id = tfid.trim();
     if (id.isEmpty) return const [];
-    final raw = await _getJson('TyphoonInfo/${Uri.encodeComponent(id)}');
-    return [_parseDetail(raw, id)];
+    return [(await _getDetail(id, encoded: true)).$2];
   }
 
   /// Accept a snapshot already fetched by the Android foreground service.
@@ -130,8 +130,7 @@ class TyphoonService {
     final items = <TyphoonData>[];
     for (final id in sortedIds) {
       try {
-        final raw = await _getJson('TyphoonInfo/$id');
-        final detail = _parseDetail(raw, id);
+        final (raw, detail) = await _getDetail(id);
         if (detail.isActive) {
           items.add(detail);
           rawDetails.add(raw);
@@ -200,9 +199,16 @@ class TyphoonService {
         uri,
       );
     }
-    final items = parseJianTyphoons(decodeApiJsonBytes(response.bodyBytes));
+    final items = await HostedAuxParse.run(
+      'jianTyphoons',
+      response.bodyBytes,
+      _parseJianBytes,
+    );
     return _TyphoonSnapshot(items, const [], true, fromJian: true);
   }
+
+  static List<TyphoonData> _parseJianBytes(List<int> bytes) =>
+      parseJianTyphoons(decodeApiJsonBytes(bytes));
 
   static List<TyphoonData> parseJianTyphoons(dynamic raw) {
     if (raw is! List) {
@@ -305,7 +311,21 @@ class TyphoonService {
     return result;
   }
 
-  Future<dynamic> _getJson(String path) async {
+  Future<dynamic> _getJson(String path) async =>
+      hostedAuxJson('typhoonActivity', await _getBytes(path));
+  Future<(dynamic, TyphoonData)> _getDetail(
+    String id, {
+    bool encoded = false,
+  }) async => HostedAuxParse.run('typhoonTrack', (
+    await _getBytes('TyphoonInfo/${encoded ? Uri.encodeComponent(id) : id}'),
+    id,
+  ), _decodeTrack);
+  static (dynamic, TyphoonData) _decodeTrack((List<int>, String) input) {
+    final raw = HostedAuxParse.plain(decodeApiJsonBytes(input.$1));
+    return (raw, _parseDetail(raw, input.$2));
+  }
+
+  Future<List<int>> _getBytes(String path) async {
     final uri = Uri.parse(
       '$_baseUrl$path',
     ).replace(queryParameters: {'time': '${_now().millisecondsSinceEpoch}'});
@@ -321,7 +341,7 @@ class TyphoonService {
     if (response.statusCode != 200) {
       throw http.ClientException('Typhoon HTTP ${response.statusCode}', uri);
     }
-    return decodeApiJsonBytes(response.bodyBytes);
+    return response.bodyBytes;
   }
 
   Future<void> _emitCachedActive(int generation, int revision) async {
@@ -329,20 +349,25 @@ class TyphoonService {
       final prefs = await SharedPreferences.getInstance();
       final body = prefs.getString(_cacheKey);
       if (body == null) return;
-      final cached = decodeApiJson(body) as Map;
-      final savedAt = DateTime.fromMillisecondsSinceEpoch(
-        cached['savedAt'] as int,
-      );
-      final age = _now().difference(savedAt);
-      if (age.isNegative || age > _cacheMaxAge) return;
-      final details = cached['details'] as List;
-      final items = details
-          .map((raw) => _parseDetail(raw, raw['tfid'].toString()))
-          .where((item) => item.isActive)
-          .toList();
+      final items=await HostedAuxParse.run('typhoonCache',(body,_now()),_cachedItems);
+      if(items==null)return;
       if (generation != _generation || revision != _revision) return;
       ingestExternal(items);
     } catch (_) {}
+  }
+
+  static List<TyphoonData>? _cachedItems((String,DateTime) input){
+      final cached = decodeApiJson(input.$1) as Map;
+      final savedAt = DateTime.fromMillisecondsSinceEpoch(
+        cached['savedAt'] as int,
+      );
+      final age = input.$2.difference(savedAt);
+      if (age.isNegative || age > _cacheMaxAge) return null;
+      final details = cached['details'] as List;
+      return details
+          .map((raw) => _parseDetail(raw, raw['tfid'].toString()))
+          .where((item) => item.isActive)
+          .toList();
   }
 
   Future<void> _saveActiveCache(_TyphoonSnapshot result, int generation) async {

@@ -71,7 +71,18 @@ class QuakeEventAdapter {
       reportTime: event.reportTime,
       magnitude: event.magnitude,
       depth: event.depth,
-      depthText: _formatDepthText(event.depth, zone),
+      depthText: _formatDepthText(
+        event.depth,
+        zone,
+        japanese: const {
+          QuakeSourceType.wolfx,
+          QuakeSourceType.p2p,
+          QuakeSourceType.jma_fan,
+          QuakeSourceType.jmaCmt,
+          QuakeSourceType.fnetCmt,
+          QuakeSourceType.hinetAquaCmt,
+        }.contains(event.source),
+      ),
       lat: event.latitude,
       lng: event.longitude,
       isFinal: event.isFinal,
@@ -310,7 +321,7 @@ class QuakeEventAdapter {
         ? -1.0
         : (_catalogNumber(raw['magnitude']) ?? -1.0);
     var depth = _catalogNumber(raw['depth']) ?? -1.0;
-    if (korean && depth == 0) depth = -1;
+    if (type == 'kma' && depth == 0) depth = -1;
     final lat = _catalogNumber(raw['latitude']);
     final lng = _catalogNumber(raw['longitude']);
     final hasLocation =
@@ -332,7 +343,10 @@ class QuakeEventAdapter {
         ? _normalizeJmaShindo(_stringValue(intensityValue))
         : reportedIntensity?.toString() ??
               (eew ? '-' : _whewsFallbackIntensity(magnitude, depth));
-    final serial = _parseInt(raw['serial'] ?? raw['number']);
+    final serial = type == 'kma-eew'
+        ? _positiveReportNumber(raw['number']) ??
+              _positiveReportNumber(raw['serial'])
+        : _parseInt(raw['serial'] ?? raw['number']);
     final review = _stringValue(raw['infoTypeName']) ?? '';
     final sourceType = jianSourceType(source)!;
     final title = switch (type) {
@@ -398,7 +412,7 @@ class QuakeEventAdapter {
       reportTime: reportTime,
       magnitude: magnitude,
       depth: depth,
-      depthText: _formatDepthText(depth, zone),
+      depthText: _formatDepthText(depth, zone, japanese: japanese),
       lat: hasLocation ? lat : null,
       lng: hasLocation ? lng : null,
       isWarn: raw['isWarn'] == true,
@@ -419,6 +433,11 @@ class QuakeEventAdapter {
           : areas.isEmpty
           ? ''
           : jsonEncode(areas),
+      reportedMaxIntensityAreas: type == 'kma-eew' && !canceled
+          ? UnifiedQuakeData.parseReportedMaxIntensityAreas(
+              raw['maxIntensityArea'],
+            )
+          : const [],
       apiTypeLabel: 'Jian Project',
       isJmaLpgm: observedLpgm != null,
       jmaLpgmBulletin: observedLpgm,
@@ -1637,9 +1656,16 @@ class QuakeEventAdapter {
     Map<String, dynamic> data,
     int origin,
   ) {
-    final intensityRaw = origin == _originWolfx
-        ? null
+    // Some Fujian reports omit this field. Consume only a source-reported
+    // maximum; missing or invalid data is not an epicentral estimate.
+    final reportedMaximum = origin == _originWolfx
+        ? _parseDouble(data['MaxIntensity'] ?? data['maxIntensity'])
         : _parseDouble(data['maxIntensity']);
+    final intensityRaw = reportedMaximum != null &&
+            reportedMaximum.isFinite &&
+            reportedMaximum >= 0
+        ? reportedMaximum
+        : null;
     final isWarn = intensityRaw != null && intensityRaw >= 6.5;
 
     return UnifiedQuakeData(
@@ -1697,7 +1723,12 @@ class QuakeEventAdapter {
           ? _whewsReportedEewIntensity(data)
           : data['maxIntensity'],
     );
-    final isWarn = intensityRaw != null && intensityRaw >= 6.5;
+    // WHEWS explicitly identifies KMA EEW by its isWarn field (magnitude,
+    // not MMI). Only a missing flag uses the old intensity-based behavior.
+    final reportedWarn = origin == _originWhews ? data['isWarn'] : null;
+    final isWarn = reportedWarn is bool
+        ? reportedWarn
+        : intensityRaw != null && intensityRaw >= 6.5;
     final maxIntensity =
         intensityRaw != null &&
             whewsIntensity?.isNotEmpty == true &&
@@ -1708,9 +1739,17 @@ class QuakeEventAdapter {
               ? intensityRaw.toString()
               : intensityRaw.toStringAsFixed(1))
         : '-';
-    final originTimeValue = origin == _originWhews
-        ? data['shockTime'] ?? data['originTime']
-        : data['originTime'];
+    // WHEWS documents shockTime and createTime as UTC+8 wall-clock
+    // strings; the numeric originTime is an absolute Unix timestamp.
+    final isWhews = origin == _originWhews;
+    final timeZone = isWhews ? 8 : 9;
+    final originTime = (isWhews ? _parseTime(data['shockTime'], timeZone) : null) ??
+        _parseTime(data['originTime'], timeZone);
+    final reportTime = isWhews
+        ? _parseTime(data['createTime'], timeZone) ??
+              _parseTime(data['reportTime'], timeZone) ??
+              _parseTime(data['updateTime'], timeZone)
+        : null;
     final latitude = _parseDouble(data['latitude']);
     final longitude = _parseDouble(data['longitude']);
     final originalLocation = '${data['location'] ?? ''}';
@@ -1722,29 +1761,34 @@ class QuakeEventAdapter {
       origin: origin,
       eventId: '${data['eventId'] ?? ''}',
       isEew: true,
-      timeZone: 9,
-      titleText: '기상청 지진조기경보',
-      reportNumText: '第${data['updates'] ?? 1}報',
+      timeZone: timeZone,
+      titleText: '韩国气象厅地震预警',
+      reportNumText:
+          '第${isWhews ? (_positiveReportNumber(data['updates']) ?? 1) : (data['updates'] ?? 1)}報',
       useShindo: false,
       maxIntensity: maxIntensity,
       className: _setClassName(maxIntensity, false, false),
       hypocenter: location,
-      originTime: _parseTime(originTimeValue, 9),
-      reportTime: origin == _originWhews
-          ? _parseTime(
-              data['reportTime'] ?? data['updateTime'] ?? data['createTime'],
-              9,
-            )
-          : null,
+      originTime: originTime,
+      reportTime: reportTime,
       magnitude: _parseDouble(data['magnitude']) ?? -1,
       depth: _parseDouble(data['depth']) ?? -1,
-      depthText: _formatDepthText(_parseDouble(data['depth']) ?? -1, 9),
+      depthText: _formatDepthText(
+        _parseDouble(data['depth']) ?? -1,
+        9,
+        japanese: false,
+      ),
       lat: latitude ?? 0,
       lng: longitude ?? 0,
       isWarn: isWarn,
       isFinal: false,
       isCanceled: false,
       isAssumption: false,
+      reportedMaxIntensityAreas: origin == _originWhews
+          ? UnifiedQuakeData.parseReportedMaxIntensityAreas(
+              data['maxIntensityArea'],
+            )
+          : const [],
     );
   }
 
@@ -2490,7 +2534,7 @@ class QuakeEventAdapter {
       ),
       magnitude: magnitude,
       depth: depth,
-      depthText: _formatDepthText(depth, timeZone),
+      depthText: _formatDepthText(depth, timeZone, japanese: false),
       lat: latitude ?? 0,
       lng: longitude ?? 0,
     );
@@ -2550,7 +2594,7 @@ class QuakeEventAdapter {
           _parseTime(data['shockTime'] as String?, timeZone),
       magnitude: magnitude,
       depth: depth,
-      depthText: _formatDepthText(depth, timeZone),
+      depthText: _formatDepthText(depth, timeZone, japanese: false),
       lat: _parseDouble(data['latitude']) ?? 0,
       lng: _parseDouble(data['longitude']) ?? 0,
     );
@@ -2868,7 +2912,11 @@ class QuakeEventAdapter {
       originTime: _parseTime(data['originTime'] as String?, timeZone),
       magnitude: _parseDouble(data['magnitude']) ?? -1,
       depth: _parseDouble(data['depth']) ?? -1,
-      depthText: _formatDepthText(_parseDouble(data['depth']) ?? -1, timeZone),
+      depthText: _formatDepthText(
+        _parseDouble(data['depth']) ?? -1,
+        timeZone,
+        japanese: false,
+      ),
       lat: _parseDouble(data['latitude']) ?? 0,
       lng: _parseDouble(data['longitude']) ?? 0,
       nodalPlane1: data['nodalPlane1']?.toString(),
@@ -3090,7 +3138,7 @@ class QuakeEventAdapter {
       reportTime: _parseTime(reportTimeText, timeZone),
       magnitude: magnitude,
       depth: depth,
-      depthText: _formatDepthText(depth, timeZone),
+      depthText: _formatDepthText(depth, timeZone, japanese: false),
       lat: _parseDouble(data['latitude']) ?? 0,
       lng: _parseDouble(data['longitude']) ?? 0,
     );
@@ -3347,6 +3395,15 @@ class QuakeEventAdapter {
     return null;
   }
 
+  static int? _positiveReportNumber(Object? value) {
+    if (value is double &&
+        (!value.isFinite || value != value.truncateToDouble())) {
+      return null;
+    }
+    final number = _parseInt(value);
+    return number != null && number > 0 ? number : null;
+  }
+
   static int? _parseInt(dynamic value) {
     if (value == null) return null;
     if (value is int) return value;
@@ -3457,10 +3514,15 @@ class QuakeEventAdapter {
     }
   }
 
-  static String _formatDepthText(double depth, int timeZone) {
+  static String _formatDepthText(
+    double depth,
+    int timeZone, {
+    bool? japanese,
+  }) {
     if (depth < 0) return '';
-    if (timeZone == 9 && depth == 0) return '深さ: ごく浅い';
-    if (timeZone == 9) return '深さ: ${depth.toInt()}km';
+    final useJapanese = japanese ?? (timeZone == 9);
+    if (useJapanese && depth == 0) return '深さ: ごく浅い';
+    if (useJapanese) return '深さ: ${depth.toInt()}km';
     return '深度: ${depth.toInt()}km';
   }
 

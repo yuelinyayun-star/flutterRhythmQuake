@@ -11,6 +11,13 @@ final class TileImageView {
   final DiscreteTileRange _visibleRange;
   final DiscreteTileRange _keepRange;
   final TileCoordinatesResolver _resolver;
+  final bool retainPreviousZoomOnError;
+
+  bool _covers(TileImage tile) =>
+      tile.readyToDisplay &&
+      (!retainPreviousZoomOnError ||
+          !tile.loadError ||
+          tile.errorImage != null);
 
   /// Create a new [TileImageView] instance.
   const TileImageView({
@@ -20,6 +27,7 @@ final class TileImageView {
     required DiscreteTileRange keepRange,
     final TileCoordinatesResolver resolver =
         const TileCoordinatesResolver(false),
+    this.retainPreviousZoomOnError = false,
   })  : _tileImages = tileImages,
         _positionCoordinates = positionCoordinates,
         _visibleRange = visibleRange,
@@ -106,7 +114,7 @@ final class TileImageView {
       retain.add(positionCoordinates);
 
       final TileImage? tile = _tileImages[_resolver.get(positionCoordinates)];
-      if (tile == null || !tile.readyToDisplay) {
+      if (tile == null || !_covers(tile)) {
         final retainedAncestor = _retainAncestor(
           retain,
           positionCoordinates.x,
@@ -145,7 +153,7 @@ final class TileImageView {
 
     final tile = _tileImages[_resolver.get(coords2)];
     if (tile != null) {
-      if (tile.readyToDisplay) {
+      if (_covers(tile)) {
         retain.add(coords2);
         return true;
       } else if (tile.loadFinishedAt != null) {
@@ -177,8 +185,11 @@ final class TileImageView {
         if (tile.readyToDisplay || tile.loadFinishedAt != null) {
           retain.add(coords);
 
-          // If have the child, we do not recurse. We don't need the child's children.
-          continue;
+          // Successful child coverage needs no deeper descendants. An
+          // errored child with no image may still have usable descendants.
+          if (!retainPreviousZoomOnError || !tile.loadError || _covers(tile)) {
+            continue;
+          }
         }
       }
 

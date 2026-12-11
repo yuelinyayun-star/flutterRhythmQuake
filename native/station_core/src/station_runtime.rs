@@ -582,7 +582,14 @@ impl Engine {
         let Some(mut event) = crate::kma_pews::event(bytes, phase, label) else { return false; };
         if let Some(detail) = detail {
             if let Ok(value) = serde_json::from_slice::<Value>(detail) {
-                if let Some(location) = value["info_ko"].as_str().filter(|v| !v.trim().is_empty()) {
+                // Prefer the official Chinese detail; the untouched bytes
+                // remain attached to the report for history and inspection.
+                if let Some(location) = ["info_zh", "info_ko"]
+                    .into_iter()
+                    .filter_map(|key| value[key].as_str())
+                    .map(str::trim)
+                    .find(|text| !text.is_empty())
+                {
                     self.pews_detail = Some((event_id.clone(), phase, detail.to_vec(), location.into()));
                 }
             }
@@ -608,8 +615,10 @@ impl Engine {
         true
     }
     fn kma_input(&mut self, v: &Value, t: i64) -> bool {
-        let Some(typ) = v["type"].as_str() else {
-            return false;
+        let typ = match v["type"].as_str() {
+            Some(typ) => typ,
+            None if self.source == "whews" && v["source"] == "kma_station" => "kma_station",
+            None => return false,
         };
         if matches!(typ, "initial_stations" | "kma_stations_update")
             || (self.source == "jian" && typ == "kma-station" && v["stations"].is_array())
@@ -1429,12 +1438,7 @@ impl Runtime {
         }
         let source = self.engine.source.as_str();
         let token = self.settings["token"].as_str().unwrap_or("").trim();
-        if source == "whews" && token.trim().is_empty() {
-            self.engine.status("unauthorized");
-            self.unauthorized = true;
-            return;
-        }
-        if source == "whews" {
+        if source == "whews" && !token.is_empty() {
             match crate::whews_auth_block::blocked_endpoint(token, &self.whews_endpoint()) {
                 Ok(None) => {}
                 result => {
@@ -1461,6 +1465,10 @@ impl Runtime {
         let (mut host, mut path) = match source {
             "seisjs" => ("seisjs.wolfx.jp".into(), "/all_seis".into()),
             "jian" => (crate::jian_connection::api_host(self.host).to_string(), "/kma-station".into()),
+            "whews" if token.is_empty() => (
+                crate::whews_connection::host(self.host).into(),
+                "/ws/kma_station".into(),
+            ),
             "whews" => {
                 let escaped = token
                     .bytes()
@@ -1580,14 +1588,15 @@ impl Runtime {
         }
         let source = self.engine.source.as_str();
         if let Some(status) = ws_rejection_status(source, code) {
-            if source == "whews" {
+            let token = self.settings["token"].as_str().unwrap_or("").trim();
+            if source == "whews" && !token.is_empty() {
                 let status_code = if code & 0xffff0000 == 0x10000 {
                     code & 0xffff
                 } else {
                     code
                 };
                 if crate::whews_auth_block::block_endpoint(
-                    self.settings["token"].as_str().unwrap_or(""),
+                    token,
                     &self.whews_endpoint(),
                     status_code,
                 )
@@ -2603,6 +2612,24 @@ mod tests {
         assert_eq!(ws_rejection_status("whews", 4401), Some("unauthorized"));
         assert_eq!(ws_rejection_status("whews", 4403), Some("error"));
         assert_eq!(ws_rejection_status("seisjs", 403), None);
+    }
+    #[test]
+    fn original_whews_kma_observations_without_type() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test/fixtures/whews_kma_anonymous_20261204");
+        let read = |name| -> Value {
+            serde_json::from_slice(&std::fs::read(root.join(name)).unwrap()).unwrap()
+        };
+        let metadata = read("metadata.original.json");
+        let observation = read("observations.original.json");
+        assert!(observation.get("type").is_none());
+        let mut engine = Engine::new(&json!({"kind":"kma","source":"whews"}));
+        let received_at = timestamp(&observation["Data"]["timestamp"], false, 9 * 3600000).unwrap();
+        engine.input(&metadata, received_at);
+        assert_eq!(engine.kma.len(), 265);
+        assert!(engine.input(&observation, received_at));
+        assert_eq!(engine.frames, 1);
+        assert_eq!(engine.original["data"], observation);
     }
     #[test]
     fn original_kma_frames() {

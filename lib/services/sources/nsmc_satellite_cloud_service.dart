@@ -1,3 +1,4 @@
+import 'hosted_aux_parse.dart';
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -24,6 +25,8 @@ class NsmcSatelliteCloudFrame {
 }
 
 class NsmcSatelliteCloudService {
+  static List<Map<String, dynamic>> _catalog(Uint8List bytes) =>
+      NativeWeatherPlaybackCatalog.parse(4, bytes);
   static final _instance = NsmcSatelliteCloudService._(http.Client());
   factory NsmcSatelliteCloudService() => _instance;
   NsmcSatelliteCloudService._(this._client);
@@ -90,10 +93,12 @@ class NsmcSatelliteCloudService {
               .timeout(const Duration(seconds: 20));
           if (!_started || session != _session) continue;
           if (response.statusCode != 200) continue;
-          final catalog = NativeWeatherPlaybackCatalog.parse(
-            4,
+          final catalog = await HostedAuxParse.run(
+            'nsmcCatalog',
             response.bodyBytes,
+            _catalog,
           );
+          if (!_started || session != _session) continue;
           final time = catalog.isEmpty
               ? null
               : DateTime.fromMillisecondsSinceEpoch(

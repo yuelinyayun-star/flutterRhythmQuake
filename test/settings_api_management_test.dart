@@ -13,7 +13,6 @@ import 'package:flutterrhythmquake/services/jian_auth_service.dart';
 import 'package:flutterrhythmquake/services/sources/kma_pews_eew_service.dart';
 import 'package:flutterrhythmquake/services/sources/sasmex_service.dart';
 import 'package:flutterrhythmquake/services/sources/source_manager.dart';
-import 'package:flutterrhythmquake/services/wauth_credential_store.dart';
 import 'package:flutterrhythmquake/widgets/ui/settings_controls.dart';
 import 'package:flutterrhythmquake/widgets/ui/settings_page.dart';
 import 'package:flutterrhythmquake/widgets/ui/app_page_background.dart';
@@ -68,7 +67,6 @@ void main() {
       FlutterSecureStorage.setMockInitialValues({});
       // UI-only credentials in mocked storage; no real authentication requests.
       await JianCredentialStore().write('rt_settings_ui_case');
-      await WAuthCredentialStore().writeApiToken(apiToken: 'settings-ui-case');
       final quake = QuakeProvider(startCatalogServices: false);
       final map = MapStateProvider();
       final background = PageBackgroundProvider();
@@ -126,20 +124,15 @@ void main() {
       final suffix = size.width > 600 ? 'desktop' : 'phone';
       await capture(tester, key, '$suffix-top');
 
+      expect(find.byKey(const ValueKey('settings-api-fan')), findsNothing);
+      expect(find.byKey(const ValueKey('settings-api-fssn')), findsNothing);
+
       for (final (id, title, rows) in [
-        (
-          'fan',
-          '启用 FAN Studio API',
-          ['FAN Studio API Key', 'FAN Studio 默认服务器'],
-        ),
         ('wolfx', '启用 Wolfx API', ['Wolfx SeisJS']),
         (
           'whews',
           '启用 WHEWS API',
           [
-            'WAuth API Token',
-            'WAuth 账号授权',
-            '退出 WAuth 授权',
             'WHEWS 默认服务器',
             'WHEWS NIED 实时测站',
             'WHEWS S-Net 实时测站',
@@ -161,6 +154,18 @@ void main() {
           scrollable: scrollable,
         );
         expect(group, findsOneWidget);
+        if (id == 'whews') {
+          for (final title in [
+            'WAuth API Token',
+            'WAuth 账号授权',
+            '退出 WAuth 授权',
+          ]) {
+            expect(
+              find.descendant(of: group, matching: settingRow(title)),
+              findsNothing,
+            );
+          }
+        }
         for (final row in [title, ...rows]) {
           expect(
             find.descendant(of: group, matching: settingRow(row)),
@@ -245,7 +250,6 @@ void main() {
 
       for (final (id, title) in [
         ('p2p', 'P2PQuake'),
-        ('fssn', 'FSSN 地震情报/震源机制解'),
         ('nowquake', 'NowQuake'),
         ('cenc-cmt', 'CENC 震源机制解 (CMT)'),
         ('nied', 'NIED 強震モニタ'),

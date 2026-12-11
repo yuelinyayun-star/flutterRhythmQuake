@@ -1,5 +1,5 @@
+import 'hosted_aux_parse.dart';
 import 'dart:async';
-import 'api_json_decoder.dart';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -144,102 +144,116 @@ class JmaVolcanoMapService extends ChangeNotifier {
       if (stateResponses[1] != null) _lastEruptionRaw = stateResponses[1];
       if (stateResponses[2] != null) _lastInfoRaw = stateResponses[2];
 
-      final warningList = warningRaw is List
-          ? warningRaw.whereType<Map>().map(_mapOf).toList()
-          : const <Map<String, dynamic>>[];
-      final eruptionList = eruptionRaw is List
-          ? eruptionRaw.whereType<Map>().map(_mapOf).toList()
-          : const <Map<String, dynamic>>[];
-      final infoList = infoRaw is List
-          ? infoRaw.whereType<Map>().map(_mapOf).toList()
-          : const <Map<String, dynamic>>[];
-
-      final warningByEventId = <String, _WarningState>{};
-      for (final warning in warningList) {
-        final state = _parseWarningState(warning);
-        if (state == null) continue;
-        warningByEventId[state.code] = state;
-      }
-      if (stateResponses[0] == null) {
-        // A hosted snapshot may be newer than this isolate's last HTTP cache.
-        for (final site in _sites) {
-          warningByEventId[site.code] = _WarningState(
-            code: site.code,
-            level: site.alertLevel,
-            kindCode: site.warningKindCode,
-            kindName: site.warningKindName,
-            alarm: site.warningAlarm,
-            reportTime: site.warningReportTime,
-          );
-        }
-      }
-
-      final infoByEventId = <String, Map<String, dynamic>>{};
-      for (final info in infoList) {
-        final eventId = '${info['eventId'] ?? ''}'.trim();
-        if (eventId.isEmpty) continue;
-        final current = infoByEventId[eventId];
-        if (current == null) {
-          infoByEventId[eventId] = info;
-          continue;
-        }
-        final currentTime = _parseDate(current['reportDatetime']);
-        final nextTime = _parseDate(info['reportDatetime']);
-        if (nextTime != null &&
-            (currentTime == null || nextTime.isAfter(currentTime))) {
-          infoByEventId[eventId] = info;
-        }
-      }
-
-      final eruptionByEventId = <String, Map<String, dynamic>>{};
-      for (final eruption in eruptionList) {
-        final eventId = '${eruption['eventId'] ?? ''}'.trim();
-        if (eventId.isEmpty) continue;
-        final current = eruptionByEventId[eventId];
-        if (current == null) {
-          eruptionByEventId[eventId] = eruption;
-          continue;
-        }
-        final currentTime = _parseDate(current['reportDatetime']);
-        final nextTime = _parseDate(eruption['reportDatetime']);
-        if (nextTime != null &&
-            (currentTime == null || nextTime.isAfter(currentTime))) {
-          eruptionByEventId[eventId] = eruption;
-        }
-      }
-
-      final sites = <JmaVolcanoSite>[];
-      for (final raw in listRaw.whereType<Map>()) {
-        final site = _buildSite(
-          _mapOf(raw),
-          warningByEventId,
-          infoByEventId,
-          eruptionByEventId,
-        );
-        if (site != null) sites.add(site);
-      }
-
-      sites.sort((a, b) {
-        final levelCompare = b.alertLevel.compareTo(a.alertLevel);
-        if (levelCompare != 0) return levelCompare;
-        final aTime = a.latestReportTime;
-        final bTime = b.latestReportTime;
-        if (aTime != null && bTime != null) {
-          final timeCompare = bTime.compareTo(aTime);
-          if (timeCompare != 0) return timeCompare;
-        } else if (aTime != null) {
-          return -1;
-        } else if (bTime != null) {
-          return 1;
-        }
-        return a.code.compareTo(b.code);
-      });
-
+      final sites = await HostedAuxParse.run('volcanoSites', (
+        listRaw,
+        warningRaw,
+        eruptionRaw,
+        infoRaw,
+        stateResponses[0] == null ? List<JmaVolcanoSite>.of(_sites) : null,
+      ), _parseSites);
       acceptSitesSnapshot(sites);
       debugPrint('JMA Volcano map: ${_sites.length} sites updated');
     } catch (e) {
       debugPrint('JMA Volcano map update error: $e');
     }
+  }
+
+  static List<JmaVolcanoSite> _parseSites(
+    (List, dynamic, dynamic, dynamic, List<JmaVolcanoSite>?) input,
+  ) {
+    final (listRaw, warningRaw, eruptionRaw, infoRaw, retained) = input;
+    final warningList = warningRaw is List
+        ? warningRaw.whereType<Map>().map(_mapOf).toList()
+        : const <Map<String, dynamic>>[];
+    final eruptionList = eruptionRaw is List
+        ? eruptionRaw.whereType<Map>().map(_mapOf).toList()
+        : const <Map<String, dynamic>>[];
+    final infoList = infoRaw is List
+        ? infoRaw.whereType<Map>().map(_mapOf).toList()
+        : const <Map<String, dynamic>>[];
+
+    final warningByEventId = <String, _WarningState>{};
+    for (final warning in warningList) {
+      final state = _parseWarningState(warning);
+      if (state == null) continue;
+      warningByEventId[state.code] = state;
+    }
+    if (retained != null) {
+      // A hosted snapshot may be newer than this isolate's last HTTP cache.
+      for (final site in retained) {
+        warningByEventId[site.code] = _WarningState(
+          code: site.code,
+          level: site.alertLevel,
+          kindCode: site.warningKindCode,
+          kindName: site.warningKindName,
+          alarm: site.warningAlarm,
+          reportTime: site.warningReportTime,
+        );
+      }
+    }
+
+    final infoByEventId = <String, Map<String, dynamic>>{};
+    for (final info in infoList) {
+      final eventId = '${info['eventId'] ?? ''}'.trim();
+      if (eventId.isEmpty) continue;
+      final current = infoByEventId[eventId];
+      if (current == null) {
+        infoByEventId[eventId] = info;
+        continue;
+      }
+      final currentTime = _parseDate(current['reportDatetime']);
+      final nextTime = _parseDate(info['reportDatetime']);
+      if (nextTime != null &&
+          (currentTime == null || nextTime.isAfter(currentTime))) {
+        infoByEventId[eventId] = info;
+      }
+    }
+
+    final eruptionByEventId = <String, Map<String, dynamic>>{};
+    for (final eruption in eruptionList) {
+      final eventId = '${eruption['eventId'] ?? ''}'.trim();
+      if (eventId.isEmpty) continue;
+      final current = eruptionByEventId[eventId];
+      if (current == null) {
+        eruptionByEventId[eventId] = eruption;
+        continue;
+      }
+      final currentTime = _parseDate(current['reportDatetime']);
+      final nextTime = _parseDate(eruption['reportDatetime']);
+      if (nextTime != null &&
+          (currentTime == null || nextTime.isAfter(currentTime))) {
+        eruptionByEventId[eventId] = eruption;
+      }
+    }
+
+    final sites = <JmaVolcanoSite>[];
+    for (final raw in listRaw.whereType<Map>()) {
+      final site = _buildSite(
+        _mapOf(raw),
+        warningByEventId,
+        infoByEventId,
+        eruptionByEventId,
+      );
+      if (site != null) sites.add(site);
+    }
+
+    sites.sort((a, b) {
+      final levelCompare = b.alertLevel.compareTo(a.alertLevel);
+      if (levelCompare != 0) return levelCompare;
+      final aTime = a.latestReportTime;
+      final bTime = b.latestReportTime;
+      if (aTime != null && bTime != null) {
+        final timeCompare = bTime.compareTo(aTime);
+        if (timeCompare != 0) return timeCompare;
+      } else if (aTime != null) {
+        return -1;
+      } else if (bTime != null) {
+        return 1;
+      }
+      return a.code.compareTo(b.code);
+    });
+
+    return sites;
   }
 
   Future<dynamic> _getOptionalJson(String url, String name) async {
@@ -277,12 +291,12 @@ class JmaVolcanoMapService extends ChangeNotifier {
     if (resp.statusCode != 200) {
       throw Exception('HTTP ${resp.statusCode} for $url');
     }
-    return decodeApiJsonIngressBytes(resp.bodyBytes, allowMalformed: true);
+    return hostedAuxJson('volcano', resp.bodyBytes, lenient: true);
   }
 
-  Map<String, dynamic> _mapOf(Map raw) => Map<String, dynamic>.from(raw);
+  static Map<String, dynamic> _mapOf(Map raw) => Map<String, dynamic>.from(raw);
 
-  JmaVolcanoSite? _buildSite(
+  static JmaVolcanoSite? _buildSite(
     Map<String, dynamic> raw,
     Map<String, _WarningState> warningByEventId,
     Map<String, Map<String, dynamic>> infoByEventId,
@@ -332,7 +346,7 @@ class JmaVolcanoMapService extends ChangeNotifier {
     );
   }
 
-  _WarningState? _parseWarningState(Map<String, dynamic> raw) {
+  static _WarningState? _parseWarningState(Map<String, dynamic> raw) {
     final eventId = '${raw['eventId'] ?? ''}'.trim();
     if (eventId.isEmpty) return null;
     final reportTime = _parseDate(raw['reportDatetime']);
@@ -381,7 +395,7 @@ class JmaVolcanoMapService extends ChangeNotifier {
     return text.contains('臨時') || text.contains('临时');
   }
 
-  int _alertLevelFromKindCode(String? code) {
+  static int _alertLevelFromKindCode(String? code) {
     switch (code) {
       case '15':
       case '25':
@@ -404,7 +418,7 @@ class JmaVolcanoMapService extends ChangeNotifier {
     }
   }
 
-  DateTime? _parseDate(dynamic raw) {
+  static DateTime? _parseDate(dynamic raw) {
     if (raw == null) return null;
     final text = '$raw'.trim();
     if (text.isEmpty) return null;

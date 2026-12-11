@@ -1,9 +1,13 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
+import 'package:maplibre/maplibre.dart' as ml;
 
 import '../../core/utils/topojson_loader.dart';
 import '../../models/jma_lpgm_bulletin.dart';
 import 'intensity_fill_layer.dart';
+import 'vector_basemap_gpu_overlays.dart';
 
 class JmaLpgmRegionFillLayer extends StatefulWidget {
   const JmaLpgmRegionFillLayer({
@@ -24,6 +28,14 @@ class JmaLpgmRegionFillLayer extends StatefulWidget {
 }
 
 class _JmaLpgmRegionFillLayerState extends State<JmaLpgmRegionFillLayer> {
+  static int _nextGpuGroupSeq = 0;
+
+  late final String _gpuGroupId = 'lpgm_${++_nextGpuGroupSeq}';
+  VectorBasemapGpuOverlayController? _activeGpuController;
+  Object? _gpuUploadedStyleKey;
+  bool _gpuCommitted = false;
+  int _gpuSyncGeneration = 0;
+
   TopoJsonData? _data;
   Object? _publishedGeometry;
   Object? _styleKey;
@@ -37,6 +49,133 @@ class _JmaLpgmRegionFillLayerState extends State<JmaLpgmRegionFillLayer> {
     _load();
   }
 
+  @override
+  void dispose() {
+    _gpuSyncGeneration++;
+    final controller = _activeGpuController;
+    _activeGpuController = null;
+    if (controller != null && !controller.isDisposed) {
+      unawaited(controller.removeGroup(_gpuGroupId));
+    }
+    super.dispose();
+  }
+
+  void _clearGpuFill(VectorBasemapGpuOverlayController? nextController) {
+    if (!identical(nextController, _activeGpuController)) {
+      final previous = _activeGpuController;
+      _activeGpuController = nextController;
+      _gpuUploadedStyleKey = null;
+      _gpuCommitted = false;
+      _gpuSyncGeneration++;
+      if (previous != null && !previous.isDisposed) {
+        unawaited(previous.removeGroup(_gpuGroupId));
+      }
+      return;
+    }
+    if (_activeGpuController != null &&
+        (_gpuCommitted || _gpuUploadedStyleKey != null)) {
+      _gpuUploadedStyleKey = null;
+      _gpuCommitted = false;
+      _gpuSyncGeneration++;
+      if (!_activeGpuController!.isDisposed) {
+        unawaited(_activeGpuController!.removeGroup(_gpuGroupId));
+      }
+    }
+  }
+
+  void _syncGpuFill(
+    BuildContext context,
+    List<Polygon> polygons,
+    Object styleKey,
+  ) {
+    final gpuScope = VectorBasemapGpuOverlayScope.maybeOf(context);
+    final controller =
+        VectorBasemapGpuOverlayScope.useNativeLayersOf(context) &&
+            gpuScope != null &&
+            gpuScope.allowIntensityFills &&
+            !gpuScope.controller.isDisposed
+        ? gpuScope.controller
+        : null;
+    if (controller == null || polygons.isEmpty) {
+      _clearGpuFill(controller);
+      return;
+    }
+    if (!identical(controller, _activeGpuController)) {
+      final previous = _activeGpuController;
+      _activeGpuController = controller;
+      _gpuUploadedStyleKey = null;
+      _gpuCommitted = false;
+      _gpuSyncGeneration++;
+      if (previous != null && !previous.isDisposed) {
+        unawaited(previous.removeGroup(_gpuGroupId));
+      }
+    }
+    if (_gpuUploadedStyleKey == styleKey) return;
+    _gpuUploadedStyleKey = styleKey;
+    final generation = ++_gpuSyncGeneration;
+    final features = <Map<String, Object?>>[];
+    for (final polygon in polygons) {
+      if (polygon.points.length < 3 || polygon.color == null) continue;
+      final ring = <List<double>>[
+        for (final p in polygon.points)
+          if (p.latitude.isFinite && p.longitude.isFinite)
+            [p.longitude, p.latitude],
+      ];
+      if (ring.length < 3) continue;
+      if (ring.first[0] != ring.last[0] || ring.first[1] != ring.last[1]) {
+        ring.add([ring.first[0], ring.first[1]]);
+      }
+      features.add({
+        'type': 'Feature',
+        'geometry': {
+          'type': 'Polygon',
+          'coordinates': [ring],
+        },
+        'properties': {
+          'c': VectorBasemapGpuOverlayController.rgbHex(polygon.color!),
+        },
+      });
+    }
+    unawaited(
+      controller
+          .upsertGeoJsonGroup(
+            groupId: _gpuGroupId,
+            slot: VectorBasemapGpuLayerSlot.intensityFill,
+            data: ml.GeoJsonData.json({
+              'type': 'FeatureCollection',
+              'features': features,
+            }),
+            buildLayers: (sourceId) => [
+              ml.FillStyleLayer(
+                id: 'rq_lyr_${_gpuGroupId}_fill',
+                sourceId: sourceId,
+                color: const ml.Expression<Color>.raw(['get', 'c']),
+                opacity: const ml.Literal(0.55),
+                antialias: const ml.Literal(true),
+              ),
+              ml.LineStyleLayer(
+                id: 'rq_lyr_${_gpuGroupId}_line',
+                sourceId: sourceId,
+                color: const ml.Expression<Color>.raw(['get', 'c']),
+                width: const ml.Literal(1.0),
+                cap: const ml.Literal(ml.LineCap.round),
+                join: const ml.Literal(ml.LineJoin.round),
+              ),
+            ],
+          )
+          .then((ok) {
+            if (!mounted ||
+                generation != _gpuSyncGeneration ||
+                !identical(controller, _activeGpuController)) {
+              return;
+            }
+            if (ok != _gpuCommitted) {
+              setState(() => _gpuCommitted = ok);
+            }
+          }),
+    );
+  }
+
   Future<void> _load() async {
     final data = await TopoJsonLoader.loadJpEew();
     if (mounted) setState(() => _data = data);
@@ -46,6 +185,7 @@ class _JmaLpgmRegionFillLayerState extends State<JmaLpgmRegionFillLayer> {
   Widget build(BuildContext context) {
     final data = _data;
     if (data == null || widget.bulletin.regions.isEmpty) {
+      _clearGpuFill(null);
       return const SizedBox.shrink();
     }
     final key = (
@@ -56,6 +196,7 @@ class _JmaLpgmRegionFillLayerState extends State<JmaLpgmRegionFillLayer> {
     );
     if (_styleKey == key) {
       _publishGeometry(key);
+      _syncGpuFill(context, _polygons, key);
       return _paintPolygons();
     }
     final regionsByCode = <String, JmaLpgmRegion>{
@@ -110,6 +251,7 @@ class _JmaLpgmRegionFillLayerState extends State<JmaLpgmRegionFillLayer> {
         ? InformationFillSummary.empty
         : _buildLpgmSummary(details);
     _publishGeometry(key);
+    _syncGpuFill(context, _polygons, key);
     return _paintPolygons();
   }
 
@@ -130,11 +272,15 @@ class _JmaLpgmRegionFillLayerState extends State<JmaLpgmRegionFillLayer> {
     }
   }
 
-  Widget _paintPolygons() => _polygons.isEmpty
-      ? const SizedBox.shrink()
-      : RepaintBoundary(
-          child: PolygonLayer(polygons: _polygons, polygonLabels: false),
-        );
+  Widget _paintPolygons() {
+    if (_polygons.isEmpty ||
+        VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) {
+      return const SizedBox.shrink();
+    }
+    return RepaintBoundary(
+      child: PolygonLayer(polygons: _polygons, polygonLabels: false),
+    );
+  }
 
   static String _lpgmRangeText(int lg) => switch (lg) {
     1 => '5~15cm/s',

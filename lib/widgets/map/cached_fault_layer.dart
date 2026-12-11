@@ -1,8 +1,12 @@
+import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart' show LatLng;
+import 'package:maplibre/maplibre.dart' as ml;
+
+import 'vector_basemap_gpu_overlays.dart';
 
 class FaultStroke {
   const FaultStroke({required this.points, required this.color});
@@ -23,6 +27,14 @@ class CachedFaultLayer extends StatefulWidget {
 }
 
 class _CachedFaultLayerState extends State<CachedFaultLayer> {
+  static int _nextGpuGroupSeq = 0;
+
+  late final String _gpuGroupId = 'faults_${++_nextGpuGroupSeq}';
+  VectorBasemapGpuOverlayController? _activeGpuController;
+  List<FaultStroke>? _gpuUploadedLines;
+  bool _gpuCommitted = false;
+  int _gpuSyncGeneration = 0;
+
   Crs? _crs;
   List<_FaultBatch> _batches = [];
 
@@ -34,22 +46,133 @@ class _CachedFaultLayerState extends State<CachedFaultLayer> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncGpuBinding();
+  }
+
+  @override
   void didUpdateWidget(CachedFaultLayer oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.lines, widget.lines)) {
       _clear();
       _crs = null;
     }
+    _syncGpuBinding();
   }
 
   @override
   void dispose() {
+    _gpuSyncGeneration++;
+    final controller = _activeGpuController;
+    _activeGpuController = null;
+    if (controller != null && !controller.isDisposed) {
+      unawaited(controller.removeGroup(_gpuGroupId));
+    }
     _clear();
     super.dispose();
   }
 
+  void _syncGpuBinding() {
+    final gpuScope = VectorBasemapGpuOverlayScope.maybeOf(context);
+    final controller =
+        gpuScope != null &&
+            gpuScope.allowFaults &&
+            !gpuScope.controller.isDisposed
+        ? gpuScope.controller
+        : null;
+
+    if (!identical(controller, _activeGpuController)) {
+      final previous = _activeGpuController;
+      _activeGpuController = controller;
+      _gpuUploadedLines = null;
+      _gpuSyncGeneration++;
+      _gpuCommitted = false;
+      if (previous != null && !previous.isDisposed) {
+        unawaited(previous.removeGroup(_gpuGroupId));
+      }
+    }
+
+    if (controller == null) return;
+
+    if (widget.lines.isEmpty) {
+      if (_gpuCommitted || _gpuUploadedLines != null) {
+        _gpuUploadedLines = null;
+        _gpuCommitted = false;
+        _gpuSyncGeneration++;
+        unawaited(controller.removeGroup(_gpuGroupId));
+      }
+      return;
+    }
+
+    if (identical(_gpuUploadedLines, widget.lines)) return;
+
+    final uploadLines = widget.lines;
+    _gpuUploadedLines = uploadLines;
+    final generation = ++_gpuSyncGeneration;
+    final geoJson = _buildFaultGeoJson(uploadLines);
+
+    unawaited(
+      controller
+          .upsertGeoJsonGroup(
+            groupId: _gpuGroupId,
+            slot: VectorBasemapGpuLayerSlot.faults,
+            data: ml.GeoJsonData.json(geoJson),
+            buildLayers: (sourceId) => [
+              ml.LineStyleLayer(
+                id: 'rq_lyr_$_gpuGroupId',
+                sourceId: sourceId,
+                color: const ml.Expression<Color>.raw(['get', 'c']),
+                opacity: const ml.Expression<num>.raw(['get', 'o']),
+                width: const ml.Literal(CachedFaultLayer.strokeWidth),
+                cap: const ml.Literal(ml.LineCap.round),
+                join: const ml.Literal(ml.LineJoin.round),
+              ),
+            ],
+          )
+          .then((ok) {
+            if (!mounted ||
+                generation != _gpuSyncGeneration ||
+                !identical(controller, _activeGpuController)) {
+              return;
+            }
+            if (ok != _gpuCommitted) {
+              setState(() => _gpuCommitted = ok);
+            }
+          }),
+    );
+  }
+
+  static Map<String, Object?> _buildFaultGeoJson(List<FaultStroke> lines) {
+    final features = <Map<String, Object?>>[];
+    for (final line in lines) {
+      if (line.points.length < 2) continue;
+      final coords = <List<double>>[];
+      for (final p in line.points) {
+        if (!p.latitude.isFinite || !p.longitude.isFinite) continue;
+        coords.add([p.longitude, p.latitude]);
+      }
+      if (coords.length < 2) continue;
+      features.add({
+        'type': 'Feature',
+        'geometry': {'type': 'LineString', 'coordinates': coords},
+        'properties': {
+          'c': VectorBasemapGpuOverlayController.rgbHex(line.color),
+          'o': line.color.a.clamp(0.0, 1.0),
+        },
+      });
+    }
+    return {'type': 'FeatureCollection', 'features': features};
+  }
+
   @override
   Widget build(BuildContext context) {
+    if ((VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) ||
+        (_gpuCommitted &&
+            _activeGpuController != null &&
+            !_activeGpuController!.isDisposed)) {
+      return const SizedBox.shrink();
+    }
     final camera = MapCamera.of(context);
     if (_crs != camera.crs) {
       _clear();

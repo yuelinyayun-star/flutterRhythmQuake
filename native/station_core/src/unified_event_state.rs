@@ -1183,8 +1183,12 @@ impl Engine {
                     let next = self.view(e.clone(), i(e, "$token"), json!({}), None);
                     self.active.insert(0, next.clone());
                     self.sort();
-                    self.actions
-                        .push(json!(["replay", i(&next, "$token"), old.is_some()]));
+                    self.actions.push(json!([
+                        "replay",
+                        i(&next, "$token"),
+                        old.is_some(),
+                        old.as_ref().map(|previous| i(previous, "$token"))
+                    ]));
                 }
             }
             "clearReplay" => {

@@ -29,6 +29,8 @@ mod live_display_time;
 mod fssn_stations;
 mod east_asia_regions;
 mod epicenter_regions;
+mod eew_local_shindo;
+mod mobile_eew_popup;
 mod tsunami_regions;
 mod json_envelope;
 mod ka_detector;
@@ -322,3 +324,8 @@ mod tests {
 mod knet_features;
 
 mod knet_batch;
+
+mod nied_snapshot_bridge;
+
+mod hosted_station_bus;
+mod hosted_list_bus;

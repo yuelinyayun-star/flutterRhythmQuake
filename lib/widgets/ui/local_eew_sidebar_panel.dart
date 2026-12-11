@@ -251,9 +251,9 @@ class _LocalEewSidebarPanelState extends State<LocalEewSidebarPanel> {
             ),
             SizedBox(height: scale(2)),
             Text(
-              widget.event.hypocenter.trim().isEmpty
+              widget.event.displayHypocenter.trim().isEmpty
                   ? '地震预警'
-                  : widget.event.hypocenter,
+                  : widget.event.displayHypocenter,
               key: const ValueKey('local-eew-place'),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,

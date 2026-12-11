@@ -1,3 +1,4 @@
+import 'hosted_aux_parse.dart';
 import 'dart:async';
 import 'api_json_decoder.dart';
 import 'dart:typed_data';
@@ -194,7 +195,12 @@ class FanRadarService {
         debugPrint('[CmaRadar] list HTTP ${response.statusCode}');
         return false;
       }
-      final entry = _latestEntry(response.bodyBytes);
+      final entry = await HostedAuxParse.run('cmaRadarCatalog', (
+        response.bodyBytes,
+        _isPrecipitation,
+        _callback,
+      ), _latestEntry);
+      if (!_started || session != _session) return false;
       final current = _latestFrame;
       if (current != null &&
           (entry.time.isBefore(current.time) ||
@@ -233,11 +239,14 @@ class FanRadarService {
     }
   }
 
-  ({DateTime time, String filename}) _latestEntry(List<int> bytes) {
+  static ({DateTime time, String filename}) _latestEntry(
+    (List<int>, bool, String) input,
+  ) {
+    final (bytes, isPrecipitation, callback) = input;
     final decoded = decodeApiJsonEnvelopeBytes(
       bytes,
       JsonWireEnvelope.jsonp,
-      _callback,
+      callback,
     );
     if (decoded is! Map || decoded['datas'] is! List) {
       throw const FormatException('Missing radar list');
@@ -246,19 +255,19 @@ class FanRadarService {
     for (final item in decoded['datas'] as List) {
       if (item is! Map) continue;
       final dt = item['dt'];
-      final filename = item[_isPrecipitation ? 'picPath' : 'fn'];
+      final filename = item[isPrecipitation ? 'picPath' : 'fn'];
       if (dt is! String ||
           filename is! String ||
-          !RegExp(_isPrecipitation ? r'^\d{10}$' : r'^\d{14}$').hasMatch(dt)) {
+          !RegExp(isPrecipitation ? r'^\d{10}$' : r'^\d{14}$').hasMatch(dt)) {
         continue;
       }
-      final expectedFilename = _isPrecipitation
+      final expectedFilename = isPrecipitation
           ? 'prec_$dt.png'
           : 'ACHN_QREF_${dt.substring(0, 8)}_${dt.substring(8)}.png';
       if (filename != expectedFilename) {
         continue;
       }
-      final timestamp = _isPrecipitation ? '${dt}0000' : dt;
+      final timestamp = isPrecipitation ? '${dt}0000' : dt;
       final parts = [
         int.parse(timestamp.substring(0, 4)),
         for (var i = 4; i < 14; i += 2)

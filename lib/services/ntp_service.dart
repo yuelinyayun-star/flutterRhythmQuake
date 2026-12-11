@@ -34,9 +34,7 @@ class NtpService {
   static const Duration _retryDelay = Duration(seconds: 30);
   static const Duration _maxOffsetAge = Duration(hours: 6);
   static const Duration _httpTimeout = Duration(seconds: 5);
-  static const List<String> _httpTimeUrls = [
-    'https://api.fanstudio.tech/tool/ntp.php',
-  ];
+  static const List<String> _httpTimeUrls = [];
   static const List<String> _ntpServers = [
     'pool.ntp.org',
     'ntp.aliyun.com',

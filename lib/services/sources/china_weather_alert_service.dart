@@ -1,3 +1,4 @@
+import 'hosted_aux_parse.dart';
 import 'dart:async';
 import 'api_json_decoder.dart';
 
@@ -128,12 +129,18 @@ class ChinaWeatherAlertService {
           .timeout(const Duration(seconds: 12));
       if (resp.statusCode != 200) return;
 
-      final obj = decodeApiJsonIngressBytes(resp.bodyBytes, allowMalformed: true);
-      final result = obj is Map ? obj['result'] : null;
-      final data = result is Map ? result['data'] : null;
-      if (data is! List) return;
-
-      final selected = _pickBestLocalAlarm(data);
+      final result = await HostedAuxParse.run('chinaWeatherAlerts', (
+        resp.bodyBytes,
+        _lat,
+        _lng,
+        _keywords,
+        _resolvedAdminArea,
+        _adminLevel,
+        _includeLowerLevels,
+      ), _parseLocalSelection);
+      if (!result.$1) return;
+      _detectedProvince = result.$2;
+      final selected = result.$3;
       if (selected == null) {
         if (_lastAlarmId.isNotEmpty) {
           _lastAlarmId = '';
@@ -165,6 +172,33 @@ class ChinaWeatherAlertService {
         onLocalAlarmChanged?.call(alarm);
       }
     } catch (_) {}
+  }
+
+  static (bool, String?, _SelectedAlarm?) _parseLocalSelection(
+    (
+      List<int>,
+      double,
+      double,
+      List<String>,
+      String?,
+      ChinaWeatherAdminLevel,
+      bool,
+    )
+    input,
+  ) {
+    final obj = decodeApiJsonIngressBytes(input.$1, allowMalformed: true);
+    final result = obj is Map ? obj['result'] : null;
+    final data = result is Map ? result['data'] : null;
+    if (data is! List) return (false, null, null);
+    final service = ChinaWeatherAlertService()
+      .._lat = input.$2
+      .._lng = input.$3
+      .._keywords = input.$4
+      .._resolvedAdminArea = input.$5
+      .._adminLevel = input.$6
+      .._includeLowerLevels = input.$7;
+    final selected = service._pickBestLocalAlarm(data);
+    return (true, service._detectedProvince, selected);
   }
 
   _SelectedAlarm? _pickBestLocalAlarm(List rows) {
@@ -377,8 +411,18 @@ class ChinaWeatherAlertService {
           .timeout(const Duration(seconds: 10));
       if (resp.statusCode != 200) return null;
 
-      final obj = decodeApiJsonIngressBytes(resp.bodyBytes, allowMalformed: true,
-          envelope: JsonWireEnvelope.weatherAlarmAssignment);
+      return await HostedAuxParse.run('chinaWeatherDetail',resp.bodyBytes,_decodeAlarmDetail);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static _AlarmDetail? _decodeAlarmDetail(List<int> bytes){
+      final obj = decodeApiJsonIngressBytes(
+        bytes,
+        allowMalformed: true,
+        envelope: JsonWireEnvelope.weatherAlarmAssignment,
+      );
       if (obj is! Map) return null;
 
       return _AlarmDetail(
@@ -386,9 +430,6 @@ class ChinaWeatherAlertService {
         issueTime: obj['ISSUETIME']?.toString() ?? '',
         issueContent: obj['ISSUECONTENT']?.toString() ?? '',
       );
-    } catch (_) {
-      return null;
-    }
   }
 
   bool _matchAdminLevel(String area) {

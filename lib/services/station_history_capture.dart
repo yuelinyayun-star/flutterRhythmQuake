@@ -72,6 +72,47 @@ class StationHistoryCapture {
     }
   }
 
+  /// Require the same source frame clock and exact displayed station fields.
+  /// The original archive may carry additional owner-only values.
+  static bool matchesDisplayFrame(
+    StationHistoryFrame frame,
+    Map<String, dynamic> display,
+  ) {
+    if (frame.kind != display['kind']) return false;
+    final stationKey = frame.kind == 'lpgm' ? 'topStations' : 'stations';
+    final time = display['dataTime'];
+    final archivedTime = frame.snapshot['dataTime'];
+    if (time is! String || archivedTime is! String) return false;
+    final sourceTime = DateTime.tryParse(time);
+    final archiveTime = DateTime.tryParse(archivedTime);
+    return sourceTime != null &&
+        archiveTime != null &&
+        sourceTime.isAtSameMomentAs(archiveTime) &&
+        _containsDisplayFields(frame.snapshot[stationKey], display[stationKey]);
+  }
+
+  static bool _containsDisplayFields(Object? archive, Object? display) {
+    if (display is Map) {
+      return archive is Map &&
+          display.entries.every(
+            (e) =>
+                archive.containsKey(e.key) &&
+                _containsDisplayFields(archive[e.key], e.value),
+          );
+    }
+    if (display is List) {
+      if (archive is! List || archive.length != display.length) return false;
+      for (var i = 0; i < display.length; i++) {
+        if (!_containsDisplayFields(archive[i], display[i])) return false;
+      }
+      return true;
+    }
+    return archive == display;
+  }
+
+  StationHistoryFrame? latestFor(String kind) =>
+      isEnabled(kind) ? _latest[kind]?.call() : null;
+
   Iterable<StationHistoryFrame> get latest => _latest.entries
       .where((entry) => isEnabled(entry.key))
       .map((entry) => entry.value());

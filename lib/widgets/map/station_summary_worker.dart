@@ -12,6 +12,7 @@ import '../../services/sources/seisjs_service.dart';
 import '../../services/sources/shake_detection_service.dart';
 import '../ui/station_dashboard.dart';
 import 'station_summary_projection.dart';
+import 'nied_display_catalogue.dart';
 
 class StationSummaryRequest {
   const StationSummaryRequest({
@@ -25,10 +26,12 @@ class StationSummaryRequest {
     required this.lpgm,
     required this.windowEnd,
     this.changed,
+    this.niedDisplay,
     this.seisjsSummary,
     this.palertSummary,
   });
   final List<NiedStation> nied;
+  final NiedDisplayView? niedDisplay;
   final List<KmaStation> kma;
   final List<CwaStation> cwa;
   final List<PAlertStation> palert;
@@ -156,6 +159,7 @@ void _summaryMain(SendPort output) {
   final input = ReceivePort();
   final projection = StationSummaryProjection();
   List<NiedStation> nied = const [];
+  NiedDisplayView? niedDisplay;
   List<KmaStation> kma = const [];
   List<CwaStation> cwa = const [];
   List<PAlertStation> palert = const [];
@@ -169,6 +173,7 @@ void _summaryMain(SendPort output) {
     try {
       return projection.project(
         nied: nied,
+        niedDisplay: niedDisplay,
         kma: kma,
         cwa: cwa,
         palert: palert,
@@ -196,7 +201,10 @@ void _summaryMain(SendPort output) {
     try {
       bool update(String source) =>
           r.changed == null || r.changed!.contains(source);
-      if (update('nied')) nied = r.nied;
+      if (update('nied')) {
+        nied = r.nied;
+        niedDisplay = r.niedDisplay;
+      }
       if (update('kma')) kma = r.kma;
       if (update('cwa')) cwa = r.cwa;
       if (update('palert')) {

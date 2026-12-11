@@ -1,3 +1,5 @@
+import 'hosted_cmt_http.dart';
+import 'hosted_aux_parse.dart';
 import 'dart:async';
 import 'api_json_decoder.dart';
 import 'package:http/http.dart' as http;
@@ -68,17 +70,16 @@ class UsgsCmtService {
     final generation = _generation;
     try {
       // Step 1: FDSN query 获取含 CMT 的事件列表
-      final resp = await http
-          .get(Uri.parse(_queryUrl))
-          .timeout(const Duration(seconds: 15));
+      final (status, features) = await fetchCmtHttp('usgsCmt',
+          Uri.parse(_queryUrl), null, _listHttp,
+          timeout: const Duration(seconds: 15),
+          stillCurrent: () => generation == _generation);
       if (generation != _generation) return;
-      if (resp.statusCode != 200) {
+      if (status != 200) {
         onStatusChanged?.call(false);
-        print('USGS CMT query HTTP ${resp.statusCode}');
+        print('USGS CMT query HTTP $status');
         return;
       }
-      final data = decodeApiJsonResponse(resp);
-      final features = data['features'] as List?;
       if (features == null || features.isEmpty) return;
       onStatusChanged?.call(true);
 
@@ -106,6 +107,14 @@ class UsgsCmtService {
     }
   }
 
+  static List? _listHttp(http.Response r, Null _) => _features(auxHttpBody(r));
+  static Map<String,dynamic>? _detailHttp(http.Response r, Map<String,dynamic> f) => _parseDetailResponse((auxHttpBody(r), f));
+
+  static List? _features(AuxHttpBody raw) {
+    final data = decodeApiJsonResponse(auxResponse(raw));
+    return HostedAuxParse.plain(data['features'] as List?) as List?;
+  }
+
   /// 获取单事件详情并提取 preferredWeight 最高的 moment-tensor 产品
   Future<Map<String, dynamic>?> _fetchDetail(dynamic feature) async {
     try {
@@ -113,38 +122,49 @@ class UsgsCmtService {
       final eventId = featureMap['id']?.toString() ?? '';
       if (eventId.isEmpty) return null;
 
-      final resp = await http
-          .get(Uri.parse('$_detailUrl$eventId'))
-          .timeout(const Duration(seconds: 15));
-      if (resp.statusCode != 200) return null;
-
-      final data = decodeApiJsonResponse(resp);
-      final props = data['properties'] as Map<String, dynamic>?;
-      if (props == null) return null;
-
-      final products = props['products'] as Map<String, dynamic>?;
-      if (products == null) return null;
-
-      final mtList = products['moment-tensor'] as List?;
-      if (mtList == null || mtList.isEmpty) return null;
-
-      // 取 preferredWeight 最高的 moment-tensor 产品
-      final mt =
-          mtList.reduce((a, b) {
-                final aw = (a['preferredWeight'] ?? 0) as num;
-                final bw = (b['preferredWeight'] ?? 0) as num;
-                return aw >= bw ? a : b;
-              })
-              as Map<String, dynamic>;
-
-      final mtProps = mt['properties'] as Map<String, dynamic>?;
-      if (mtProps == null) return null;
-
-      return _buildItem(featureMap, mtProps);
+      final (_, item) = await fetchCmtHttp('usgsCmtDetail',
+          Uri.parse('$_detailUrl$eventId'), featureMap, _detailHttp,
+          timeout: const Duration(seconds: 15));
+      if (item != null) {
+        final cnPlace = getFEName(
+          item['latitude'] as double,
+          item['longitude'] as double,
+        );
+        if (cnPlace.isNotEmpty) item['location'] = cnPlace;
+      }
+      return item;
     } catch (e) {
       print('USGS CMT detail error: $e');
       return null;
     }
+  }
+
+  static Map<String, dynamic>? _parseDetailResponse(
+    (AuxHttpBody, Map<String, dynamic>) raw,
+  ) {
+    final data = decodeApiJsonResponse(auxResponse(raw.$1));
+    final props = data['properties'] as Map<String, dynamic>?;
+    if (props == null) return null;
+
+    final products = props['products'] as Map<String, dynamic>?;
+    if (products == null) return null;
+
+    final mtList = products['moment-tensor'] as List?;
+    if (mtList == null || mtList.isEmpty) return null;
+
+    // 取 preferredWeight 最高的 moment-tensor 产品
+    final mt =
+        mtList.reduce((a, b) {
+              final aw = (a['preferredWeight'] ?? 0) as num;
+              final bw = (b['preferredWeight'] ?? 0) as num;
+              return aw >= bw ? a : b;
+            })
+            as Map<String, dynamic>;
+
+    final mtProps = mt['properties'] as Map<String, dynamic>?;
+    if (mtProps == null) return null;
+
+    return UsgsCmtService()._buildItem(raw.$2, mtProps);
   }
 
   /// 将 GeoJSON feature + moment-tensor 产品属性构造为事件字段 map
@@ -215,7 +235,6 @@ class UsgsCmtService {
 
       // 地名：优先 FE 中文名，fallback USGS place
       final place = feature['properties']?['place']?.toString() ?? '';
-      final cnPlace = getFEName(lat, lng);
 
       return {
         'eventId': eventId,
@@ -247,7 +266,7 @@ class UsgsCmtService {
           'doubleCoupleRatio': mtProps['percent-double-couple'],
         },
         'reviewType': reviewType,
-        'location': cnPlace.isNotEmpty ? cnPlace : place,
+        'location': place,
       };
     } catch (_) {
       return null;

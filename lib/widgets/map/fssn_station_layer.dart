@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:provider/provider.dart';
+
 import '../../core/background_station_connection.dart';
 import '../../models/fssn_station_frame.dart';
 import '../../providers/background_settings_provider.dart';
@@ -102,6 +103,9 @@ class _FssnStationLayerState extends State<FssnStationLayer>
   }
 
   @override
-  Widget build(BuildContext context) =>
-      StationDotPainterLayer(dots: _dots, sizeWithCameraZoom: true);
+  Widget build(BuildContext context) => StationDotPainterLayer(
+    traceLabel: 'fssnDots',
+    dots: _dots,
+    sizeWithCameraZoom: true,
+  );
 }

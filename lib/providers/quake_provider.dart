@@ -44,7 +44,9 @@ import '../services/windows_manager.dart';
 import '../services/database_helper.dart';
 import '../services/ntp_service.dart';
 import '../services/debug/history_replay.dart';
+import '../services/debug/map_drag_trace.dart';
 import '../services/background_service.dart';
+import '../services/hosted_source_lists.dart' show isCurrentHostedList;
 import '../services/background_event_processor.dart';
 import '../services/obs_automation_input_service.dart';
 import '../services/sources/source_manager.dart';
@@ -71,6 +73,7 @@ import '../services/sources/jian_icl_service.dart';
 import '../services/sources/chinaeew_icl_service.dart';
 import '../services/sources/sasmex_service.dart';
 import '../services/sources/kma_pews_eew_service.dart';
+import '../services/sources/rhythm_jma_service.dart';
 import '../services/sources/eqlist/eqlist_manager.dart';
 import '../services/sources/eqlist/cwa_eqlist_service.dart';
 import '../services/sources/eqlist/jma_eqlist_service.dart';
@@ -84,7 +87,8 @@ import '../services/render_information_loader.dart';
 import '../models/whews_catalog.dart';
 import '../core/utils/information_report_order.dart';
 import '../models/unified_quake_data.dart';
-import '../models/unified_event_presentation.dart' show cwaObservedFillAvailable;
+import '../models/unified_event_presentation.dart'
+    show cwaObservedFillAvailable;
 import '../models/cmt_catalog.dart';
 import '../models/eew_event_group.dart';
 import '../models/eew_history_retention.dart';
@@ -492,6 +496,9 @@ class QuakeProvider with ChangeNotifier {
         !_isSameReportEewRevision(previous, event)) {
       return;
     }
+    if (event.isEew && previous != null) {
+      _cameraEewKeys[event] = cameraEewEventKey(previous);
+    }
     _unifiedEvents.removeWhere(sameEvent);
     _unifiedEvents.insert(0, event);
     _refreshReplayPresentation();
@@ -641,17 +648,19 @@ class QuakeProvider with ChangeNotifier {
         final sources = SourceManager();
         int? findMatch(List<QuakeMessage> candidates) {
           if (candidates.isEmpty) return null;
-          return _nativeEventOwner
-              .jmaObservedMapBindings([row], candidates)
-              .single;
+          return _nativeEventOwner.jmaObservedMapBindings([
+            row,
+          ], candidates).single;
         }
 
         if (sources.isSourceEnabled('Wolfx')) {
           final running = sources
               .getSource<WolfxService>()
               ?.readJmaObservationSnapshot();
-          final reports = await (running ??
-              (_manualWolfxDetails ??= WolfxJmaDetailFeed()).observedReports());
+          final reports =
+              await (running ??
+                  (_manualWolfxDetails ??= WolfxJmaDetailFeed())
+                      .observedReports());
           if (!selectionIsCurrent()) return;
           if (sources.isSourceEnabled('Wolfx')) {
             final candidates = [
@@ -691,7 +700,10 @@ class QuakeProvider with ChangeNotifier {
               row,
               (candidate) =>
                   selectionIsCurrent() &&
-                  matchesInformationRenderEvent(selection, _catalogInfo(candidate)),
+                  matchesInformationRenderEvent(
+                    selection,
+                    _catalogInfo(candidate),
+                  ),
             );
         if (detail != null) warnArea = CwaReportIntensities.toWarnArea(detail);
       }
@@ -1093,7 +1105,7 @@ class QuakeProvider with ChangeNotifier {
     final active = _unifiedEvents.any((e) => e.isEew && !e.isReplay);
     if (active && _stationHistoryRecording) {
       _syncStationHistoryRecordingState(true, _stationHistoryRecordingSeeds());
-      if (_eewHistory.any(
+      if (!_backgroundOwnsStationHistoryRecording && _eewHistory.any(
         (g) =>
             !g.hasStationHistory &&
             _unifiedEvents.any(
@@ -1117,8 +1129,10 @@ class QuakeProvider with ChangeNotifier {
     final capture = StationHistoryCapture.instance;
     if (active) {
       capture.addListener(_recordStationHistoryFrame);
-      for (final frame in capture.latest) {
-        _recordStationHistoryFrame(frame);
+      if (!_backgroundOwnsStationHistoryRecording) {
+        for (final frame in capture.latest) {
+          _recordStationHistoryFrame(frame);
+        }
       }
     } else {
       capture.removeListener(_recordStationHistoryFrame);
@@ -1181,14 +1195,9 @@ class QuakeProvider with ChangeNotifier {
     if (_disposed || !StationHistoryCapture.instance.isEnabled(frame.kind)) {
       return;
     }
-    if (_backgroundOwnsStationHistoryRecording) {
-      try {
-        BackgroundService().sendStationHistoryFrame(frame.toMap());
-      } catch (error) {
-        debugPrint('QuakeProvider: station history forward failed: $error');
-      }
-      return;
-    }
+    // The Android connection owner receives and archives all seven kinds
+    // before delivery. Never mirror a UI frame back into the service.
+    if (_backgroundOwnsStationHistoryRecording) return;
     var changed = false;
     for (var i = 0; i < _eewHistory.length; i++) {
       final group = _eewHistory[i];
@@ -3036,6 +3045,12 @@ class QuakeProvider with ChangeNotifier {
       BackgroundService().onForegroundQuakeEvent.listen(_handleNewQuake),
     );
     _unifiedSubscriptions.add(
+      BackgroundService().onTypedForegroundSourceList.listen((delivery) {
+        if (isCurrentHostedList(delivery))
+          _applyForegroundSourceList(delivery.frame.$1, delivery.frame.$2);
+      }),
+    );
+    _unifiedSubscriptions.add(
       BackgroundService().onForegroundSourceList.listen(
         _handleForegroundSourceList,
       ),
@@ -3136,6 +3151,11 @@ class QuakeProvider with ChangeNotifier {
         rhythmKmaEew.onUnifiedEvent.listen(_handleUnifiedEvent),
       );
     }
+    for (final rhythmJma in SourceManager().getSources<RhythmJmaService>()) {
+      _unifiedSubscriptions.add(
+        rhythmJma.onUnifiedEvent.listen(_handleUnifiedEvent),
+      );
+    }
     if (sasmexService != null) {
       _unifiedSubscriptions.add(
         sasmexService.onUnifiedEvent.listen(_handleUnifiedEvent),
@@ -3233,28 +3253,50 @@ class QuakeProvider with ChangeNotifier {
         continue;
       }
     }
-    switch (source) {
-      case 'usgs':
-        _eqlist.updateUsgsList(items);
-        break;
-      case 'emsc':
-        _eqlist.updateEmscList(items);
-        break;
-      case 'cwa':
-        _eqlist.mergeCwaList(items);
-        break;
-      case 'jma':
-        _eqlist.updateJmaList(items);
-        break;
-      case 'fssn':
-        _eqlist.updateFssnList(items);
-        break;
-      case 'fssnCmt':
-        _eqlist.updateFssnCmtList(items);
-        break;
-      case 'cenc':
-        _eqlist.updateCencList(items);
-        break;
+    _applyForegroundSourceList(source, items);
+  }
+
+  void _applyForegroundSourceList(String source, List<QuakeMessage> items) {
+    const probe = bool.fromEnvironment('RQ_TRACE_SOURCE_LIST_MERGE');
+    final trace =
+        probe &&
+        MapDragTrace.enabled &&
+        MapDragTrace.begin(switch (source) {
+          'usgs' => 'RQ/sourceList.merge.usgs',
+          'emsc' => 'RQ/sourceList.merge.emsc',
+          'cwa' => 'RQ/sourceList.merge.cwa',
+          'jma' => 'RQ/sourceList.merge.jma',
+          'fssn' => 'RQ/sourceList.merge.fssn',
+          'fssnCmt' => 'RQ/sourceList.merge.fssnCmt',
+          'cenc' => 'RQ/sourceList.merge.cenc',
+          _ => 'RQ/sourceList.merge.other',
+        });
+    try {
+      switch (source) {
+        case 'usgs':
+          _eqlist.updateUsgsList(items);
+          break;
+        case 'emsc':
+          _eqlist.updateEmscList(items);
+          break;
+        case 'cwa':
+          _eqlist.mergeCwaList(items);
+          break;
+        case 'jma':
+          _eqlist.updateJmaList(items);
+          break;
+        case 'fssn':
+          _eqlist.updateFssnList(items);
+          break;
+        case 'fssnCmt':
+          _eqlist.updateFssnCmtList(items);
+          break;
+        case 'cenc':
+          _eqlist.updateCencList(items);
+          break;
+      }
+    } finally {
+      if (probe) MapDragTrace.end(trace);
     }
   }
 
@@ -3409,10 +3451,7 @@ class QuakeProvider with ChangeNotifier {
     ObsAutomationInputService().emitTsunamiEvent(next);
   }
 
-  bool _scheduleTsunamiInformationExpiry(
-    TsunamiMessage tsunami,
-    DateTime now,
-  ) {
+  bool _scheduleTsunamiInformationExpiry(TsunamiMessage tsunami, DateTime now) {
     _tsunamiInformationExpiryTimers.remove(tsunami.source)?.cancel();
     final deadline = tsunami.displayUntilUtc;
     if (deadline == null) return false;
@@ -3862,6 +3901,13 @@ class QuakeProvider with ChangeNotifier {
     return '$source|${_unifiedCanonicalEventId(event)}';
   }
 
+  final _cameraEewKeys = Expando<String>();
+
+  /// Keep the camera identity when admission replaces a bulletin, including
+  /// a continuation accepted under a different delivery ID.
+  String cameraEewEventKey(UnifiedQuakeData event) =>
+      _cameraEewKeys[event] ??= _unifiedEventKey(event);
+
   @visibleForTesting
   String unifiedEventKeyForTest(UnifiedQuakeData event) {
     return _unifiedEventKey(event);
@@ -4270,7 +4316,7 @@ class QuakeProvider with ChangeNotifier {
     return QuakeMessage(
       source: source,
       eventId: event.eventId,
-      location: event.hypocenter,
+      location: event.displayHypocenter,
       magnitude: event.magnitude,
       latitude: event.lat ?? double.nan,
       longitude: event.lng ?? double.nan,
@@ -4391,6 +4437,10 @@ class QuakeProvider with ChangeNotifier {
         oldEvent.maxIntensity == event.maxIntensity &&
         oldEvent.className == event.className &&
         oldEvent.warnArea == event.warnArea &&
+        listEquals(
+          oldEvent.reportedMaxIntensityAreas,
+          event.reportedMaxIntensityAreas,
+        ) &&
         oldEvent.isWarn == event.isWarn &&
         oldEvent.isFinal == event.isFinal &&
         oldEvent.isAssumption == event.isAssumption &&
@@ -5038,11 +5088,20 @@ class QuakeProvider with ChangeNotifier {
     return stored.reduce(math.max);
   }
 
+  // A WHEWS KMA aggregate restores display state, not a new alert. Android's
+  // system notification and popup already recognize the same snapshot marker.
+  static bool _isWhewsKmaEewSnapshot(UnifiedQuakeData event) =>
+      event.source == 'kmaEew' &&
+      event.origin == WhewsService.adapterOrigin &&
+      event.isEew &&
+      event.isSnapshot;
+
   void _handleUnifiedEvent(
     UnifiedQuakeData event, {
     bool alreadyAccepted = false,
     bool suppressEffects = false,
   }) {
+    suppressEffects = suppressEffects || _isWhewsKmaEewSnapshot(event);
     // Unknown source contracts are kept in raw diagnostics only. Apply this
     // gate before either Dart or Rust unified pipelines so the native path
     // cannot reintroduce an unadapted card.
@@ -5499,6 +5558,9 @@ class QuakeProvider with ChangeNotifier {
           ? _mergeUnifiedInfoEvent(oldEvent, event)
           : event;
       final acceptedEvent = nextEvent.copyWith(arrivedAt: arrivedAt);
+      if (acceptedEvent.isEew) {
+        _cameraEewKeys[acceptedEvent] = cameraEewEventKey(oldEvent);
+      }
       _unifiedEvents[existingIndex] = acceptedEvent;
       _syncStationHistoryRecording();
       _domesticEewEffects.observe(acceptedEvent);
@@ -6033,7 +6095,7 @@ class QuakeProvider with ChangeNotifier {
   /// 与统一 UI 使用同一事件时间语义：originTime 视为来源本地时间，
   /// 通过 timeZone 转成 UTC 后与 NTP 校时比较。没有可用的走时表、定位或
   /// 震源坐标时不猜测传播速度，直接不播报。
-  int? _unifiedSCountdownForVoice(UnifiedQuakeData event) {
+  int? unifiedSCountdown(UnifiedQuakeData event) {
     final position = LocationService().currentPosition;
     if (position == null || event.originTime == null) return null;
     return _calculateUnifiedSCountdown(
@@ -6210,9 +6272,14 @@ class QuakeProvider with ChangeNotifier {
         ? (_unifiedEvents.where((e) => e.isEew && !e.isReplay).firstOrNull ??
               selected)
         : selected;
-    if (event == null || !event.isEew || event.isCanceled) return;
+    if (event == null ||
+        !event.isEew ||
+        event.isCanceled ||
+        _isWhewsKmaEewSnapshot(event)) {
+      return;
+    }
 
-    final countdown = _unifiedSCountdownForVoice(event);
+    final countdown = unifiedSCountdown(event);
     if (countdown == null) return;
 
     if (!_hasStrongLocalIntensityForUnifiedCountdownAtCurrentLocation(event)) {
@@ -6334,7 +6401,9 @@ class QuakeProvider with ChangeNotifier {
       return QuakeTime.calcPassedSecondsUnified(event, now: _eewClock());
     }
     final bulletin = event.isJmaLpgm ? event.jmaLpgmBulletin : null;
-    final stamp = bulletin?.publishedAt == null ? null : bulletin?.freshnessTime;
+    final stamp = bulletin?.publishedAt == null
+        ? null
+        : bulletin?.freshnessTime;
     if (stamp != null) {
       return (_eewClock().difference(stamp).inSeconds).clamp(0, 999999);
     }

@@ -62,6 +62,7 @@ export 'package:flutter_map/src/map/camera/camera_constraint.dart';
 export 'package:flutter_map/src/map/camera/camera_fit.dart';
 export 'package:flutter_map/src/map/controller/map_controller.dart';
 export 'package:flutter_map/src/map/controller/map_controller_impl.dart';
+export 'package:flutter_map/src/map/inherited_model.dart';
 export 'package:flutter_map/src/map/options/cursor_keyboard_rotation.dart';
 export 'package:flutter_map/src/map/options/interaction.dart';
 export 'package:flutter_map/src/map/options/keyboard.dart';

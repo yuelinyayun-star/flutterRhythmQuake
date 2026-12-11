@@ -37,12 +37,14 @@ class MapInteractiveViewer extends StatefulWidget {
 
   /// Reference to the [MapControllerImpl].
   final MapControllerImpl controller;
+  final bool externalPointerGestures;
 
   /// Create a new [MapInteractiveViewer] instance.
   const MapInteractiveViewer({
     super.key,
     required this.builder,
     required this.controller,
+    this.externalPointerGestures = false,
   });
 
   @override
@@ -335,18 +337,19 @@ class MapInteractiveViewerState extends State<MapInteractiveViewer>
 
   @override
   Widget build(BuildContext context) {
+    final external = widget.externalPointerGestures;
     return Focus(
       debugLabel: 'FlutterMap',
       autofocus: _interactionOptions.keyboardOptions.autofocus,
       focusNode: _keyboardListenerFocusNode,
       onKeyEvent: _onKeyEvent,
       child: Listener(
-        onPointerDown: _onPointerDown,
-        onPointerUp: _onPointerUp,
-        onPointerCancel: _onPointerCancel,
-        onPointerHover: _onPointerHover,
-        onPointerMove: _onPointerMove,
-        onPointerSignal: _onPointerSignal,
+        onPointerDown: external ? null : _onPointerDown,
+        onPointerUp: external ? null : _onPointerUp,
+        onPointerCancel: external ? null : _onPointerCancel,
+        onPointerHover: external ? null : _onPointerHover,
+        onPointerMove: external ? null : _onPointerMove,
+        onPointerSignal: external ? null : _onPointerSignal,
         child: PositionedTapDetector2(
           controller: _positionedTapController,
           onTap: _handleTap,
@@ -358,12 +361,8 @@ class MapInteractiveViewerState extends State<MapInteractiveViewer>
                   ? null
                   : Duration.zero,
           child: RawGestureDetector(
-            gestures: _gestures,
-            child: widget.builder(
-              context,
-              widget.controller.options,
-              widget.controller.camera,
-            ),
+            gestures: external ? const {} : _gestures,
+            child: widget.builder(context, _options, _camera),
           ),
         ),
       ),

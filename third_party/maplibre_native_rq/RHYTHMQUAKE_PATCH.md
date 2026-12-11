@@ -1,0 +1,1 @@
+Upstream published maplibre_native 0.4.1 (see LICENSE). Only two read-only weather raster readiness/viewport helpers in lib/src/style_controller.dart; published package workspace setting removed for local override. No native runtime binary or texture backend override.

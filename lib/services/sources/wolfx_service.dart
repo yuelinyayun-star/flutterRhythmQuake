@@ -25,6 +25,8 @@
 /// 5. 通过回调通知上层应用
 
 import 'dart:async';
+import 'dart:isolate' show TransferableTypedData;
+import 'hosted_wolfx_ingress.dart';
 import 'api_json_decoder.dart';
 import 'dart:convert';
 
@@ -46,6 +48,29 @@ import '../../models/tsunami_message.dart';
 /// 继承自 BaseSourceService，实现 Wolfx API 的具体逻辑。
 /// 负责管理 WebSocket 连接、消息解析和数据分发。
 class WolfxService extends BaseSourceService {
+  WolfxService({this.hostedList, this.hostedCenc = false});
+  final void Function(String, TransferableTypedData)? hostedList;
+  final bool hostedCenc;
+  late final _ingress = HostedWolfxIngress(_acceptHosted, (error) {
+    print('Wolfx 数据解析异常: $error');
+  });
+  void _acceptHosted(int serial, WolfxIngressFrame msg) {
+    final channel = _channel;
+    if (channel == null || !_isActiveConnection(channel, serial)) return;
+    if (msg.type == 'cenc_eqlist') {
+      final first = msg.firstEntry;
+      if (first != null) _emitUnified('cencEqlist', first);
+      if (msg.listBytes != null && _lastPublishedCencEqlist != msg.raw) {
+        hostedList!('cenc', msg.listBytes!);
+        _lastPublishedCencEqlist = msg.raw;
+      }
+    } else if (msg.type == 'jma_eqlist') {
+      if (msg.listBytes != null) hostedList!('jma', msg.listBytes!);
+    } else {
+      _dispatch(msg.raw, channel, serial, decoded: msg.payload);
+    }
+  }
+
   late final _jmaDetail = WolfxJmaDetailFeed(onReport: emitUnified);
 
   Future<List<UnifiedQuakeData>>? readJmaObservationSnapshot() =>
@@ -147,7 +172,14 @@ class WolfxService extends BaseSourceService {
           }
           _retryCount = 0;
           onStatusChanged?.call(SourceStatus.connected);
-          _dispatch(data, newChannel, serial);
+          if (hostedList == null) {
+            _dispatch(data, newChannel, serial);
+          } else if (data is String) {
+            _ingress.add(serial, hostedCenc, data);
+          } else {
+            // The existing wire decoder accepts JSON text, never binary frames.
+            print('Wolfx 数据解析异常: expected JSON text');
+          }
         },
         onDone: () {
           if (!_isActiveConnection(newChannel, serial)) return;
@@ -218,9 +250,14 @@ class WolfxService extends BaseSourceService {
   ///
   /// 参数：
   /// - [data]: 原始消息数据
-  void _dispatch(dynamic data, WebSocketChannel channel, int connectionSerial) {
+  void _dispatch(
+    dynamic data,
+    WebSocketChannel channel,
+    int connectionSerial, {
+    Map<String, dynamic>? decoded,
+  }) {
     try {
-      final json = decodeApiJson(data);
+      final json = decoded ?? decodeApiJson(data);
       if (json is! Map<String, dynamic>) return;
       final rawPayload = data is String ? data : jsonEncode(json);
 
@@ -272,7 +309,8 @@ class WolfxService extends BaseSourceService {
             _emitUnified('cencEqlist', Map<String, dynamic>.from(firstEntry));
           }
           final publishCencList = onCencEqlistUpdated;
-          if (publishCencList != null && rawPayload != _lastPublishedCencEqlist) {
+          if (publishCencList != null &&
+              rawPayload != _lastPublishedCencEqlist) {
             final items = QuakeEventAdapter.convertWolfxCencEqlist(json);
             if (items.isNotEmpty) {
               publishCencList(items);
@@ -391,6 +429,7 @@ class WolfxService extends BaseSourceService {
   /// 设置手动关闭标志，避免触发自动重连。
   @override
   void disconnect() {
+    if (hostedList != null) _ingress.close();
     _jmaDetail.stop();
     _isManualClose = true;
     _connectionSerial++;

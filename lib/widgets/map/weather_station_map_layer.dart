@@ -2,13 +2,16 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
+
 import 'package:flutter/foundation.dart' show listEquals, visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:maplibre/maplibre.dart' as ml;
 
 import '../../services/sources/cma_local_weather_service.dart';
 import '../../services/sources/precipitation_stations_service.dart';
+import 'vector_basemap_gpu_overlays.dart';
 
 /// 气象站展示模式
 enum WeatherStationDisplayMode {
@@ -83,7 +86,246 @@ class WeatherStationMapLayer extends StatefulWidget {
   State<WeatherStationMapLayer> createState() => _WeatherStationMapLayerState();
 }
 
-class _WeatherStationMapLayerState extends State<WeatherStationMapLayer> {
+// Shared native station atlas and zoom split. Camera movement never edits the
+// point source: only coordinates/readings or target pixel density do.
+mixin _StationGpu<T extends StatefulWidget> on State<T> {
+  static int _nextGpuGroupSeq = 0;
+  String get _stationGroupPrefix;
+  late final String _gpuGroupId =
+      '${_stationGroupPrefix}_${++_nextGpuGroupSeq}';
+  VectorBasemapGpuOverlayController? _activeGpuController;
+  Object? _gpuUploadedStations;
+  List<_StationReading>? _gpuUploadedReadings;
+  double? _gpuUploadedDpr;
+  bool _gpuCommitted = false;
+  int _gpuSyncGeneration = 0;
+
+  void _disposeGpuStations() {
+    _gpuSyncGeneration++;
+    final controller = _activeGpuController;
+    _activeGpuController = null;
+    if (controller != null && !controller.isDisposed) {
+      unawaited(controller.removeGroup(_gpuGroupId));
+    }
+  }
+
+  void _syncGpuStations(
+    BuildContext context,
+    Object stations,
+    int stationCount,
+    (double, double) Function(int index) location,
+    List<_StationReading> readings,
+    double ratio,
+  ) {
+    final gpuScope = VectorBasemapGpuOverlayScope.maybeOf(context);
+    final controller = gpuScope != null && !gpuScope.controller.isDisposed
+        ? gpuScope.controller
+        : null;
+
+    if (!identical(controller, _activeGpuController)) {
+      final previous = _activeGpuController;
+      _activeGpuController = controller;
+      _gpuUploadedStations = null;
+      _gpuUploadedReadings = null;
+      _gpuUploadedDpr = null;
+      _gpuCommitted = false;
+      _gpuSyncGeneration++;
+      if (previous != null && !previous.isDisposed) {
+        unawaited(previous.removeGroup(_gpuGroupId));
+      }
+    }
+
+    if (controller == null) return;
+
+    if (stationCount == 0 || readings.isEmpty) {
+      if (_gpuCommitted || _gpuUploadedReadings != null) {
+        _gpuUploadedStations = null;
+        _gpuUploadedReadings = null;
+        _gpuCommitted = false;
+        _gpuSyncGeneration++;
+        unawaited(controller.removeGroup(_gpuGroupId));
+      }
+      return;
+    }
+
+    final dpr = ((ratio * 2).round() / 2).clamp(1.0, 3.0);
+    if (_gpuUploadedDpr == dpr &&
+        identical(_gpuUploadedStations, stations) &&
+        identical(_gpuUploadedReadings, readings)) {
+      return;
+    }
+    _gpuUploadedStations = stations;
+    _gpuUploadedReadings = readings;
+    _gpuUploadedDpr = dpr;
+    final generation = ++_gpuSyncGeneration;
+
+    final imageBuilders =
+        <
+          String,
+          FutureOr<({ui.Image image, double pixelRatio, bool sdf})> Function()
+        >{};
+    final features = <Map<String, Object?>>[];
+    final count = math.min(stationCount, readings.length);
+    for (var i = 0; i < count; i++) {
+      final (latitude, longitude) = location(i);
+      final reading = readings[i];
+      if (!latitude.isFinite || !longitude.isFinite) continue;
+      final hex = VectorBasemapGpuOverlayController.rgbHex(reading.color);
+      String? labelImgId;
+      if (reading.label != null && reading.label!.isNotEmpty) {
+        labelImgId =
+            'rq_ws_${reading.color.toARGB32().toRadixString(16)}_${reading.label.hashCode}_${reading.windPointer?.dx.round() ?? 0}_${reading.windPointer?.dy.round() ?? 0}@${dpr.toStringAsFixed(1)}';
+        if (!controller.hasRegisteredImage(labelImgId) &&
+            !imageBuilders.containsKey(labelImgId)) {
+          final r = reading;
+          imageBuilders[labelImgId] = () =>
+              _rasterizeWeatherStationBadge(r, dpr);
+        }
+      }
+      features.add({
+        'type': 'Feature',
+        'geometry': {
+          'type': 'Point',
+          'coordinates': [longitude, latitude],
+        },
+        'properties': {'c': hex, 'img': ?labelImgId},
+      });
+    }
+
+    const labelMinMlZoom = WeatherStationMapLayer.labelMinZoom - 1.0;
+    unawaited(
+      Future<bool>(() async {
+        if (imageBuilders.isNotEmpty) {
+          final ok = await controller.ensureImages(imageBuilders);
+          if (!ok) return false;
+        }
+        if (!mounted || generation != _gpuSyncGeneration) return false;
+        return controller.upsertGeoJsonGroup(
+          groupId: _gpuGroupId,
+          slot: VectorBasemapGpuLayerSlot.weatherStations,
+          data: ml.GeoJsonData.json({
+            'type': 'FeatureCollection',
+            'features': features,
+          }),
+          buildLayers: (sourceId) => [
+            ml.CircleStyleLayer(
+              id: 'rq_lyr_${_gpuGroupId}_dots',
+              sourceId: sourceId,
+              maxZoom: labelMinMlZoom,
+              color: const ml.Expression<Color>.raw(['get', 'c']),
+              radius: const ml.Literal(3.0),
+              blur: const ml.Literal(0.0),
+              pitchAlignment: const ml.Literal(
+                ml.CirclePitchAlignment.viewport,
+              ),
+              pitchScale: const ml.Literal(ml.CirclePitchScale.viewport),
+            ),
+            ml.CircleStyleLayer(
+              id: 'rq_lyr_${_gpuGroupId}_dots_nolbl',
+              sourceId: sourceId,
+              minZoom: labelMinMlZoom,
+              filter: const ml.Expression<bool>.raw([
+                '!',
+                ['has', 'img'],
+              ]),
+              color: const ml.Expression<Color>.raw(['get', 'c']),
+              radius: const ml.Literal(3.0),
+              blur: const ml.Literal(0.0),
+              pitchAlignment: const ml.Literal(
+                ml.CirclePitchAlignment.viewport,
+              ),
+              pitchScale: const ml.Literal(ml.CirclePitchScale.viewport),
+            ),
+            ml.SymbolStyleLayer(
+              id: 'rq_lyr_${_gpuGroupId}_labels',
+              sourceId: sourceId,
+              minZoom: labelMinMlZoom,
+              filter: const ml.Expression<bool>.raw(['has', 'img']),
+              iconImage: const ml.Expression<String>.raw(['get', 'img']),
+              iconAllowOverlap: const ml.Literal(true),
+              iconIgnorePlacement: const ml.Literal(true),
+              iconAnchor: const ml.Literal(ml.IconAnchor.left),
+              iconOffset: const ml.Literal(Offset(-8, 0)),
+              iconPitchAlignment: const ml.Literal(
+                ml.IconPitchAlignment.viewport,
+              ),
+              iconRotationAlignment: const ml.Literal(
+                ml.IconRotationAlignment.viewport,
+              ),
+            ),
+          ],
+        );
+      }).then((ok) {
+        if (!mounted ||
+            generation != _gpuSyncGeneration ||
+            !identical(controller, _activeGpuController)) {
+          return;
+        }
+        if (ok != _gpuCommitted) {
+          setState(() => _gpuCommitted = ok);
+        }
+      }),
+    );
+  }
+
+  static ({ui.Image image, double pixelRatio, bool sdf})
+  _rasterizeWeatherStationBadge(_StationReading reading, double dpr) {
+    final label = reading.label ?? '';
+    final tp = TextPainter(
+      text: TextSpan(
+        text: label,
+        style: const TextStyle(
+          color: Colors.white,
+          fontSize: 10,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    final logicalW = 8.0 + 10.0 + tp.width + 4.0;
+    final logicalH = math.max(16.0, tp.height + 6.0);
+    final pxW = math.max(1, (logicalW * dpr).ceil());
+    final pxH = math.max(1, (logicalH * dpr).ceil());
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder)..scale(dpr, dpr);
+    final cy = logicalH / 2;
+    final marker = Paint()
+      ..color = reading.color
+      ..strokeWidth = 1.5;
+    canvas.drawCircle(Offset(8.0, cy), 3.0, marker);
+    if (reading.windPointer case final pointer?) {
+      canvas.drawLine(
+        Offset(8.0, cy),
+        Offset(8.0 + pointer.dx, cy + pointer.dy),
+        marker,
+      );
+    }
+    final textOffset = Offset(15.0, cy - tp.height / 2);
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        (textOffset & tp.size).inflate(2),
+        const Radius.circular(2),
+      ),
+      Paint()..color = const Color(0xDD1E1E1E),
+    );
+    tp.paint(canvas, textOffset);
+    tp.dispose();
+    final picture = recorder.endRecording();
+    final image = picture.toImageSync(pxW, pxH);
+    picture.dispose();
+    return (image: image, pixelRatio: dpr, sdf: false);
+  }
+}
+
+class _WeatherStationMapLayerState extends State<WeatherStationMapLayer>
+    with _StationGpu<WeatherStationMapLayer> {
+  @override
+  String get _stationGroupPrefix => 'wsta';
+  (double, double) _location(int index) {
+    final station = widget.stations[index];
+    return (station.latitude, station.longitude);
+  }
+
   Timer? _preloadTimer;
   List<CmaStationSummary>? _stations;
   Crs? _crs;
@@ -127,6 +369,7 @@ class _WeatherStationMapLayerState extends State<WeatherStationMapLayer> {
 
   @override
   void dispose() {
+    _disposeGpuStations();
     _preloadTimer?.cancel();
     _readingAtlas.dispose();
     _markerAtlas.dispose();
@@ -137,19 +380,17 @@ class _WeatherStationMapLayerState extends State<WeatherStationMapLayer> {
   Widget build(BuildContext context) {
     if (widget.stations.isEmpty) {
       _preloadTimer?.cancel();
+      _syncGpuStations(context, widget.stations, 0, _location, const [], 1.0);
       _readingAtlas.dispose();
       _markerAtlas.dispose();
       return const SizedBox.shrink();
     }
     final camera = MapCamera.of(context);
-    if (_crs != camera.crs || !identical(_stations, widget.stations)) {
-      _projected = [
-        for (final station in widget.stations)
-          camera.projectAtZoom(LatLng(station.latitude, station.longitude), 0),
-      ];
-      _crs = camera.crs;
+    if (!identical(_stations, widget.stations)) {
       _stations = widget.stations;
       _observations = null;
+      _crs = null;
+      _projected = const [];
     }
     _scheduleViewportPreload(camera);
     final ratio = MediaQuery.devicePixelRatioOf(context);
@@ -159,6 +400,31 @@ class _WeatherStationMapLayerState extends State<WeatherStationMapLayer> {
       valueListenable: CmaLocalWeatherService.stationObservationMapNotifier,
       builder: (context, observations, _) {
         _prepareReadings(observations);
+        _syncGpuStations(
+          context,
+          widget.stations,
+          widget.stations.length,
+          _location,
+          _readings,
+          ratio,
+        );
+        if (VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) {
+          _crs = null;
+          _projected = const [];
+          _readingAtlas.dispose();
+          _markerAtlas.dispose();
+          return const SizedBox.shrink();
+        }
+        if (_crs != camera.crs) {
+          _projected = [
+            for (final station in widget.stations)
+              camera.projectAtZoom(
+                LatLng(station.latitude, station.longitude),
+                0,
+              ),
+          ];
+          _crs = camera.crs;
+        }
         final sprites = showLabels
             ? _readingAtlas.prepare(_readings, ratio)
             : _markerAtlas.prepare(_markers, ratio);
@@ -192,7 +458,10 @@ class PrecipitationStationsLayer extends StatefulWidget {
       _PrecipitationStationsLayerState();
 }
 
-class _PrecipitationStationsLayerState extends State<PrecipitationStationsLayer> {
+class _PrecipitationStationsLayerState extends State<PrecipitationStationsLayer>
+    with _StationGpu<PrecipitationStationsLayer> {
+  @override
+  String get _stationGroupPrefix => 'precip_stations';
   late final _source = widget.service ?? PrecipitationStationsService();
   final _cache = <DateTime, Float64List>{};
   final _atlas = _WeatherStationAtlas();
@@ -246,6 +515,7 @@ class _PrecipitationStationsLayerState extends State<PrecipitationStationsLayer>
   @override
   void dispose() {
     _cancel();
+    _disposeGpuStations();
     _source.close();
     _atlas.dispose();
     super.dispose();
@@ -255,15 +525,17 @@ class _PrecipitationStationsLayerState extends State<PrecipitationStationsLayer>
   Widget build(BuildContext context) {
     final rows = _rows;
     if (rows == null || rows.isEmpty) {
+      _syncGpuStations(context, const [], 0, (_) => (0.0, 0.0), const [], 1.0);
       _atlas.dispose();
+      _prepared = null;
+      _projected = const [];
+      _labels = const [];
+      _markers = const [];
+      _crs = null;
       return const SizedBox.shrink();
     }
-    final camera = MapCamera.of(context);
-    if (!identical(_prepared, rows) || camera.crs != _crs) {
-      _projected = [
-        for (var i = 0; i < rows.length; i += 3)
-          camera.projectAtZoom(LatLng(rows[i], rows[i + 1]), 0),
-      ];
+    if (!identical(_prepared, rows)) {
+      _crs = null;
       _labels = [
         for (var i = 2; i < rows.length; i += 3)
           (
@@ -277,6 +549,28 @@ class _PrecipitationStationsLayerState extends State<PrecipitationStationsLayer>
           (label: null, color: label.color, windPointer: null),
       ];
       _prepared = rows;
+    }
+    final ratio = MediaQuery.devicePixelRatioOf(context);
+    _syncGpuStations(
+      context,
+      rows,
+      rows.length ~/ 3,
+      (i) => (rows[i * 3], rows[i * 3 + 1]),
+      _labels,
+      ratio,
+    );
+    if (VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) {
+      _atlas.dispose();
+      _projected = const [];
+      _crs = null;
+      return const SizedBox.shrink();
+    }
+    final camera = MapCamera.of(context);
+    if (_crs != camera.crs) {
+      _projected = [
+        for (var i = 0; i < rows.length; i += 3)
+          camera.projectAtZoom(LatLng(rows[i], rows[i + 1]), 0),
+      ];
       _crs = camera.crs;
     }
     final sprites = _atlas.prepare(

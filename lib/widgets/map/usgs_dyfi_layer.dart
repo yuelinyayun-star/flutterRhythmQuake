@@ -1,14 +1,18 @@
 import 'dart:convert';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:intl/intl.dart' show DateFormat;
 import 'package:latlong2/latlong.dart' show LatLng;
+
 import '../../core/intensity_class.dart';
 import '../../core/utils/quake_time.dart';
 import '../../core/utils/world_wrap.dart';
 import '../../models/usgs_dyfi.dart';
 import 'usgs_dyfi_focus.dart';
+import 'cut17_product_geojson_group.dart';
+import 'vector_basemap_gpu_overlays.dart';
 
 /// The existing unified-card palette, applied to original CDI values.
 Color dyfiColor(double? cdi) =>
@@ -224,6 +228,26 @@ class DyfiCountriesPainter extends CustomPainter {
       old.polygons != polygons || old.camera != camera;
 }
 
+/// Nonpainting hit geometry. Hit testing runs on demand against the same
+/// native-presented MapCamera/world copy that the map owner exposes.
+class _DyfiPickOnly extends UsgsDyfiGridPainter {
+  _DyfiPickOnly({required super.frame, required super.camera});
+  @override
+  void paint(Canvas canvas, Size size) {}
+}
+
+List<Map<String, Object?>> dyfiNativeFeatures(UsgsDyfiFrame frame) => [
+  for (final (index, cell) in (frame.cells ?? const <UsgsDyfiCell>[]).indexed)
+    productFeature('Polygon', productRings(cell.rings), {
+      'cellIndex': index,
+      'fc': VectorBasemapGpuOverlayController.rgbHex(dyfiColor(cell.cdi)),
+      'fo': .7,
+      'bc': '#172129',
+      'bo': 187 / 255,
+      'bw': .8,
+    }),
+];
+
 class UsgsDyfiGridLayer extends StatelessWidget {
   const UsgsDyfiGridLayer({
     super.key,
@@ -234,12 +258,38 @@ class UsgsDyfiGridLayer extends StatelessWidget {
   final bool interactive;
   @override
   Widget build(BuildContext context) {
+    final native = VectorBasemapGpuOverlayScope.useNativeLayersOf(context);
+    if (native) {
+      return ProductGeoJsonGroup(
+        group: 'usgsDyfi',
+        slot: VectorBasemapGpuLayerSlot.usgsDyfi,
+        revision: frame,
+        features: () => dyfiNativeFeatures(frame),
+        layers: productPolygonLayers,
+        whenCommitted: interactive
+            ? Builder(
+                builder: (c) => _interactiveLayer(
+                  c,
+                  _DyfiPickOnly(frame: frame, camera: MapCamera.of(c)),
+                ),
+              )
+            : null,
+      );
+    }
     final painter = UsgsDyfiGridPainter(
       frame: frame,
       camera: MapCamera.of(context),
     );
+    if (!interactive) {
+      return IgnorePointer(
+        child: CustomPaint(size: Size.infinite, painter: painter),
+      );
+    }
+    return _interactiveLayer(context, painter);
+  }
+
+  Widget _interactiveLayer(BuildContext context, UsgsDyfiGridPainter painter) {
     final layer = CustomPaint(size: Size.infinite, painter: painter);
-    if (!interactive) return IgnorePointer(child: layer);
     return GestureDetector(
       onTapUp: (details) {
         final cell = painter.cellAt(details.localPosition);
@@ -377,7 +427,10 @@ class UsgsDyfiMiniMap extends StatelessWidget {
               );
             },
           ),
-          UsgsDyfiGridLayer(frame: frame, interactive: false),
+          VectorBasemapOverlayBackendScope(
+            useNativeLayers: false,
+            child: UsgsDyfiGridLayer(frame: frame, interactive: false),
+          ),
         ],
       ),
     ),

@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../../hosted_catalogue_trace.dart';
 import '../api_json_decoder.dart';
 
 import 'package:http/http.dart' as http;
@@ -11,6 +12,9 @@ class CencEqlistService {
   static final CencEqlistService _instance = CencEqlistService._internal();
   factory CencEqlistService() => _instance;
   CencEqlistService._internal();
+
+  /// Independent instance per hosted configuration (including in-flight HTTP).
+  CencEqlistService.hosted();
 
   static const String _url = 'https://api.wolfx.jp/cenc_eqlist.json';
 
@@ -47,12 +51,18 @@ class CencEqlistService {
         return;
       }
 
-      final data = decodeApiJsonResponse(resp);
+      final data = measureCatalogueParse(
+        'cenc.decode',
+        () => decodeApiJsonResponse(resp),
+      );
       if (data is! Map) return;
       onStatusChanged?.call(true);
 
-      final items = QuakeEventAdapter.convertWolfxCencEqlist(
-        Map<String, dynamic>.from(data),
+      final items = measureCatalogueParse(
+        'cenc.models',
+        () => QuakeEventAdapter.convertWolfxCencEqlist(
+          Map<String, dynamic>.from(data),
+        ),
       );
 
       if (items.isNotEmpty) {

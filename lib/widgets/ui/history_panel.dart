@@ -426,13 +426,13 @@ class _EewEventGroupCardState extends State<_EewEventGroupCard> {
                             ),
                           ),
                         ),
-                        if (event.reportNumText.isNotEmpty)
+                        if (event.displayReportNumText.isNotEmpty)
                           Padding(
                             padding: const EdgeInsets.only(left: 6),
                             child: ConstrainedBox(
                               constraints: const BoxConstraints(maxWidth: 90),
                               child: Tooltip(
-                                message: event.reportNumText,
+                                message: event.displayReportNumText,
                                 child: FittedBox(
                                   fit: BoxFit.scaleDown,
                                   child: Container(
@@ -445,7 +445,7 @@ class _EewEventGroupCardState extends State<_EewEventGroupCard> {
                                       borderRadius: BorderRadius.circular(4),
                                     ),
                                     child: Text(
-                                      event.reportNumText,
+                                      event.displayReportNumText,
                                       style: TextStyle(
                                         color: color,
                                         fontSize: 10,
@@ -474,9 +474,9 @@ class _EewEventGroupCardState extends State<_EewEventGroupCard> {
                     infoHeight,
                   ),
                   _summaryLine(
-                    _isInvestigatingHypocenter(event.hypocenter)
+                    !event.hasKmaDisplayLocation && _isInvestigatingHypocenter(event.hypocenter)
                         ? '震源 調査中'
-                        : event.hypocenter,
+                        : event.displayHypocenter,
                     infoHeight,
                   ),
                   const SizedBox(height: 2),
@@ -599,7 +599,9 @@ class _EewEventGroupCardState extends State<_EewEventGroupCard> {
     }
 
     final value = double.tryParse(intensity);
-    final display = value != null
+    final display = isKmaEewReportedZeroIntensity(event)
+        ? '0'
+        : value != null
         ? (estimated != null && value == 0
               ? '0'
               : unifiedRomanIntensityLabel(intensity))
@@ -695,7 +697,7 @@ class _EewEventGroupCardState extends State<_EewEventGroupCard> {
                     spacing: 4,
                     runSpacing: 2,
                     children: [
-                      if (report.reportNumText.isNotEmpty)
+                      if (report.displayReportNumText.isNotEmpty)
                         Container(
                           padding: const EdgeInsets.symmetric(
                             horizontal: 6,
@@ -706,7 +708,7 @@ class _EewEventGroupCardState extends State<_EewEventGroupCard> {
                             borderRadius: BorderRadius.circular(4),
                           ),
                           child: Text(
-                            report.reportNumText,
+                            report.displayReportNumText,
                             style: TextStyle(
                               color: groupColor,
                               fontSize: 10,
@@ -778,9 +780,9 @@ class _EewEventGroupCardState extends State<_EewEventGroupCard> {
                   ),
                   const SizedBox(height: 3),
                   Text(
-                    _isInvestigatingHypocenter(report.hypocenter)
+                    !report.hasKmaDisplayLocation && _isInvestigatingHypocenter(report.hypocenter)
                         ? '震源 調査中'
-                        : report.hypocenter,
+                        : report.displayHypocenter,
                     style: const TextStyle(
                       color: Colors.white,
                       fontSize: 12,
@@ -844,7 +846,7 @@ class _EewEventGroupCardState extends State<_EewEventGroupCard> {
       event,
       includeSeconds: false,
     );
-    final locationText = hypocenterInvestigating ? '' : event.hypocenter;
+    final locationText = hypocenterInvestigating ? '' : event.displayHypocenter;
     return [
       timeStr,
       magStr,

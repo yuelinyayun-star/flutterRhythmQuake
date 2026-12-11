@@ -13,9 +13,7 @@ import '../../models/unified_quake_data.dart';
 import '../../models/unified_event_presentation.dart';
 import '../../models/weather_alarm.dart';
 import '../../core/intensity_calculator.dart';
-import '../../core/intensity_class.dart';
 import '../../core/cwa_intensity_prediction.dart';
-import '../map/ka_shindo_marker_style.dart';
 import '../../core/source_estimation/source_estimate_quality.dart';
 import '../../core/source_estimation/source_estimation_models.dart';
 import '../../core/source_estimation/source_estimation_presentation.dart';
@@ -30,6 +28,7 @@ import '../../services/debug/replay_source_estimation.dart';
 import '../../core/utils/volcano_icon_assets.dart';
 import 'volcano_event_icon.dart';
 import 'ui_scale.dart';
+import 'unified_intensity_badge_style.dart';
 import 'cmt_badge.dart';
 import 'jma_eew_long_period_footer.dart';
 
@@ -1261,34 +1260,11 @@ class _AlertModuleState extends State<AlertModule> {
     }
 
     final presentation = UnifiedEventPresentation.fromEvent(event);
-    final cwaBadge = cwaEewBadgeIntensity(event);
-    if (cwaBadge != null) {
-      return _buildUnifiedListStyleBadge(
-        color: color,
-        value: CwaIntensityPrediction.labels[cwaBadge.rank],
-        label: cwaBadge.estimated ? '预估震度' : presentation.intensityLabel,
-        useShindo: true,
-      );
-    }
-    final estimatedIntensity = estimatedNewApiEewBadgeIntensity(event);
-    final forcedInfoIntensity = forcedInfoIntensityValue(event);
-    final reportedZero =
-        event.isEew &&
-        !event.useShindo &&
-        const {'Jian Project', 'WHEWS'}.contains(event.apiTypeLabel) &&
-        double.tryParse(event.maxIntensity) == 0;
+    final badge = unifiedIntensityBadgeText(event, presentation);
     return _buildUnifiedListStyleBadge(
       color: color,
-      value: estimatedIntensity == null && forcedInfoIntensity == null
-          ? (reportedZero ? '0' : presentation.intensityValue)
-          : estimatedIntensity == 0
-          ? '0'
-          : unifiedRomanIntensityLabel(
-              '${estimatedIntensity ?? forcedInfoIntensity}',
-            ),
-      label: estimatedIntensity != null || forcedInfoIntensity != null
-          ? '预估烈度'
-          : presentation.intensityLabel,
+      value: badge.value,
+      label: badge.label,
       useShindo: event.useShindo,
       longPeriodClass:
           event.eewLongPeriodClass ??
@@ -1577,51 +1553,8 @@ class _AlertModuleState extends State<AlertModule> {
 
   // Estimates affect presentation only. Keep the reported value and payload
   // intact, and use the same palette for the badge, header and card border.
-  Color _unifiedDisplayColor(UnifiedQuakeData event) {
-    final cwa = cwaEewBadgeIntensity(event);
-    if (cwa != null) {
-      return KaShindoMarkerStyle.colorForLevel(
-        CwaIntensityPrediction.markerLevels[cwa.rank],
-      );
-    }
-    final estimated = estimatedNewApiEewBadgeIntensity(event);
-    if (estimated != null) {
-      return _uicColorFromClass(intensityClassName(estimated.toDouble()));
-    }
-    final forcedInfo = forcedInfoIntensityValue(event);
-    if (forcedInfo != null) {
-      return _uicColorFromClass(intensityClassName(double.parse(forcedInfo)));
-    }
-    return _uicColorFromClass(event.className);
-  }
-
-  Color _uicColorFromClass(String className) {
-    switch (className) {
-      case 'purple':
-        return const Color(0xFF7F007F);
-      case 'dark-red':
-        return const Color(0xFFAF0000);
-      case 'red':
-        return const Color(0xFFDF0F0F);
-      case 'dark-orange':
-        return const Color(0xFFFF4F00);
-      case 'orange':
-        return const Color(0xFFFF8F00);
-      case 'yellow':
-        return const Color(0xFFF7E757);
-      case 'green':
-        return const Color(0xFF5FDF8F);
-      case 'blue':
-        return const Color(0xFF3FAFFF);
-      case 'sky-blue':
-        return const Color(0xFF5FCFFF);
-      case 'dark-gray':
-        return const Color(0xFF9F9F9F);
-      case 'gray':
-      default:
-        return const Color(0xFFCFCFCF);
-    }
-  }
+  Color _unifiedDisplayColor(UnifiedQuakeData event) =>
+      unifiedIntensityBadgeColor(event);
 
   Widget _buildWeatherAlarmCard(BuildContext context, WeatherAlarm alarm) {
     final themeColor = alarm.levelColor;

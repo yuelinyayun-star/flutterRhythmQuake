@@ -1,3 +1,4 @@
+import 'hosted_aux_parse.dart';
 import 'source_http_client.dart';
 import 'dart:async';
 import 'dart:typed_data';
@@ -171,9 +172,12 @@ class JmaSatelliteCloudService {
             debugPrint('[JmaSatellite] HTTP ${response.statusCode}');
             continue;
           }
-          final frame = jmaSatelliteFrameFromTargetTimes(
-            decodeApiJsonBytes(response.bodyBytes),
+          final frame = await HostedAuxParse.run(
+            'jmaSatelliteDirectory',
+            response.bodyBytes,
+            _frameFromBytes,
           );
+          if (!_started || session != _session) continue;
           if (frame == null) continue;
           final previous = _latestFrame;
           if (previous != null &&
@@ -256,3 +260,6 @@ JmaSatelliteCloudFrame? jmaSatelliteFrameFromTargetTimes(Object? raw) {
   }
   return latest;
 }
+
+JmaSatelliteCloudFrame? _frameFromBytes(List<int> bytes) =>
+    jmaSatelliteFrameFromTargetTimes(decodeApiJsonBytes(bytes));

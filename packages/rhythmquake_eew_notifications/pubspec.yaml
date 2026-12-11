@@ -1,0 +1,16 @@
+name: rhythmquake_eew_notifications
+description: Android EEW notification presentation for RhythmQuake.
+version: 0.0.1
+publish_to: none
+environment:
+  sdk: ^3.13.0
+  flutter: ">=3.47.0"
+dependencies:
+  flutter:
+    sdk: flutter
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: tech.rhythmquake.eew_notifications
+        pluginClass: EewNotificationsPlugin

@@ -100,7 +100,7 @@ class HistoryReplayPackage {
   }) {
     final saved = group.reports.where(group.hasReportPayload).toList();
     return HistoryReplayPackage._validated(
-      group.latest.hypocenter,
+      group.latest.displayHypocenter,
       saved,
       group.reports.length - saved.length,
       stationFrames: group.stationFrames,

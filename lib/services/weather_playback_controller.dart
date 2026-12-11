@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:typed_data';
+
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
+
 import 'native_weather_playback_catalog.dart';
 import 'sources/source_http_client.dart';
 import 'sources/web_source_proxy.dart';
@@ -103,6 +105,25 @@ class WeatherPlaybackController extends ChangeNotifier {
     return response.bodyBytes;
   }
 
+  Future<Uint8List?> _loadCatalog(int kind, int generation) async {
+    final url = _urls[kind];
+    try {
+      return await _get(url);
+    } on http.ClientException catch (error) {
+      // IOClient exposes Dart's pre-header close as a ClientException.
+      // Retry only this NSMC catalog GET, not image requests or HTTP errors.
+      if (kind != sources['nsmcSatelliteCloudLayer'] ||
+          error.message !=
+              'Connection closed before full header was received') {
+        rethrow;
+      }
+      if (_disposed || generation != _generation) return null;
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      if (_disposed || generation != _generation) return null;
+      return await _get(url);
+    }
+  }
+
   Future<void> load({bool preload = true}) async {
     if (_disposed || !supported || loading) return;
     pause(notify: false);
@@ -116,8 +137,8 @@ class WeatherPlaybackController extends ChangeNotifier {
     notifyListeners();
     try {
       final kind = sources[source]!;
-      final bytes = await _get(_urls[kind]);
-      if (_disposed || generation != _generation) return;
+      final bytes = await _loadCatalog(kind, generation);
+      if (bytes == null || _disposed || generation != _generation) return;
       entries = NativeWeatherPlaybackCatalog.parse(kind, bytes);
       index = entries.isEmpty ? 0 : entries.length - 1;
       if (entries.isEmpty) error = '上游暂未提供可播放的实况帧';

@@ -7,6 +7,32 @@ import '../models/source_status.dart';
 import 'native_background_api_policy.dart';
 import 'sources/source_manager.dart';
 
+/// Formats the Android ongoing foreground-service notification title and body
+/// from the currently active background APIs (one item per aggregated API).
+({String title, String content}) formatForegroundServiceNotification(
+  List<({BackgroundApi api, SourceStatus status})> entries,
+) {
+  if (entries.isEmpty) {
+    return (title: 'RhythmQuake 后台运行中', content: '未启用后台 API 连接');
+  }
+  final connected = entries
+      .where((entry) => entry.status == SourceStatus.connected)
+      .length;
+  final title = 'RhythmQuake 后台运行中（$connected/${entries.length} 已连接）';
+  final content = entries
+      .map((entry) => '${entry.api.label} ${_statusLabel(entry.status)}')
+      .join(' · ');
+  return (title: title, content: content);
+}
+
+String _statusLabel(SourceStatus status) => switch (status) {
+  SourceStatus.connected => '已连接',
+  SourceStatus.synchronizing => '同步中',
+  SourceStatus.connecting => '连接中',
+  SourceStatus.error => '异常',
+  SourceStatus.disconnected => '已断开',
+};
+
 /// Owns only the Android service's background API selection. The registered
 /// services still own authentication, reconnects and event processing.
 class BackgroundApiConnections {
@@ -15,12 +41,14 @@ class BackgroundApiConnections {
     required this.enabledInForeground,
     required this.setSourceEnabled,
     required this.whewsCoverageReady,
+    this.onActiveStatusChanged,
   });
 
   final Map<BackgroundApi, List<String>> sources;
   final Set<BackgroundApi> enabledInForeground;
   final void Function(String, bool) setSourceEnabled;
   final bool Function() whewsCoverageReady;
+  final VoidCallback? onActiveStatusChanged;
 
   static const _maximumSample = Duration(seconds: 15);
   static const _sampleLifetime = Duration(minutes: 15);
@@ -29,6 +57,7 @@ class BackgroundApiConnections {
   final _startedAt = <BackgroundApi, Stopwatch>{};
   final _readySamples = <BackgroundApi, (Duration, DateTime)>{};
   final _readySources = <String>{};
+  final _sourceStatuses = <String, SourceStatus>{};
   final _failureTimers = <BackgroundApi, Timer>{};
   final _ready = <BackgroundApi>{};
   final _retrying = <BackgroundApi>{};
@@ -39,6 +68,43 @@ class BackgroundApiConnections {
   bool _automatic = true;
   bool _disposed = false;
   Timer? _retryTimer;
+
+  List<({BackgroundApi api, SourceStatus status})> get activeApiStatuses => [
+    for (final api in BackgroundApi.values)
+      if (_active.contains(api)) (api: api, status: _aggregatedStatus(api)),
+  ];
+
+  SourceStatus _aggregatedStatus(BackgroundApi api) {
+    final childSources = sources[api] ?? const <String>[];
+    if (api == BackgroundApi.whews && whewsCoverageReady()) {
+      return SourceStatus.connected;
+    }
+    var hasSync = false;
+    var hasConnecting = false;
+    var hasError = false;
+    var hasAny = false;
+    for (final source in childSources) {
+      final status = _sourceStatuses[source];
+      if (status == null) continue;
+      hasAny = true;
+      switch (status) {
+        case SourceStatus.connected:
+          return SourceStatus.connected;
+        case SourceStatus.synchronizing:
+          hasSync = true;
+        case SourceStatus.connecting:
+          hasConnecting = true;
+        case SourceStatus.error:
+          hasError = true;
+        case SourceStatus.disconnected:
+          break;
+      }
+    }
+    if (hasSync) return SourceStatus.synchronizing;
+    if (hasConnecting || !hasAny) return SourceStatus.connecting;
+    if (hasError) return SourceStatus.error;
+    return SourceStatus.disconnected;
+  }
 
   void configure({
     required bool visible,
@@ -71,10 +137,19 @@ class BackgroundApiConnections {
     if (_disposed) return;
     for (final entry in sources.entries) {
       final api = entry.key;
-      if (api.feeds.isEmpty ||
-          !_active.contains(api) ||
-          !entry.value.contains(update.sourceName)) {
+      if (!entry.value.contains(update.sourceName)) {
         continue;
+      }
+      final prevStatus = _sourceStatuses[update.sourceName];
+      _sourceStatuses[update.sourceName] = update.status;
+      if (!_active.contains(api)) {
+        return;
+      }
+      if (api.feeds.isEmpty) {
+        if (prevStatus != update.status) {
+          onActiveStatusChanged?.call();
+        }
+        return;
       }
       if (update.status == SourceStatus.connected) {
         _readySources.add(update.sourceName);
@@ -101,6 +176,7 @@ class BackgroundApiConnections {
       }
       _watchFailure(api);
       _watchRecovery();
+      onActiveStatusChanged?.call();
       return;
     }
   }
@@ -126,6 +202,7 @@ class BackgroundApiConnections {
       for (final source in sources[api]!) {
         setSourceEnabled(source, false);
         _readySources.remove(source);
+        _sourceStatuses.remove(source);
       }
       _ready.remove(api);
       _startedAt.remove(api);
@@ -137,6 +214,7 @@ class BackgroundApiConnections {
         _ready.remove(api);
         for (final source in sources[api]!) {
           _readySources.remove(source);
+          _sourceStatuses[source] = SourceStatus.connecting;
         }
         if (!_visible) {
           _startedAt[api] = Stopwatch()..start();
@@ -151,6 +229,7 @@ class BackgroundApiConnections {
       }
       _watchFailure(api);
     }
+    onActiveStatusChanged?.call();
   }
 
   void _watchFailure(BackgroundApi api) {

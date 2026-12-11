@@ -192,6 +192,9 @@ extension _NativeUnifiedEvents on QuakeProvider {
           final newInfo = action[3] as bool;
           final suppress = action[4] as bool;
           final immediate = action[6] as bool;
+          if (current.isEew && previous != null) {
+            _cameraEewKeys[current] = cameraEewEventKey(previous);
+          }
           _syncStationHistoryRecording();
           _domesticEewEffects.observe(current);
           if (previous == null && current.isEew) {
@@ -269,8 +272,12 @@ extension _NativeUnifiedEvents on QuakeProvider {
           _ensureUnifiedCountdownVoiceTimer();
           _notifyNativeUnifiedListeners();
         case 'replay':
+          final previous = pool[action[3]];
+          if (event!.isEew && previous != null) {
+            _cameraEewKeys[event] = cameraEewEventKey(previous);
+          }
           _refreshReplayPresentation();
-          _announceUnifiedEvent(event!, isFirst: !(action[2] as bool));
+          _announceUnifiedEvent(event, isFirst: !(action[2] as bool));
           onUnifiedEventNotified?.call(event, action[2] as bool);
         case 'replayCleared':
           for (final id in action[1] as List) {

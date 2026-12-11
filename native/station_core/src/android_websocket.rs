@@ -271,8 +271,10 @@ pub unsafe extern "C" fn rq_ws_open(
                     }
                     Some(Command::Close(code, reason)) => {
                         let frame = CloseFrame { code: code.into(), reason: String::from_utf8_lossy(&reason).into_owned().into() };
-                        if socket.close(Some(frame)).await.is_err() { break; }
-                        closing = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+                        if tokio::time::timeout(Duration::from_millis(500), socket.close(Some(frame))).await.ok().and_then(Result::ok).is_none() {
+                            break;
+                        }
+                        closing = Some(tokio::time::Instant::now() + Duration::from_millis(500));
                     }
                     None => break,
                 },

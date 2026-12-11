@@ -3,7 +3,9 @@ import 'dart:async';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
+import 'package:maplibre/maplibre.dart' as ml;
 import '../../widgets/ui/map_backdrop_cache.dart';
+import 'map_drag_trace.dart';
 
 enum ProbePainting {
   all,
@@ -32,6 +34,69 @@ typedef ProbeCamera = ({
 /// Explicit loopback diagnostics only. Painting can be omitted while the same
 /// mounted widgets, original ingress and inference workers continue running.
 class RuntimeRenderingProbe {
+  static const mapBisectEnabled = bool.fromEnvironment('RQ_MAP_BISECT');
+  // Resident NIED dots are a diagnostic comparison only. The production path uses the verified display upload.
+  static const defaultNiedResidentDots = false;
+  static final niedResidentDots = ValueNotifier<bool>(defaultNiedResidentDots);
+
+  // All three controls apply to native style visibility, not Flutter painting.
+  static const _nativeKeys = ['japanFill', 'japanBorder', 'fdsnSymbols'];
+  static final _hiddenNative = <String>{};
+  static final _savedVisibility = <ml.StyleLayer, bool>{};
+  static ml.StyleController? _bisectStyle;
+  static String? _nativeGroup(String id) {
+    if (id == 'dataset1_fill') return 'japanFill';
+    if (id == 'dataset1_border') return 'japanBorder';
+    if (id.startsWith('rq_lyr_fdsn_')) return 'fdsnSymbols';
+    return null;
+  }
+
+  static void bindBisectStyle(ml.StyleController style) {
+    if (!mapBisectEnabled) return;
+    _bisectStyle?.layers.removeListener(_structureChanged);
+    _savedVisibility.clear();
+    _bisectStyle = style;
+    style.layers.addListener(_structureChanged);
+    _applyNative();
+  }
+
+  static void unbindBisectStyle(ml.StyleController? style) {
+    if (!identical(style, _bisectStyle)) return;
+    style?.layers.removeListener(_structureChanged);
+    _bisectStyle = null;
+    _savedVisibility.clear();
+  }
+
+  static void _structureChanged() {
+    if (_hiddenNative.isNotEmpty) scheduleMicrotask(_applyNative);
+  }
+
+  static void _applyNative() {
+    final style = _bisectStyle;
+    if (style == null || (_hiddenNative.isEmpty && _savedVisibility.isEmpty)) {
+      return;
+    }
+    _savedVisibility.removeWhere(
+      (layer, _) => !identical(style.layers[layer.id], layer),
+    );
+    for (final layer in style.layers) {
+      final group = _nativeGroup(layer.id);
+      if (group == null) continue;
+      final hide = _hiddenNative.contains(group);
+      if (hide) _savedVisibility.putIfAbsent(layer, () => layer.visible);
+      final visible = hide ? false : _savedVisibility.remove(layer);
+      if (visible != null && visible != layer.visible) {
+        layer.visible = visible;
+        MapDragTrace.mark('RQ/bisect.$group.${visible ? "show" : "hide"}');
+      }
+    }
+  }
+
+  static void _resetNative() {
+    _hiddenNative.clear();
+    _applyNative();
+  }
+
   static final painting = ValueNotifier(ProbePainting.all);
   static Object? _owner;
   static ProbeCamera Function()? _read;
@@ -69,6 +134,7 @@ class RuntimeRenderingProbe {
 
   static void unbind(Object owner) {
     if (!identical(owner, _owner)) return;
+    if (mapBisectEnabled) niedResidentDots.value = defaultNiedResidentDots;
     MapBackdropCacheHost.nativeFiltersForDiagnostics.value = true;
     _restoreBackdrops();
     _stopTimings();
@@ -84,6 +150,16 @@ class RuntimeRenderingProbe {
     final camera = _read?.call();
     return {
       'painting': painting.value.name,
+      if (mapBisectEnabled) 'niedResidentDots': niedResidentDots.value,
+      if (mapBisectEnabled)
+        'nativeStyleBisect': {
+          'bound': _bisectStyle != null,
+          'hiddenGroups': _hiddenNative.toList(),
+          'styleVisibility': {
+            for (final layer in _bisectStyle?.layers ?? const <ml.StyleLayer>[])
+              if (_nativeGroup(layer.id) != null) layer.id: layer.visible,
+          },
+        },
       'cameraFrozen': _saved != null,
       'isolatedBackdrops': _backdrops.length,
       'frames': _frames,
@@ -105,6 +181,18 @@ class RuntimeRenderingProbe {
     if (body['reset'] == true) {
       reset();
       return state;
+    }
+    for (final key in _nativeKeys) {
+      if (body.containsKey(key) && (!mapBisectEnabled || body[key] is! bool)) {
+        throw FormatException('$key needs RQ_MAP_BISECT and a boolean');
+      }
+    }
+    final resident = body['niedResidentDots'];
+    if (body.containsKey('niedResidentDots') &&
+        (!mapBisectEnabled || resident is! bool)) {
+      throw const FormatException(
+        'niedResidentDots needs RQ_MAP_BISECT and a boolean',
+      );
     }
     final mode = body['painting'];
     final selected = mode == null
@@ -136,6 +224,19 @@ class RuntimeRenderingProbe {
         autoFollow: false,
       );
       if (_read == null || _move == null) throw StateError('Map is not ready');
+    }
+    if (mapBisectEnabled &&
+        resident is bool &&
+        niedResidentDots.value != resident) {
+      niedResidentDots.value = resident;
+      MapDragTrace.mark(resident ? 'RQ/bisect.nied.on' : 'RQ/bisect.nied.off');
+    }
+    if (mapBisectEnabled && _nativeKeys.any(body.containsKey)) {
+      for (final key in _nativeKeys) {
+        if (body[key] == false) _hiddenNative.add(key);
+        if (body[key] == true) _hiddenNative.remove(key);
+      }
+      _applyNative();
     }
     if (target != null) {
       _saved ??= _read!();
@@ -222,6 +323,8 @@ class RuntimeRenderingProbe {
   }
 
   static void reset() {
+    if (mapBisectEnabled) _resetNative();
+    if (mapBisectEnabled) niedResidentDots.value = defaultNiedResidentDots;
     MapBackdropCacheHost.nativeFiltersForDiagnostics.value = true;
     _restoreBackdrops();
     _stopTimings();

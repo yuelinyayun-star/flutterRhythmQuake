@@ -1,4 +1,6 @@
 import 'dart:collection';
+
+import 'package:flutter/foundation.dart' show listEquals;
 import '../core/cwa_report_intensities.dart';
 
 import '../core/utils/quake_time.dart';
@@ -561,6 +563,10 @@ class BackgroundEventProcessor {
         oldEvent.maxIntensity == event.maxIntensity &&
         oldEvent.className == event.className &&
         oldEvent.warnArea == event.warnArea &&
+        listEquals(
+          oldEvent.reportedMaxIntensityAreas,
+          event.reportedMaxIntensityAreas,
+        ) &&
         oldEvent.isWarn == event.isWarn &&
         oldEvent.isFinal == event.isFinal &&
         oldEvent.isAssumption == event.isAssumption &&

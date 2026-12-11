@@ -10,14 +10,13 @@ import '../../models/source_status.dart';
 import '../../models/source_credential_info.dart';
 import '../../services/sources/cwa_station_service.dart';
 import '../../services/sources/fdsn_motion_service.dart';
-import '../../services/sources/fan_service.dart';
-import '../../services/sources/fssn_service.dart';
 import '../../services/sources/chinaeew_icl_service.dart';
 import '../../services/sources/jian_icl_service.dart';
 import '../../services/background_service.dart';
 import '../../services/sources/global_quake_service.dart';
 import '../../services/sources/kma_monitor.dart';
 import '../../services/sources/kma_pews_eew_service.dart';
+import '../../services/sources/rhythm_jma_service.dart';
 import '../../services/sources/nied_monitor.dart';
 import '../../services/sources/nied_yahoo_service.dart';
 import '../../services/sources/palert_service.dart';
@@ -215,30 +214,6 @@ class _SourceDashboardState extends State<SourceDashboard> {
   }
 
   Widget _buildSocketStatusRow(BuildContext context, QuakeProvider provider) {
-    final fan = SourceManager().getSource<FanService>();
-    if (fan != null && SourceManager().isSourceEnabled('FAN')) {
-      return AnimatedBuilder(
-        animation: Listenable.merge([
-          fan.authStatusNotifier,
-          fan.connectionStatusNotifier,
-        ]),
-        builder: (context, child) => _buildSocketStatusRowContent(
-          context,
-          provider,
-          fan.authStatusNotifier.value,
-          fan.connectionStatusNotifier.value,
-        ),
-      );
-    }
-    return _buildSocketStatusRowContent(context, provider, null, null);
-  }
-
-  Widget _buildSocketStatusRowContent(
-    BuildContext context,
-    QuakeProvider provider,
-    FanAuthStatus? fanAuthStatus,
-    FanConnectionStatus? fanConnectionStatus,
-  ) {
     final jianEnabled = SourceManager().isSourceEnabled('Jian Project');
     final jianAuth = provider.sourceAuthenticationStatus('Jian Project');
     final jianCredential = provider.sourceCredentialInfo('Jian Project');
@@ -255,13 +230,11 @@ class _SourceDashboardState extends State<SourceDashboard> {
       if (manager.getSource<RhythmKmaEewService>() != null &&
           manager.isSourceEnabled(RhythmKmaEewService.sourceName))
         RhythmKmaEewService.sourceName,
+      for (final rhythmJma in manager.getSources<RhythmJmaService>())
+        if (manager.isSourceEnabled(rhythmJma.name)) rhythmJma.name,
     ];
     final names = <(String, String)>[
       if (SourceManager().isSourceEnabled('Wolfx')) ('Wolfx', 'Wolfx'),
-      if (SourceManager().isSourceEnabled('FAN'))
-        (_fanLabel(fanAuthStatus, fanConnectionStatus), 'FAN'),
-      if (SourceManager().isSourceEnabled(FssnService.sourceName))
-        (FssnService.sourceName, FssnService.sourceName),
       if (SourceManager().isSourceEnabled('WHEWS')) ('WHEWS', 'WHEWS'),
       if (jianEnabled && !separateJian)
         (
@@ -396,14 +369,6 @@ class _SourceDashboardState extends State<SourceDashboard> {
         ),
       ],
     );
-  }
-
-  String _fanLabel(FanAuthStatus? authStatus, FanConnectionStatus? _) {
-    return switch (authStatus) {
-      FanAuthStatus.failed => 'FAN（认证失败）',
-      FanAuthStatus.unauthenticated || null => 'FAN（未认证）',
-      FanAuthStatus.authenticated || FanAuthStatus.authenticating => 'FAN',
-    };
   }
 
   Widget _buildStationStatusLines(
@@ -573,7 +538,11 @@ class _SourceDashboardState extends State<SourceDashboard> {
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          for (var i = start; i < math.min(start + 5, children.length); i++) ...[
+                          for (
+                            var i = start;
+                            i < math.min(start + 5, children.length);
+                            i++
+                          ) ...[
                             if (i > start) SizedBox(width: _s(7, context)),
                             children[i],
                           ],

@@ -2,7 +2,8 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import '../models/tsunami_message.dart';
 import 'native_jma_tsunami.dart';
-import 'sources/native_http_client.dart';
+import 'tsunami_region_http_web.dart'
+    if (dart.library.io) 'tsunami_region_http_io.dart';
 
 class NmefcCoastalMap {
   const NmefcCoastalMap(this.bytes, this.caption);
@@ -48,7 +49,7 @@ class NmefcCoastalMapService {
   Future<NmefcCoastalMap> _fetch(String url, String caption) async {
     final client =
         _client ??
-        NativeHttpClient(requestTimeout: const Duration(seconds: 15));
+        createTsunamiRegionClient(timeout: const Duration(seconds: 15));
     try {
       final response = await client
           .get(

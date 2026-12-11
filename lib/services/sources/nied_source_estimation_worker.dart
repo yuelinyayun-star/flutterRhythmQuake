@@ -392,6 +392,7 @@ class NiedSourceEstimationWorker {
   final _diagnosticClock = Stopwatch()..start();
   int _submitted = 0, _completed = 0, _maxPending = 0;
   int _lastComputeUs = 0, _maxComputeUs = 0, _lastTurnaroundUs = 0;
+  int _hostedSrevFrames = 0, _maxHostedSrevSubmitUs = 0;
   Map<String, Object?> get diagnostics => {
     'pending': _pending.length,
     'maxPending': _maxPending,
@@ -400,6 +401,8 @@ class NiedSourceEstimationWorker {
     'lastComputeUs': _lastComputeUs,
     'maxComputeUs': _maxComputeUs,
     'lastTurnaroundUs': _lastTurnaroundUs,
+    'hostedSrevFrames': _hostedSrevFrames,
+    'maxHostedSrevSubmitUs': _maxHostedSrevSubmitUs,
   };
   int _generation = 0;
   int _nextId = 0;
@@ -420,6 +423,29 @@ class NiedSourceEstimationWorker {
     return _submit(snapshot, observedAt: observedAt);
   }
 
+  /// Hosted Android display frames already carry current KA, and do not
+  /// need to send the whole observation object graph into the Rust worker.
+  Future<NiedSourceEstimationResult?> processHostedStations(
+    List<NiedStation> stations, {
+    DateTime? observedAt,
+  }) {
+    if (_disposed ||
+        !useSrevHyp ||
+        _commandPort == null ||
+        stations.any(
+          (s) => s.activeTimer != null || s.recentLevel.isNotEmpty,
+        )) {
+      return processStations(stations, observedAt: observedAt);
+    }
+    final start = _diagnosticClock.elapsedMicroseconds;
+    final snapshot = _stationEncoder.capture(stations, srevInputsOnly: true);
+    final result = _submit(snapshot, observedAt: observedAt);
+    final elapsed = _diagnosticClock.elapsedMicroseconds - start;
+    _hostedSrevFrames++;
+    if (elapsed > _maxHostedSrevSubmitUs) _maxHostedSrevSubmitUs = elapsed;
+    return result;
+  }
+
   Future<NiedSourceEstimationResult?> processRawStations(
     dynamic rawStations, {
     DateTime? observedAt,
@@ -438,8 +464,18 @@ class NiedSourceEstimationWorker {
   }) async {
     final generation = _generation;
     final sensitivity = _sensitivity;
-    final port = await _ensureStarted();
+    // Preserve submission order on an already started worker.
+    final port = _commandPort ?? await _ensureStarted();
     if (generation != _generation || _disposed || port == null) return null;
+    return _post(port, snapshot, observedAt, sensitivity);
+  }
+
+  Future<NiedSourceEstimationResult?> _post(
+    SendPort port,
+    Object? snapshot,
+    DateTime? observedAt,
+    int sensitivity,
+  ) {
     final id = _nextId++;
     final completer = Completer<NiedSourceEstimationResult?>();
     _pending[id] = completer;

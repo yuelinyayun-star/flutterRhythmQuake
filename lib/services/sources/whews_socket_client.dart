@@ -21,7 +21,7 @@ enum WhewsSocketState {
 class WhewsSocketClient {
   WhewsSocketClient({
     required this.url,
-    required String apiToken,
+    String apiToken = '',
     required this.onMessage,
     this.onStateChanged,
     this.frameDecoder = decodeApiJson,
@@ -99,7 +99,7 @@ class WhewsSocketClient {
     stop();
     _apiToken = next;
     _authorizationRejected = false;
-    if (restart) start();
+    if (restart && next.isNotEmpty) start();
   }
 
   void setDefaultServerIndex(int index) {
@@ -115,11 +115,6 @@ class WhewsSocketClient {
 
   void start() {
     if (_running) return;
-    if (_apiToken.isEmpty) {
-      _diagnostic('start_blocked', {'cause': 'empty_api_token'});
-      onStateChanged?.call(WhewsSocketState.unauthorized);
-      return;
-    }
     _running = true;
     _authorizationRejected = false;
     _retrySeconds = 3;
@@ -128,11 +123,7 @@ class WhewsSocketClient {
   }
 
   Future<void> _connect() async {
-    if (!_running ||
-        _authorizationRejected ||
-        _apiToken.isEmpty ||
-        _channel != null)
-      return;
+    if (!_running || _authorizationRejected || _channel != null) return;
     final serial = ++_serial;
     _reconnectTimer?.cancel();
     var blockedCause = 'previous_close_unconfirmed';
@@ -140,10 +131,9 @@ class WhewsSocketClient {
       await _closing.wait();
       if (!_running || serial != _serial) return;
       blockedCause = 'retry_state_unavailable';
-      final blocked = await _authorizationPolicy.blockedCode(
-        activeUrl,
-        _apiToken,
-      );
+      final blocked = _apiToken.isEmpty
+          ? null
+          : await _authorizationPolicy.blockedCode(activeUrl, _apiToken);
       if (!_running || serial != _serial) return;
       if (blocked != null) {
         _authorizationRejected = true;
@@ -169,11 +159,7 @@ class WhewsSocketClient {
       }
       return;
     }
-    if (!_running ||
-        _authorizationRejected ||
-        serial != _serial ||
-        _apiToken.isEmpty)
-      return;
+    if (!_running || _authorizationRejected || serial != _serial) return;
     _stopHeartbeatTimers();
     _aliveConfirmed = false;
     _lastFrameAt = null;
@@ -181,8 +167,6 @@ class WhewsSocketClient {
     _diagnostic('connect');
     WebSocketChannel? channel;
     try {
-      // URL authentication is supported by WHEWS. Never downgrade a rejected
-      // credential to an unauthenticated upgrade awaiting a Dart first frame.
       channel = _socketFactory(buildConnectionUri(activeUrl, _apiToken));
       _channel = channel;
       _subscription = channel.stream.listen(
@@ -379,10 +363,15 @@ class WhewsSocketClient {
       _authorizationRejected = true;
       final rejectedUrl = activeUrl;
       final rejectedToken = _apiToken;
-      _closing.close(
-        () =>
-            _authorizationPolicy.block(rejectedUrl, rejectedToken, closeCode!),
-      );
+      if (rejectedToken.isNotEmpty) {
+        _closing.close(
+          () => _authorizationPolicy.block(
+            rejectedUrl,
+            rejectedToken,
+            closeCode!,
+          ),
+        );
+      }
       _diagnostic('retry_stopped', {'code': closeCode});
       _reconnectTimer?.cancel();
       onStateChanged?.call(
@@ -427,13 +416,17 @@ class WhewsSocketClient {
   bool _isCurrent(WebSocketChannel channel, int serial) =>
       _running && serial == _serial && identical(channel, _channel);
   @visibleForTesting
-  static Uri buildConnectionUri(String url, String token) =>
-      Uri.parse(url).replace(
-        queryParameters: {
-          ...Uri.parse(url).queryParameters,
-          'token': token.trim(),
-        },
-      );
+  static Uri buildConnectionUri(String url, String token) {
+    final uri = Uri.parse(url);
+    final credential = token.trim();
+    if (credential.isEmpty && !uri.queryParameters.containsKey('token')) {
+      return uri;
+    }
+    final parameters = Map<String, String>.of(uri.queryParameters)
+      ..remove('token');
+    if (credential.isNotEmpty) parameters['token'] = credential;
+    return uri.replace(queryParameters: parameters);
+  }
 
   void stop() {
     if (_running || _channel != null) _diagnostic('stop_requested');

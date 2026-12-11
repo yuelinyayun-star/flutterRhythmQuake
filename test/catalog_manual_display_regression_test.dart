@@ -68,7 +68,7 @@ const agencyTitles = {
   QuakeSourceType.bcsf: '法国中央地震研究所',
   QuakeSourceType.gfz: '德国地学研究中心',
   QuakeSourceType.usp: '巴西圣保罗大学',
-  QuakeSourceType.kma_eq: '기상청 지진 정보',
+  QuakeSourceType.kma_eq: '韩国气象厅地震信息',
   QuakeSourceType.ningxia: '宁夏地震局',
   QuakeSourceType.guangxi: '广西地震局',
   QuakeSourceType.shanxi: '山西地震局',

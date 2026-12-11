@@ -293,6 +293,11 @@ class SourceManager {
     return null;
   }
 
+  List<T> getSources<T extends BaseSourceService>() => [
+    for (final source in _sources)
+      if (source is T) source,
+  ];
+
   /// 处理接收到的地震事件
   ///
   /// 对消息进行去重检查，通过后发布到事件总线。

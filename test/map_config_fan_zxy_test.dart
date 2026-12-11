@@ -14,15 +14,23 @@ void main() {
     'cnContour',
   ];
 
-  test('FAN tile URLs use standard ZXY coordinates', () {
-    for (final key in fanTileKeys) {
-      final url = MapConfig.urlByKey(key);
-      expect(url, contains('tilemap.fanstudio.tech'));
-      final uri = Uri.parse(url);
-      final pathTemplate = url.split('?').first;
-      expect(pathTemplate, endsWith('/{z}/{x}/{y}'));
-      expect(pathTemplate, isNot(endsWith('/{z}/{y}/{x}')));
-      expect(uri.queryParameters['v'], '20260822-zxy');
+  test('FAN tile keys are removed from options and normalize to vector basemap', () {
+    for (final key in const [
+      'petalDark',
+      'petalLight',
+      'arcgisSatellite',
+      'arcgisTopo',
+      'arcgisHillshade',
+      'demElevation',
+    ]) {
+      expect(MapConfig.baseTileOptions.values, isNot(contains(key)));
+      expect(MapConfig.normalizeBaseTileKey(key), MapConfig.vectorBasemapKey);
+      expect(MapConfig.urlByKey(key), isEmpty);
+    }
+    for (final key in const ['cloudLayer', 'rainLayer', 'cnContour']) {
+      expect(MapConfig.overlayOptions.values, isNot(contains(key)));
+      expect(MapConfig.isRemovedOverlayKey(key), isTrue);
+      expect(MapConfig.urlByKey(key), isEmpty);
     }
   });
 

@@ -143,18 +143,20 @@ void main() {
     },
   );
 
-  test('basemap selection is optional and does not resolve a raster URL', () {
+  test('basemap defaults to vector and migrates removed FAN keys', () {
     final provider = MapStateProvider();
     addTearDown(provider.dispose);
-    expect(provider.tileKey, 'petalLight');
+    expect(provider.tileKey, MapConfig.vectorBasemapKey);
+    expect(provider.tileUrl, isEmpty);
     expect(
       MapConfig.normalizeBaseTileKey(MapConfig.vectorBasemapKey),
       MapConfig.vectorBasemapKey,
     );
-    provider.setTileKey(MapConfig.vectorBasemapKey);
-    expect(provider.tileUrl, isEmpty);
+    provider.setTileKey('jianSatellite');
+    expect(provider.tileUrl, MapConfig.jianSatellite);
     provider.setTileKey('petalLight');
-    expect(provider.tileUrl, MapConfig.petalLight);
+    expect(provider.tileKey, MapConfig.vectorBasemapKey);
+    expect(provider.tileUrl, isEmpty);
   });
 }
 

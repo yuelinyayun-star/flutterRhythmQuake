@@ -491,7 +491,7 @@ class _EqlistPanelState extends State<EqlistPanel> {
       'jmaEqlist': 'JMA',
       'cencEqlist': 'CENC',
       'usgsEqlist': 'USGS',
-      'fssnEqlist': 'FSSN',
+      if (buckets['fssnEqlist']?.isNotEmpty == true) 'fssnEqlist': 'FSSN',
       'kmaEqlist': 'KMA',
       'cwaEqlist': 'CWA',
       'emscEqlist': 'EMSC',
@@ -779,7 +779,7 @@ class _EqCardState extends State<_EqCard> {
       return cwaDisplayLocation(eq.location);
     }
     if (eq.source == QuakeSourceType.kma_eq) {
-      return kmaDisplayLocation(eq.location, eq.latitude, eq.longitude);
+      return kmaChineseDisplayLocation(eq.location, eq.latitude, eq.longitude);
     }
     if (unifiedCatalogSources.containsValue(eq.source)) {
       return catalogDisplayLocation(eq.location, eq.latitude, eq.longitude);

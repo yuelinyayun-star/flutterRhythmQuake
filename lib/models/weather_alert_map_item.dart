@@ -1,4 +1,6 @@
 import '../services/sources/api_json_decoder.dart';
+import 'weather_alert_badge_catalog.dart';
+
 import 'package:flutter/material.dart';
 import 'package:latlong2/latlong.dart';
 
@@ -38,95 +40,35 @@ class WeatherAlertMapItem {
       '橙色' => const Color(0xFFFB8C00),
       '黄色' => const Color(0xFFFDD835),
       '蓝色' => const Color(0xFF1E88E5),
-      _ => const Color(0xFF29B6F6),
+      '白色' => const Color(0xFFF5F7FA),
+      _ => Colors.transparent,
     };
   }
 
-  /// 等级背景上的文字颜色（黄色背景用黑色，红/橙/蓝用白色）
-  Color get onLevelTextColor {
-    return signalLevel == '黄色' ? const Color(0xFF1A1A1A) : Colors.white;
-  }
+  /// Only an official type/grade combination gets a drawn map badge.
+  WeatherAlertBadgeSpec? get badgeSpec =>
+      chinaWeatherBadgeSpec(aid, typeCode, levelCode);
 
-  /// 英文标准灾害类型名称
-  String get englishName {
-    if (signalType.contains('暴雨') || signalType.contains('强降雨')) return 'RAIN STORM';
-    if (signalType.contains('雨')) return 'HEAVY RAIN';
-    if (signalType.contains('台风')) return 'TYPHOON';
-    if (signalType.contains('风')) return 'GALE';
-    if (signalType.contains('雷电') || signalType.contains('雷暴')) return 'LIGHTNING';
-    if (signalType.contains('大雾') || signalType.contains('浓雾')) return 'HEAVY FOG';
-    if (signalType.contains('霾')) return 'HAZE';
-    if (signalType.contains('暴雪') || signalType.contains('大雪')) return 'BLIZZARD';
-    if (signalType.contains('雪')) return 'SNOW';
-    if (signalType.contains('高温')) return 'HEAT WAVE';
-    if (signalType.contains('寒潮') || signalType.contains('强降温') || signalType.contains('低温')) return 'COLD WAVE';
-    if (signalType.contains('冰雹')) return 'HAIL';
-    if (signalType.contains('霜冻')) return 'FROST';
-    if (signalType.contains('结冰') || signalType.contains('冰雪')) return 'ROAD ICING';
-    if (signalType.contains('沙尘')) return 'SANDSTORM';
-    if (signalType.contains('干旱')) return 'DROUGHT';
-    if (signalType.contains('火')) return 'WILDFIRE';
-    return 'WARNING';
-  }
+  bool get hasMapWarningLevel =>
+      hasChinaWeatherMapLevel(aid, typeCode, levelCode);
 
-  /// 单字等级标识
-  String get levelSingleChar {
-    if (signalLevel.contains('红')) return '红';
-    if (signalLevel.contains('橙')) return '橙';
-    if (signalLevel.contains('黄')) return '黄';
-    if (signalLevel.contains('蓝')) return '蓝';
-    return signalLevel.isNotEmpty ? signalLevel.substring(0, 1) : '黄';
-  }
+  Color get onLevelTextColor => signalLevel == '黄色' || signalLevel == '白色'
+      ? const Color(0xFF1A1A1A)
+      : Colors.white;
 
-  /// 竖排中文灾害类型名称（最多 2~3 字）
-  List<String> get verticalChineseChars {
-    final cleanType = signalType.replaceAll(RegExp(r'[（）\(\)\s]'), '');
-    if (cleanType.length <= 2) {
-      return cleanType.split('');
-    }
-    if (cleanType.startsWith('森林') || cleanType.startsWith('草原')) {
-      return ['火', '险'];
-    }
-    if (cleanType.contains('雷雨大风') || cleanType.contains('雷暴大风')) {
-      return ['雷', '风'];
-    }
-    if (cleanType.contains('道路结冰')) {
-      return ['结', '冰'];
-    }
-    return cleanType.substring(0, 2).split('');
-  }
+  String get englishName => badgeSpec?.english ?? '';
 
-  static String typeCodeToName(String code) {
-    return switch (code) {
-      '01' => '台风',
-      '02' => '暴雨',
-      '03' => '暴雪',
-      '04' => '寒潮',
-      '05' => '大风',
-      '06' => '沙尘暴',
-      '07' => '高温',
-      '08' => '干旱',
-      '09' => '雷电',
-      '10' => '冰雹',
-      '11' => '霜冻',
-      '12' => '大雾',
-      '13' => '霾',
-      '14' => '道路结冰',
-      '15' => '森林火险',
-      '16' => '雷雨大风',
-      _ => '气象灾害',
-    };
-  }
+  String get levelSingleChar =>
+      chinaWeatherLevelName(levelCode)?.characters.first ?? '';
 
-  static String levelCodeToName(String code) {
-    return switch (code) {
-      '01' => '蓝色',
-      '02' => '黄色',
-      '03' => '橙色',
-      '04' => '红色',
-      _ => '黄色',
-    };
-  }
+  List<String> get verticalChineseChars =>
+      badgeSpec?.chinese.characters.toList() ?? const [];
+
+  static String typeCodeToName(String code) =>
+      chinaWeatherSignalName(code) ?? '';
+
+  static String levelCodeToName(String code) =>
+      chinaWeatherLevelName(code) ?? '';
 
   /// 预警严重度权重（红色4 > 橙色3 > 黄色2 > 蓝色1）
   int get severityWeight {
@@ -145,7 +87,11 @@ class WeatherAlertMapItem {
   /// - 市级预警 (aid 长度 <= 7): Zoom >= 5.0 可见
   /// - 县级预警 (aid 长度 >= 9): Zoom >= 6.8 可见
   bool isIconVisibleAtZoom(double zoom) {
-    if (aid.startsWith('10101') || aid.startsWith('10102') || aid.startsWith('10103') || aid.startsWith('10104')) {
+    if (badgeSpec == null) return false;
+    if (aid.startsWith('10101') ||
+        aid.startsWith('10102') ||
+        aid.startsWith('10103') ||
+        aid.startsWith('10104')) {
       return true;
     }
     if (aid.length <= 5) return true;
@@ -168,46 +114,21 @@ class WeatherAlertMapItem {
 
       if (lat == null || lng == null) return null;
 
-      // 解析 Area ID 和 类型/等级代码
-      final parts = fileId.split('-');
-      final aid = parts.isNotEmpty ? parts[0] : '';
-      var typeCode = '00';
-      var levelCode = '02';
-      if (parts.length >= 3 && parts[2].length >= 4) {
-        typeCode = parts[2].substring(0, 2);
-        levelCode = parts[2].substring(2, 4);
-      }
-
-      // 提取预警类型与等级（优先使用官方编码，辅以标题正则）
-      var signalType = typeCodeToName(typeCode);
-      var signalLevel = levelCodeToName(levelCode);
-
-      final match = RegExp(r'发布([^\s\[\]]+?)(蓝色|黄色|橙色|红色)预警').firstMatch(title);
-      if (match != null) {
-        signalType = match.group(1) ?? signalType;
-        signalLevel = match.group(2) ?? signalLevel;
-      } else {
-        const keywords = [
-          '台风', '暴雨', '暴雪', '寒潮', '大风', '沙尘暴', '高温',
-          '干旱', '雷电', '冰雹', '霜冻', '大雾', '浓雾', '霾',
-          '道路结冰', '森林火险', '雷雨大风', '雷暴大风'
-        ];
-        for (final kw in keywords) {
-          if (title.contains(kw)) {
-            signalType = kw;
-            break;
-          }
-        }
-        if (title.contains('红色')) {
-          signalLevel = '红色';
-        } else if (title.contains('橙色')) {
-          signalLevel = '橙色';
-        } else if (title.contains('黄色')) {
-          signalLevel = '黄色';
-        } else if (title.contains('蓝色')) {
-          signalLevel = '蓝色';
-        }
-      }
+      // The provider builds its icon from the final TTLL token. Do not use
+      // unrelated words in the body or headline to replace a verified code.
+      final fileToken = RegExp(
+        r'^(\d{5,9})-\d{14}-(\d{4})(?:\.html)?$',
+        caseSensitive: false,
+      ).firstMatch(fileId);
+      final aid = fileToken?.group(1) ?? '';
+      final token = fileToken?.group(2) ?? '';
+      final typeCode = token.isEmpty ? '' : token.substring(0, 2);
+      final levelCode = token.isEmpty ? '' : token.substring(2);
+      final sourceLabel = RegExp(r'发布([^\s\[\]]+?)(?:蓝色|黄色|橙色|红色|白色)预警')
+          .firstMatch(title)
+          ?.group(1);
+      final signalType = chinaWeatherSignalName(typeCode) ?? sourceLabel ?? '';
+      final signalLevel = chinaWeatherLevelName(levelCode) ?? '';
 
       // 解析多边形轮廓
       final polygons = <List<LatLng>>[];
@@ -277,8 +198,10 @@ class WeatherAlertMapItem {
       _ringBounds[polygon] = bounds;
     }
     // Keep edge inclusion decisions in the original ray-casting algorithm.
-    if (point.longitude < bounds.left || point.longitude > bounds.right ||
-        point.latitude < bounds.top || point.latitude > bounds.bottom) {
+    if (point.longitude < bounds.left ||
+        point.longitude > bounds.right ||
+        point.latitude < bounds.top ||
+        point.latitude > bounds.bottom) {
       return false;
     }
     var inside = false;
@@ -291,7 +214,8 @@ class WeatherAlertMapItem {
       final xj = polygon[j].longitude;
       final yj = polygon[j].latitude;
 
-      final intersect = ((yi > py) != (yj > py)) &&
+      final intersect =
+          ((yi > py) != (yj > py)) &&
           (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
       if (intersect) inside = !inside;
     }
@@ -363,7 +287,10 @@ class WeatherAlertDetail {
     return 'http://www.weather.com.cn/alarm/newalarmcontent.shtml?file=$cleanFile';
   }
 
-  factory WeatherAlertDetail.fromJson(Map<String, dynamic> json, String fileId) {
+  factory WeatherAlertDetail.fromJson(
+    Map<String, dynamic> json,
+    String fileId,
+  ) {
     return WeatherAlertDetail(
       head: json['head']?.toString() ?? '',
       alertId: json['ALERTID']?.toString() ?? '',
@@ -374,7 +301,8 @@ class WeatherAlertDetail {
       signalLevel: json['SIGNALLEVEL']?.toString() ?? '',
       typeCode: json['TYPECODE']?.toString() ?? '',
       levelCode: json['LEVELCODE']?.toString() ?? '',
-      issueTime: json['ISSUETIME']?.toString() ?? json['TIME']?.toString() ?? '',
+      issueTime:
+          json['ISSUETIME']?.toString() ?? json['TIME']?.toString() ?? '',
       issueContent: json['ISSUECONTENT']?.toString() ?? '',
       relieveTime: json['RELIEVETIME']?.toString() ?? '',
       fileId: fileId,
@@ -397,10 +325,14 @@ class WeatherAlertDetail {
 
   static WeatherAlertDetail? fromRawJsBytes(List<int> rawJs, String fileId) {
     try {
-      final decoded = decodeApiJsonIngressBytes(rawJs, allowMalformed: true,
-          envelope: JsonWireEnvelope.firstObject);
+      final decoded = decodeApiJsonIngressBytes(
+        rawJs,
+        allowMalformed: true,
+        envelope: JsonWireEnvelope.firstObject,
+      );
       return decoded is Map<String, dynamic>
-          ? WeatherAlertDetail.fromJson(decoded, fileId) : null;
+          ? WeatherAlertDetail.fromJson(decoded, fileId)
+          : null;
     } on FormatException {
       return null;
     }

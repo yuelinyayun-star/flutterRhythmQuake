@@ -85,6 +85,25 @@ fn percent_decode(input: &[u8]) -> String {
     String::from_utf8_lossy(&out).trim().to_string()
 }
 
+// https://neciseew.kma.go.kr/pews/pews2.html reads bits 100..116
+// and treats all ones as unspecified. It indexes the official region.do
+// baseYn=Y/type=0 order loaded by js/sim_init.js, not the older 17-item list.
+const MAX_INTENSITY_AREAS: [&str; 16] = [
+    "서울", "전남광주", "부산", "대구", "인천", "대전", "울산", "세종",
+    "경기", "강원", "충북", "충남", "전북", "경북", "경남", "제주",
+];
+
+fn max_intensity_areas(mask: u16) -> Vec<&'static str> {
+    if mask == u16::MAX {
+        return Vec::new();
+    }
+    MAX_INTENSITY_AREAS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &name)| ((mask & (1 << (15 - i))) != 0).then_some(name))
+        .collect()
+}
+
 pub(crate) fn event(data: &[u8], phase: u8, label: &str) -> Option<Value> {
     if !matches!(phase, 2 | 3) {
         return None;
@@ -94,11 +113,8 @@ pub(crate) fn event(data: &[u8], phase: u8, label: &str) -> Option<Value> {
     let longitude = (12400.0 + bits(tail, 10, 10)? as f64) / 100.0;
     let magnitude = bits(tail, 20, 7)? as f64 / 10.0;
     let raw_depth = bits(tail, 27, 10)?;
-    let depth = if raw_depth == 0 {
-        -1.0
-    } else {
-        raw_depth as f64 / 10.0
-    };
+    // The depth field is present in this binary report; keep an explicit zero.
+    let depth = raw_depth as f64 / 10.0;
     let epoch = bits(tail, 37, 32)? as i64 + 9 * 3600;
     let event_id = format!("20{}", bits(tail, 69, 26)?);
     let max_intensity = bits(tail, 95, 4)? as i64;
@@ -106,6 +122,7 @@ pub(crate) fn event(data: &[u8], phase: u8, label: &str) -> Option<Value> {
         return None;
     }
     let area_mask = bits(tail, 99, 17)?;
+    let reported_max_intensity_areas = max_intensity_areas(bits(tail, 100, 16)? as u16);
     let location = percent_decode(&tail[15..]);
     // Unified events store source wall-clock components. Its policy subtracts
     // timeZone when comparing deadlines, regardless of the serialized Z.
@@ -129,7 +146,7 @@ pub(crate) fn event(data: &[u8], phase: u8, label: &str) -> Option<Value> {
         "eventId": event_id,
         "isEew": true,
         "timeZone": 9,
-        "titleText": "기상청 지진조기경보",
+        "titleText": "韩国气象厅地震预警",
         "reportNumText": format!("第{}報", report),
         "useShindo": false,
         "maxIntensity": format!("{:.1}", max_intensity as f64),
@@ -139,7 +156,7 @@ pub(crate) fn event(data: &[u8], phase: u8, label: &str) -> Option<Value> {
         "reportTime": Value::Null,
         "magnitude": magnitude,
         "depth": depth,
-        "depthText": if depth < 0.0 { "不明".to_string() } else { format!("{:.1} km", depth) },
+        "depthText": if raw_depth == 0 { "深度: 0km".to_string() } else { format!("{:.1} km", depth) },
         "lat": latitude,
         "lng": longitude,
         "isWarn": max_intensity as f64 >= 6.5,
@@ -147,6 +164,7 @@ pub(crate) fn event(data: &[u8], phase: u8, label: &str) -> Option<Value> {
         "isCanceled": false,
         "isAssumption": false,
         "warnArea": "",
+        "reportedMaxIntensityAreas": reported_max_intensity_areas,
         "apiTypeLabel": label,
         "isSnapshot": false,
         "hasReportSequence": false,
@@ -159,6 +177,26 @@ pub(crate) fn event(data: &[u8], phase: u8, label: &str) -> Option<Value> {
 mod tests {
     use super::*;
     #[test]
+    fn preserves_zero_depth_from_original_early_report() {
+        let bytes = include_bytes!(
+            "../../../server/kma_pews_relay/test_fixtures/kma_20261117141040.original.b"
+        );
+        let value = event(bytes, 2, "KMA-PEWS").unwrap();
+        assert_eq!(value["sourcePayload"]["rawDepth"], 0);
+        assert_eq!(value["depth"], 0.0);
+        assert_eq!(value["depthText"], "深度: 0km");
+        assert_eq!(value["reportedMaxIntensityAreas"], json!(["경북"]));
+    }
+
+    #[test]
+    fn maximum_intensity_area_mask_matches_official_bit_order() {
+        assert_eq!(max_intensity_areas(0b1000000000000001), ["서울", "제주"]);
+        assert_eq!(max_intensity_areas(0x4000), ["전남광주"]);
+        assert!(max_intensity_areas(0).is_empty());
+        assert!(max_intensity_areas(u16::MAX).is_empty());
+    }
+
+    #[test]
     fn decodes_reference_event_tail() {
         let bytes = include_bytes!(
             "../../../server/kma_pews_relay/test_fixtures/kma_20261117142557.original.b"
@@ -167,6 +205,8 @@ mod tests {
         assert_eq!(value["eventId"], "2026011364");
         assert_eq!(value["magnitude"], 3.6);
         assert_eq!(value["depth"], 20.0);
+        assert_eq!(value["reportedMaxIntensityAreas"], json!(["충북", "경북"]));
+        assert_eq!(value["depthText"], "20.0 km");
         assert_eq!(value["lat"], 36.52);
         assert_eq!(value["lng"], 127.96);
         assert_eq!(

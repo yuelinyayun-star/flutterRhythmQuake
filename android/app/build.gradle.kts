@@ -88,6 +88,7 @@ listOf("debug", "profile", "release").forEach { variant ->
             val packagedLibrary = jniDir.get().file("${target.abi}/librq_station_core.so").asFile
             inputs.files(fileTree(rustRoot) { include("src/**/*.rs", "vendor/**/*.rs", "vendor/**/*.json", "vendor/**/*.bin", "Cargo.toml", "Cargo.lock") })
             inputs.files(fileTree(rootProject.file("../assets/regions")) { include("*.bin") })
+            inputs.file(rootProject.file("../assets/regions/taiwan_regions.provenance.json"))
             inputs.property("ndkVersion", android.ndkVersion)
             inputs.property("minSdk", android.defaultConfig.minSdk!!)
             outputs.file(library)

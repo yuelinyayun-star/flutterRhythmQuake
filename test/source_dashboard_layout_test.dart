@@ -62,21 +62,19 @@ void main() {
   });
   const sources = [
     'Wolfx',
-    'FAN',
-    'FSSN',
     'WHEWS',
     'Jian Project',
     'NowQuake',
     'P2P',
+    'SASMEX',
   ];
   const labels = [
     'Wolfx',
-    'FAN（未认证）',
-    'FSSN',
     'WHEWS',
     'Jian（待确认）',
     'NowQuake',
     'P2PQ',
+    'Rhythm',
   ];
 
   for (final mobile in [false, true]) {
@@ -271,7 +269,7 @@ void main() {
     (const Size(320, 640), true),
     (const Size(800, 900), false),
   ]) {
-    testWidgets('FSSN follows enabled state and connection colors at $size', (
+    testWidgets('FAN and FSSN remain hidden even if enabled at $size', (
       tester,
     ) async {
       tester.view.physicalSize = size;
@@ -279,10 +277,17 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
       final manager = SourceManager();
-      final enabled = manager.isSourceEnabled('FSSN');
-      addTearDown(() => manager.setSourceEnabled('FSSN', enabled));
+      final fanEnabled = manager.isSourceEnabled('FAN');
+      final fssnEnabled = manager.isSourceEnabled('FSSN');
+      addTearDown(() {
+        manager.setSourceEnabled('FAN', fanEnabled);
+        manager.setSourceEnabled('FSSN', fssnEnabled);
+      });
+      manager.setSourceEnabled('FAN', true);
       manager.setSourceEnabled('FSSN', true);
       final provider = _StatusProvider();
+      provider.statuses['FAN'] = SourceStatus.connected;
+      provider.statuses['FSSN'] = SourceStatus.connected;
       await tester.pumpWidget(
         ChangeNotifierProvider<QuakeProvider>.value(
           value: provider,
@@ -293,21 +298,9 @@ void main() {
           ),
         ),
       );
-      for (final (status, color) in [
-        (SourceStatus.disconnected, Colors.white),
-        (SourceStatus.connecting, const Color(0xFFFFFF00)),
-        (SourceStatus.connected, const Color(0xFF008000)),
-        (SourceStatus.error, const Color(0xFFFF0000)),
-      ]) {
-        provider.statuses['FSSN'] = status;
-        provider.sourceStatusListenable.value++;
-        await tester.pump();
-        expect(find.text('FSSN'), findsOneWidget);
-        expect(tester.widget<Text>(find.text('FSSN')).style?.color, color);
-      }
-      manager.setSourceEnabled('FSSN', false);
-      provider.sourceStatusListenable.value++;
       await tester.pump();
+      expect(find.text('FAN'), findsNothing);
+      expect(find.text('FAN（未认证）'), findsNothing);
       expect(find.text('FSSN'), findsNothing);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
@@ -505,6 +498,10 @@ void main() {
           manager.setSourceEnabled(sources[i], i < count);
         }
         final provider = _StatusProvider();
+        if (count >= 7) {
+          provider.statuses['EMSC'] = SourceStatus.connected;
+        }
+        const wrapLabels = [...labels, 'EMSC'];
         await tester.pumpWidget(
           ChangeNotifierProvider<QuakeProvider>.value(
             value: provider,
@@ -513,20 +510,20 @@ void main() {
             ),
           ),
         );
-        for (var i = 0; i < labels.length; i++) {
+        for (var i = 0; i < wrapLabels.length; i++) {
           expect(
-            find.text(labels[i]),
+            find.text(wrapLabels[i]),
             i < count ? findsOneWidget : findsNothing,
           );
           if (i >= count) continue;
-          final rect = tester.getRect(find.text(labels[i]));
-          final rowStart = tester.getRect(find.text(labels[(i ~/ 5) * 5]));
+          final rect = tester.getRect(find.text(wrapLabels[i]));
+          final rowStart = tester.getRect(find.text(wrapLabels[(i ~/ 5) * 5]));
           expect(rect.top, closeTo(rowStart.top, 0.01));
           expect(rect.right, lessThanOrEqualTo(width));
           if (i >= 5) {
             expect(
               rect.top,
-              greaterThan(tester.getRect(find.text(labels[0])).bottom),
+              greaterThan(tester.getRect(find.text(wrapLabels[0])).bottom),
             );
           }
         }
@@ -538,7 +535,7 @@ void main() {
           expect(
             tester.getRect(stationLines.first).top,
             greaterThanOrEqualTo(
-              tester.getRect(find.text(labels[count - 1])).bottom - 0.01,
+              tester.getRect(find.text(wrapLabels[count - 1])).bottom - 0.01,
             ),
           );
         }

@@ -9,7 +9,14 @@
 library;
 
 import 'dart:async';
+
+import 'hosted_source_lists.dart';
+import 'hosted_station_bus_stub.dart'
+    if (dart.library.ffi) 'hosted_station_bus_io.dart';
+
+
 import '../core/platform_info.dart';
+
 import 'dart:ui' show DartPluginRegistrant;
 
 import 'package:flutter/foundation.dart'
@@ -38,6 +45,9 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart'
 import 'package:local_notifier/local_notifier.dart' as local;
 
 import '../models/unified_quake_data.dart';
+import '../models/station_history_frame.dart';
+import 'sources/nied_realtime_pipeline.dart';
+import 'sources/hosted_station_source_worker.dart';
 import '../models/unified_event_presentation.dart';
 import '../core/app_edition.dart';
 import '../core/utils/jian_cea_eew.dart';
@@ -53,11 +63,60 @@ import 'background_source_manager.dart';
 import 'background_accepted_event_buffer.dart';
 import 'background_station_history_recorder.dart';
 import 'foreground_station_bridge_coalescer.dart';
-import 'history_storage_io.dart';
+import 'debug/map_drag_trace.dart';
+import 'hosted_station_fanout.dart';
+
+import 'history_storage.dart';
 import '../core/calculator.dart';
 import '../core/intensity_calculator.dart';
 import 'location_service.dart';
+import 'kma_eew_local_intensity.dart';
 import 'native_core_bootstrap.dart';
+import 'android_eew_notification.dart';
+
+// A whitelist, not a default transport. Unknown product types must fail visibly;
+// never let a new station kind leak into the Java map-auxiliary channel.
+const _mapAuxKinds = {
+  'fdsnStations',
+  'fdsnMotion',
+  'fdsnStatus',
+  'volcanoSites',
+  'fanRadar',
+  'fanSatellite',
+  'jmaRadar',
+  'jmaSatelliteCloud',
+  'nsmcSatelliteCloud',
+  'cmaPrecipitation',
+  'cmaWeather',
+  'jmaWeather',
+};
+const _stationBusKinds = {
+  'nied',
+  'snet',
+  'kma',
+  'cwa',
+  'seisjs',
+  'palert',
+  'lpgm',
+  'whewsNied',
+  'whewsSnet',
+  'whewsKma',
+  'signal',
+  'niedAuthorityControl',
+  'niedPrepared',
+  'hostedSourceReset',
+};
+void _stationFailure(String phase, Object error, [StackTrace? stack]) {
+  MapDragTrace.mark('RQ/stations.transport.error.$phase');
+  FlutterError.reportError(
+    FlutterErrorDetails(
+      exception: error,
+      stack: stack,
+      library: 'RhythmQuake hosted stations',
+      context: ErrorDescription(phase),
+    ),
+  );
+}
 
 /// EEW 历史存储偏好键（与 QuakeProvider._eewHistoryPreferenceKey 一致）。
 const String _backgroundEewHistoryPreferenceKey = 'unified_eew_history';
@@ -110,6 +169,22 @@ class BackgroundService {
   StreamSubscription<Map<String, dynamic>?>? _foregroundEventSubscription;
   StreamSubscription<Map<String, dynamic>?>? _foregroundQuakeSubscription;
   StreamSubscription<Map<String, dynamic>?>? _foregroundListSubscription;
+  final _typedListController = StreamController<HostedListDelivery>.broadcast();
+  Stream<HostedListDelivery> get onTypedForegroundSourceList =>
+      _typedListController.stream;
+  late final _hostedListReceiver = HostedListReceiver(
+    open: (onReady) => readHostedListDeliveries(onReady: onReady),
+    onData: (delivery) {
+      MapDragTrace.mark(
+        'RQ/sourceList.bus.consumed.${hostedListTraceTag(delivery.frame.$1)}',
+      );
+      _typedListController.add(delivery);
+    },
+    onFault: (e, st) =>
+        FlutterError.reportError(FlutterErrorDetails(exception: e, stack: st)),
+    onReconnect: () =>
+        FlutterBackgroundService().invoke('requestHostedSourceLists'),
+  );
   StreamSubscription<Map<String, dynamic>?>? _foregroundCencIrSubscription;
   StreamSubscription<Map<String, dynamic>?>? _foregroundCencIrListSubscription;
   StreamSubscription<Map<String, dynamic>?>? _foregroundWeatherSubscription;
@@ -136,8 +211,12 @@ class BackgroundService {
       StreamController<TsunamiMessage>.broadcast();
   final _foregroundStatusController =
       StreamController<SourceStatusUpdate>.broadcast();
-  final _foregroundStationController =
-      StreamController<Map<String, dynamic>>.broadcast();
+  final _foregroundStationController = HostedStationFanout();
+  final _pAlertForegroundDecoder = HostedPAlertForegroundDecoder();
+  Future<void> _pAlertDecodeQueue = Future<void>.value();
+  int _pAlertSignalVersion = 0;
+  int _pAlertRouteVersion = 0;
+  int _pAlertDecodePending = 0;
   final _foregroundStationHistoryEndedController =
       StreamController<Map<String, dynamic>>.broadcast();
   final _foregroundCmtController =
@@ -160,6 +239,108 @@ class BackgroundService {
   bool get isAndroidForegroundServiceActive => _isForegroundServiceRunning;
 
   /// Android 前台服务已实际运行并接管连接时，主 isolate 不应再启动相同数据源。
+  Timer? _stationPoll;
+  HostedStationBus? _stationReader;
+  bool _stationDrainActive = false;
+  bool _stationReadFault = false;
+  int _lastStationEpoch = 0;
+  void _syncStationReader(bool hosted) {
+    if (!hosted) {
+      _stationPoll?.cancel();
+      _stationPoll = null;
+      _stationReader?.close();
+      _stationReader = null;
+      _stationReadFault = false;
+      _foregroundStationController.clear();
+      return;
+    }
+    if (_stationPoll != null || _stationReadFault) return;
+    final reader = _stationReader = HostedStationBus.reader();
+    _stationPoll = Timer.periodic(const Duration(milliseconds: 16), (_) {
+      if (_stationDrainActive || !_foregroundStationController.hasListener)
+        return;
+      _stationDrainActive = true;
+      unawaited(
+        _drainStationBus(reader)
+            .whenComplete(() => _stationDrainActive = false),
+      );
+    });
+  }
+
+  Future<void> _drainStationBus(HostedStationBus reader) async {
+    // Limit work per event-loop turn, without latest-only eviction.
+    for (var i = 0; i < 4 && identical(reader, _stationReader); i++) {
+      Uint8List? packet;
+      try {
+        packet = reader.next();
+      } on Object catch (e, st) {
+        _stationReadFault = true;
+        _stationPoll?.cancel();
+        _stationPoll = null;
+        _stationFailure('read', e, st);
+        return;
+      }
+      final epoch = reader.lastEpoch;
+      if (epoch != _lastStationEpoch) {
+        _lastStationEpoch = epoch;
+        _foregroundStationController.clear();
+      }
+      if (packet == null) return;
+      try {
+        final bytes = ByteData.sublistView(packet);
+        if (isHostedPAlertBinaryPacket(bytes)) {
+          // The private decode FIFO owns only displays. Alarms and expiry cannot
+          // wait behind an inflight station catalogue/large snapshot decode.
+          if (_pAlertDecodePending >= 256)
+            throw StateError('P-Alert decoder over capacity');
+          final signal = _pAlertSignalVersion, route = _pAlertRouteVersion;
+          _pAlertDecodePending++;
+          _pAlertDecodeQueue = _pAlertDecodeQueue
+              .then((_) async {
+                final decoded = await _pAlertForegroundDecoder.decode(bytes);
+                if (!identical(reader, _stationReader) ||
+                    epoch != reader.currentEpoch ||
+                    route != _pAlertRouteVersion)
+                  return;
+                if (signal != _pAlertSignalVersion) {
+                  decoded[HostedPAlertPreparedDisplay.detectionSupersededKey] =
+                      true;
+                }
+                decoded['hostedBusEpoch'] = epoch;
+                _foregroundStationController.add(decoded);
+                MapDragTrace.mark('RQ/stations.bus.consume.palert');
+              })
+              .catchError((Object e, StackTrace st) {
+                _stationFailure('decode.palert', e, st);
+              })
+              .whenComplete(() {
+                _pAlertDecodePending--;
+              });
+          continue;
+        }
+        final payload = HostedStationWorkerFrame.decodeDisplay(bytes);
+        if (!identical(reader, _stationReader) || epoch != reader.currentEpoch)
+          return;
+        if (!_stationBusKinds.contains(payload['kind']))
+          throw FormatException(
+            'Unknown hosted station kind: ${payload['kind']}',
+          );
+        if (payload['kind'] == 'hostedSourceReset') {
+          _foregroundStationController.invalidate(payload['source'] as String);
+          if (payload['source'] == 'palert') _pAlertRouteVersion++;
+          continue;
+        }
+        if (payload['kind'] == 'signal' && payload['source'] == 'palert')
+          _pAlertSignalVersion++;
+        payload['hostedBusEpoch'] = epoch;
+        _foregroundStationController.add(payload);
+        MapDragTrace.mark('RQ/stations.bus.consume.${payload['kind']}');
+      } on Object catch (e, st) {
+        _stationFailure('decode', e, st);
+      }
+    }
+  }
+
   bool get isAndroidConnectionHostedByForegroundService =>
       !kIsWeb &&
       Platform.isAndroid &&
@@ -169,7 +350,11 @@ class BackgroundService {
   void _onSettingsChanged() {
     _syncConnectionHostingState();
     if (!_initialized || !Platform.isAndroid) return;
-    if (_settings?.enabled ?? false) {
+    final enabled = _settings?.enabled ?? false;
+    unawaited(
+      setExcludeFromRecents(enabled && (_settings?.hideFromRecents ?? false)),
+    );
+    if (enabled) {
       unawaited(_startForegroundServiceIfNeededSafely());
     } else {
       unawaited(stopForegroundService(force: true));
@@ -178,6 +363,15 @@ class BackgroundService {
 
   void _syncConnectionHostingState() {
     final next = isAndroidConnectionHostedByForegroundService;
+    if (!kIsWeb && Platform.isAndroid) {
+      _syncStationReader(next);
+      if (next) {
+        _hostedListReceiver.attach();
+      } else {
+        unawaited(_hostedListReceiver.detach());
+      }
+    }
+    if (!next) _pAlertRouteVersion++;
     if (connectionHostingNotifier.value != next) {
       connectionHostingNotifier.value = next;
     }
@@ -217,6 +411,8 @@ class BackgroundService {
 
   void requestInitialSourceState() {
     if (!isAndroidConnectionHostedByForegroundService) return;
+    if (!kIsWeb && Platform.isAndroid)
+      _hostedListReceiver.attach();
     FlutterBackgroundService().invoke('requestInitialSourceState');
   }
 
@@ -245,11 +441,6 @@ class BackgroundService {
         ? null
         : List.of(enabledKinds);
     _sendStationHistoryRecording();
-  }
-
-  void sendStationHistoryFrame(Map<String, dynamic> frame) {
-    if (!isAndroidConnectionHostedByForegroundService) return;
-    FlutterBackgroundService().invoke('stationHistoryFrame', frame);
   }
 
   List<Map<String, dynamic>> _stationHistoryRecordingGroups = const [];
@@ -295,6 +486,21 @@ class BackgroundService {
     } catch (e) {
       debugPrint('[NotificationPermission] request failed: $e');
       return null;
+    }
+  }
+
+  /// 更新 Android 多任务最近任务栏中是否隐藏本应用卡片。
+  Future<bool> setExcludeFromRecents(bool exclude) async {
+    if (kIsWeb || !Platform.isAndroid) return false;
+    try {
+      return await _systemSettingsChannel.invokeMethod<bool>(
+            'setExcludeFromRecents',
+            {'exclude': exclude},
+          ) ??
+          false;
+    } catch (e) {
+      debugPrint('[BackgroundService] setExcludeFromRecents failed: $e');
+      return false;
     }
   }
 
@@ -382,21 +588,34 @@ class BackgroundService {
   static bool isAndroidMapUiVisible(AppLifecycleState state) =>
       state == AppLifecycleState.resumed || state == AppLifecycleState.inactive;
 
-  /// 监听生命周期变化
-  ///
-  /// 通常在 MyApp 的 State 中通过 [AppLifecycleListener] 调用。
-  /// Android 平台在后台功能开启后保持前台服务运行。
-  void onLifecycleStateChanged(AppLifecycleState state) {
-    if (!isBackgroundHandlingEnabled) return;
-    final ext = switch (state) {
+  @visibleForTesting
+  static AppLifecycleStateExt lifecycleStateFor(
+    AppLifecycleState state, {
+    required bool android,
+  }) {
+    if (android && isAndroidMapUiVisible(state)) {
+      return AppLifecycleStateExt.foreground;
+    }
+    return switch (state) {
       AppLifecycleState.resumed => AppLifecycleStateExt.foreground,
       AppLifecycleState.inactive ||
       AppLifecycleState.hidden ||
       AppLifecycleState.paused => AppLifecycleStateExt.background,
       _ => AppLifecycleStateExt.unknown,
     };
-    // Android 小窗和分屏失去焦点时，地图仍然可见。
-    final mapUiVisible = Platform.isAndroid
+  }
+
+  /// 监听生命周期变化
+  ///
+  /// 通常在 MyApp 的 State 中通过 [AppLifecycleListener] 调用。
+  /// Android 平台在后台功能开启后保持前台服务运行。
+  void onLifecycleStateChanged(AppLifecycleState state) {
+    if (!isBackgroundHandlingEnabled) return;
+    final android = Platform.isAndroid;
+    final ext = lifecycleStateFor(state, android: android);
+    // On Android an inactive (unfocused) window is still visibly foreground.
+    // A focus-only transition returns before history, visibility or resync.
+    final mapUiVisible = android
         ? isAndroidMapUiVisible(state)
         : ext != AppLifecycleStateExt.background;
     final mapVisibilityChanged = _mapUiVisibility.value != mapUiVisible;
@@ -436,13 +655,15 @@ class BackgroundService {
     double localIntensity = 0.0,
   }) async {
     if (!_initialized || !_supportsNotifications) return;
-    if (_settings != null && !_settings!.matchesEewThreshold(localIntensity)) {
+    if (_settings != null &&
+        !_settings!.matchesEewNotificationPolicy(
+          source: event.source,
+          localIntensity: localIntensity,
+        )) {
       return;
     }
 
-    final title = event.isCanceled ? '地震预警取消' : '地震预警';
-    final body = _buildEewBody(event, localIntensity);
-    await _show(title, body, isCritical: !event.isCanceled);
+    await _showEew(event, localIntensity);
   }
 
   /// 发送信息事件后台系统通知
@@ -461,8 +682,28 @@ class BackgroundService {
   }) async {
     if (!_initialized || !_supportsNotifications) return;
 
-    final title = event.isCanceled ? '地震预警取消' : '地震预警';
-    final body = _buildEewBody(event, localIntensity);
+    await _showEew(event, localIntensity);
+  }
+
+  Future<void> _showEew(UnifiedQuakeData event, double localIntensity) async {
+    if (Platform.isAndroid) {
+      final position = LocationService().currentPosition;
+      await AndroidEewNotification.show(
+        event,
+        latitude: position?.latitude,
+        longitude: position?.longitude,
+      );
+      return;
+    }
+    final kma = event.source == 'kmaEew';
+    final baseTitle = kma
+        ? UnifiedEventPresentation.fromEvent(event).title
+        : '地震预警';
+    final title = event.isCanceled ? '${baseTitle}取消' : baseTitle;
+    final body = _buildEewBody(
+      event,
+      kma ? backgroundLocalIntensityForEvent(event) : localIntensity,
+    );
     await _show(title, body, isCritical: !event.isCanceled);
   }
 
@@ -521,7 +762,7 @@ class BackgroundService {
       buffer.write('本次地震预警已取消。');
     } else {
       buffer.write(
-        '震源 ${event.hypocenter}，M${event.magnitude.toStringAsFixed(1)}，',
+        '震源 ${event.displayHypocenter}，M${event.magnitude.toStringAsFixed(1)}，',
       );
       buffer.write('${event.depthText}。');
       if (localIntensity > 0) {
@@ -600,11 +841,13 @@ class BackgroundService {
         debugPrint('前台服务原始事件解码失败: $error\n$stack');
       }
     });
-    _foregroundListSubscription ??= service.on('foregroundSourceList').listen((
-      payload,
-    ) {
-      if (payload != null) _foregroundListController.add(payload);
-    });
+    if (kIsWeb || !Platform.isAndroid) {
+      _foregroundListSubscription ??= service.on('foregroundSourceList').listen(
+        (payload) {
+          if (payload != null) _foregroundListController.add(payload);
+        },
+      );
+    }
     _foregroundCencIrSubscription ??= service.on('foregroundCencIrData').listen(
       (payload) {
         if (payload == null) return;
@@ -670,9 +913,17 @@ class BackgroundService {
           }
         });
     _foregroundStationSubscription ??= service
-        .on('foregroundStationData')
+        .on('foregroundMapAuxData')
         .listen((payload) {
-          if (payload != null) _foregroundStationController.add(payload);
+          if (payload == null) return;
+          if (!_mapAuxKinds.contains(payload['kind'])) {
+            _stationFailure(
+              'mapAuxType',
+              FormatException('Non-auxiliary packet: ${payload['kind']}'),
+            );
+            return;
+          }
+          _foregroundStationController.add(payload);
         });
     _foregroundStationHistoryEndedSubscription ??= service
         .on('stationHistoryRecordingEnded')
@@ -920,25 +1171,48 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
   final pendingEewNotifications = <String, Timer>{};
   final eewWarnStates = <String, bool>{};
   final latestSourceStatuses = <String, Map<String, dynamic>>{};
+  final hostedListWriter =
+      !kIsWeb && Platform.isAndroid
+      ? HostedListWriter()
+      : null;
   final latestSourceLists = <String, Map<String, dynamic>>{};
   final latestCencIrLists = <String, Map<String, dynamic>>{};
   Map<String, dynamic>? latestCencIrData;
 
+  final seedWorkers = <String, HostedStationWorkerFrame>{};
+  var managedArchiveQueue = Future<void>.value();
+  late final Future<void> Function(HostedStationWorkerFrame) recordWorker;
   void updateStationHistoryRecording(
     bool recording, {
     List<Map<String, dynamic>> groups = const [],
     List<String>? enabledKinds,
   }) {
+    final seeds = recording
+        ? List<HostedStationWorkerFrame>.of(seedWorkers.values)
+        : const <HostedStationWorkerFrame>[];
+    if (recording) seedWorkers.clear();
     stationHistoryRecording = recording;
+    updateHostedStationWorkerRecording(recording);
     notifications._stationBridgeCoalescer?.setRecording(recording);
-    unawaited(
-      stationHistoryRecorder.setRecording(
-        recording,
-        groups: groups,
-        enabledKinds: enabledKinds,
-        preferences: preferences,
-      ),
-    );
+    managedArchiveQueue = managedArchiveQueue
+        .then((_) async {
+          if(!recording)await drainHostedNiedHistory();
+          await stationHistoryRecorder.setRecording(
+            recording,
+            groups: groups,
+            enabledKinds: enabledKinds,
+            preferences: preferences,
+          );
+          if (recording) {
+            await seedLatestHostedNiedHistory();
+            for (final frame in seeds) {
+              await recordWorker(frame);
+            }
+          }
+        })
+        .catchError((Object e, StackTrace st) {
+          _stationFailure('recordingWindow', e, st);
+        });
   }
 
   Future<void> notifyAcceptedEvent(UnifiedQuakeData event) async {
@@ -1007,11 +1281,24 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
   }
 
   Future<void> sendSourceList(String source, List<QuakeMessage> events) async {
+    if (hostedListWriter != null) {
+      try {
+        await hostedListWriter.send(source, events);
+        MapDragTrace.mark(
+          'RQ/sourceList.bus.sent.${hostedListTraceTag(source)}',
+        );
+      } catch (e, st) {
+        FlutterError.reportError(FlutterErrorDetails(exception: e, stack: st));
+        rethrow;
+      }
+      return;
+    }
     final payload = <String, dynamic>{
       'source': source,
       'items': events.map((event) => event.toMap()).toList(),
     };
     latestSourceLists[source] = payload;
+    MapDragTrace.mark('RQ/sourceList.legacyInvoke');
     service.invoke('foregroundSourceList', payload);
   }
 
@@ -1049,16 +1336,210 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
     service.invoke('foregroundSourceStatus', payload);
   }
 
-  Future<void> sendStationData(Map<String, dynamic> payload) async {
-    // UI-death fallback: record from the payload itself once UI forwarding
-    // goes silent for this kind (see BackgroundStationHistoryRecorder).
-    stationHistoryRecorder.observeStationPayload(payload);
-    notifications._stationBridgeCoalescer ??= ForegroundStationBridgeCoalescer(
-      emit: (latest) => service.invoke('foregroundStationData', latest),
-      paused: !stationUiVisible,
-      recording: stationHistoryRecording,
-    );
-    notifications._stationBridgeCoalescer!.submit(payload);
+  Future<bool> writeNiedPreparedHistory(
+    NiedPipelineFrame prepared, {
+    required bool strict,
+  }) async {
+    if (!stationHistoryRecording && !stationHistoryRecorder.recording) return false;
+    try {
+      final frame =
+          prepared.yahooArchive ??
+          MapDragTrace.measure<StationHistoryFrame>(
+            'RQ/stations.background.niedAuthoritativeWrite',
+            () => StationHistoryFrame(
+              receivedAt:
+                  prepared.hostedReceipt ??
+                  prepared.hostedTransitionAt ??
+                  (throw StateError(
+                    'Missing NIED observation/transition receipt',
+                  )),
+              snapshot: prepared.history,
+              originalJson: prepared.original,
+            ),
+          );
+      final accepted = await stationHistoryRecorder.acceptPreparedNiedFrame(
+        frame,
+      );
+      MapDragTrace.mark(
+        accepted
+            ? 'RQ/stations.background.niedPreparedAccepted'
+            : 'RQ/stations.background.niedPreparedRejected',
+      );
+      return accepted;
+    } on Object catch (error, stack) {
+      _stationFailure('archive.nied', error, stack);
+      return false;
+    }
+  }
+
+  var stopping = false;
+
+  // Failure of station display must not tear down unrelated background EEW
+  // ingestion/notifications or background recording. The failed sink stays
+  // explicit until engine restart; it is never replaced by a legacy backend.
+  final HostedStationBus? stationBus = () {
+    try {
+      return HostedStationBus.writer();
+    } on Object catch (e, st) {
+      _stationFailure('open', e, st);
+      unawaited(
+        sendSourceStatus(
+          SourceStatusUpdate('Android station transport', SourceStatus.error),
+        ),
+      );
+      return null;
+    }
+  }();
+  final dormantViews = DormantStationViews<Uint8List>();
+  Timer? dormantReaderWatch;
+  void emitStation(String kind, Uint8List bytes) {
+    if (stopping || stationBus == null) return;
+    try {
+      MapDragTrace.measure(
+        'RQ/stations.bus.publish.$kind',
+        () => stationBus.publish(bytes),
+      );
+    } on Object catch (e, st) {
+      _stationFailure('publish.$kind', e, st);
+    }
+  }
+
+  void flushDormantStationViews() => dormantViews.flush(emitStation);
+  void publishStation(String kind, Uint8List bytes, {required bool isView}) {
+    if (stopping || stationBus == null) return;
+    try {
+      dormantViews.submit(
+        kind,
+        bytes,
+        receiverAvailable:
+            !isView || stationUiVisible || stationBus.hasRecentReader,
+        emit: emitStation,
+      );
+    } on Object catch (e, st) {
+      _stationFailure('readerStatus', e, st);
+      return;
+    }
+    if (dormantViews.isEmpty) return;
+    dormantReaderWatch ??= Timer.periodic(const Duration(milliseconds: 200), (
+      _,
+    ) {
+      if (stopping || dormantViews.isEmpty) {
+        dormantReaderWatch?.cancel();
+        dormantReaderWatch = null;
+        return;
+      }
+      try {
+        if (stationBus.hasRecentReader) flushDormantStationViews();
+      } on Object catch (e, st) {
+        _stationFailure('readerStatus', e, st);
+        dormantReaderWatch?.cancel();
+        dormantReaderWatch = null;
+      }
+    });
+  }
+
+  Future<void> sendStationData(
+    Map<String, dynamic> payload, {
+    bool archivedInBackground = false,
+  }) async {
+    final kind = payload['kind'];
+    if (kind is! String) {
+      _stationFailure(
+        'kind',
+        const FormatException('Missing station/aux kind'),
+      );
+      return;
+    }
+    if (_mapAuxKinds.contains(kind)) {
+      notifications._stationBridgeCoalescer ??=
+          ForegroundStationBridgeCoalescer(
+            emit: (v) => service.invoke('foregroundMapAuxData', v),
+            paused: !stationUiVisible,
+            recording: stationHistoryRecording,
+          );
+      notifications._stationBridgeCoalescer!.submit(payload);
+      return;
+    }
+    if (!_stationBusKinds.contains(kind)) {
+      _stationFailure('kind', FormatException('Unknown station kind: $kind'));
+      return;
+    }
+    try {
+      final data = const StandardMessageCodec().encodeMessage(payload)!;
+      final bytes = Uint8List(data.lengthInBytes + 1)
+        ..[0] = (kind == 'palert' ? 2 : 0) | (archivedInBackground ? 1 : 0)
+        ..setRange(
+          1,
+          data.lengthInBytes + 1,
+          data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes),
+        );
+      publishStation(
+        kind,
+        bytes,
+        isView: HostedStationFanout.viewKey(kind) != null,
+      );
+    } on Object catch (e, st) {
+      _stationFailure('encode.$kind', e, st);
+    }
+  }
+
+  void sendManagedStationData(
+    Map<String, dynamic> payload,
+    StationHistoryFrame? archive,
+  ) {
+    final kind = switch (payload['kind']) {
+      'whewsNied' => 'nied',
+      'whewsKma' => 'kma',
+      'whewsSnet' => 'snet',
+      final String name => name,
+      final other => throw ArgumentError.value(other, 'kind'),
+    };
+    // The map and its other consumers must not wait for disk/manifest IO.
+    unawaited(sendStationData(payload));
+    managedArchiveQueue = managedArchiveQueue
+        .then((_) async {
+          final result = await stationHistoryRecorder.acceptManagedFrame(
+            archive,
+            kind,
+            displayOnly:
+                payload['archiveDisplayOnly'] == true ||
+                (kind == 'palert' &&
+                    hostedPAlertCatalogueOnly(payload, transition: false)),
+          );
+          MapDragTrace.mark('RQ/stations.managedArchive.$kind.${result.name}');
+        })
+        .catchError((Object e, StackTrace st) {
+          _stationFailure('archive.$kind', e, st);
+        });
+  }
+
+  recordWorker = (HostedStationWorkerFrame frame) async {
+    try {
+      final result = await stationHistoryRecorder.acceptManagedFrame(
+        frame.takeArchive(),
+        frame.kind,
+        displayOnly: frame.displayOnly,
+      );
+      MapDragTrace.mark(
+        'RQ/stations.managedArchive.${frame.kind}.${result.name}',
+      );
+    } on Object catch (e, st) {
+      _stationFailure('archive.${frame.kind}', e, st);
+    }
+  };
+  void sendHostedWorkerStationData(HostedStationWorkerFrame frame) {
+    frame.setArchived(false); // not an archive receipt: publish before disk.
+    publishStation(frame.kind, frame.display, isView: true);
+    if (stationHistoryRecording) {
+      managedArchiveQueue = managedArchiveQueue.then(
+        (_) => recordWorker(frame),
+      );
+    } else if (frame.displayOnly) {
+      seedWorkers.remove(frame.kind);
+      stationHistoryRecorder.clearManagedSeed(frame.kind);
+    } else {
+      seedWorkers[frame.kind] = frame;
+    }
   }
 
   Future<void> sendCmtList(
@@ -1073,7 +1554,46 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
   }
 
   Timer? sourceRetryTimer;
-  var stopping = false;
+  Timer? notificationDebounceTimer;
+  String? lastNotificationTitle;
+  String? lastNotificationContent;
+  String? pendingNotificationTitle;
+  String? pendingNotificationContent;
+
+  void scheduleForegroundNotificationUpdate(String title, String content) {
+    if (stopping || service is! AndroidServiceInstance) return;
+    pendingNotificationTitle = title;
+    pendingNotificationContent = content;
+    if (title == lastNotificationTitle && content == lastNotificationContent) {
+      return;
+    }
+    notificationDebounceTimer?.cancel();
+    notificationDebounceTimer = Timer(const Duration(milliseconds: 350), () {
+      if (stopping) return;
+      final nextTitle = pendingNotificationTitle;
+      final nextContent = pendingNotificationContent;
+      if (nextTitle == null || nextContent == null) return;
+      if (nextTitle == lastNotificationTitle &&
+          nextContent == lastNotificationContent) {
+        return;
+      }
+      lastNotificationTitle = nextTitle;
+      lastNotificationContent = nextContent;
+      unawaited(
+        service
+            .setForegroundNotificationInfo(
+              title: nextTitle,
+              content: nextContent,
+            )
+            .catchError((Object error) {
+              debugPrint(
+                '[BackgroundService] update foreground notification failed: $error',
+              );
+            }),
+      );
+    });
+  }
+
   Future<void>? reloadFuture;
   bool reloadPending = false;
   bool forceReloadPending = false;
@@ -1089,20 +1609,50 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
     latestCencIrLists.clear();
     latestCencIrData = null;
     try {
+      // Ownership is a reload barrier: never attach new sources if the old
+      // native generation (including messages already sent to Dart) survives.
+      if (hostedListWriter != null) {
+        try {
+          await hostedListWriter.clear();
+        } catch (e, st) {
+          MapDragTrace.mark('RQ/sourceList.bus.resetRejected');
+          FlutterError.reportError(
+            FlutterErrorDetails(exception: e, stack: st),
+          );
+          rethrow;
+        }
+      }
+      if (stopping) return;
       await startBackgroundSources(
         onUnifiedEvent: sendUnifiedEvent,
         onQuakeEvent: sendQuakeEvent,
         onSourceList: sendSourceList,
+        catalogueWriter: hostedListWriter,
         onCencIrData: sendCencIrData,
         onCencIrList: sendCencIrList,
         onWeatherAlarm: sendWeatherAlarm,
         onTsunamiEvent: sendTsunamiEvent,
         onSourceStatus: sendSourceStatus,
         onStationData: sendStationData,
+        onClearHostedStationSeed: (kind) {
+          seedWorkers.remove(kind);
+          dormantViews.invalidate(kind);
+          managedArchiveQueue = queueHostedArchiveReset(
+            managedArchiveQueue,
+            () => stationHistoryRecorder.clearManagedSeed(kind),
+          );
+          unawaited(
+            sendStationData({'kind': 'hostedSourceReset', 'source': kind}),
+          );
+        },
+        onManagedStationData: sendManagedStationData,
+        onHostedStationWorkerFrame: sendHostedWorkerStationData,
         onCmtList: sendCmtList,
         onAuxData: sendAuxData,
         isStationUiVisible: () => stationUiVisible,
         isStationHistoryRecording: () => stationHistoryRecording,
+        writeNiedPreparedHistory: writeNiedPreparedHistory,
+        onForegroundNotificationChanged: scheduleForegroundNotificationUpdate,
       );
     } catch (error, stack) {
       debugPrint('[BackgroundSources] startup failed: $error\n$stack');
@@ -1183,6 +1733,7 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
     final nextStationUiVisible = event?['stationUiVisible'] == true;
     if (stationUiVisible != nextStationUiVisible) {
       stationUiVisible = nextStationUiVisible;
+      if (stationUiVisible) flushDormantStationViews();
       notifications._stationBridgeCoalescer?.setPaused(!stationUiVisible);
       unawaited(reloadSources(stationSyncOnly: true));
     }
@@ -1204,10 +1755,6 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
       enabledKinds: enabledKinds,
     );
   });
-  service.on('stationHistoryFrame').listen((event) {
-    if (event == null) return;
-    unawaited(stationHistoryRecorder.acceptUiFrame(event));
-  });
   service.on('requestBufferedEvents').listen((_) {
     service.invoke('foregroundBridgeReady', {
       'notificationsReady': notificationsReady,
@@ -1217,13 +1764,34 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
       service.invoke('foregroundBufferedEvent', event.toMap());
     }
   });
+  if (hostedListWriter != null) {
+    service.on('requestHostedSourceLists').listen((_) {
+      unawaited(
+        hostedListWriter.replay().catchError((Object e, StackTrace st) {
+          FlutterError.reportError(
+            FlutterErrorDetails(exception: e, stack: st),
+          );
+        }),
+      );
+    });
+  }
   service.on('requestInitialSourceState').listen((_) {
     for (final payload in latestSourceStatuses.values) {
       service.invoke('foregroundSourceStatus', payload);
     }
-    for (final payload in latestSourceLists.values) {
-      service.invoke('foregroundSourceList', payload);
-    }
+    if (hostedListWriter != null) {
+      unawaited(
+        hostedListWriter.replay().catchError((Object e, StackTrace st) {
+          FlutterError.reportError(
+            FlutterErrorDetails(exception: e, stack: st),
+          );
+        }),
+      );
+    } else
+      for (final payload in latestSourceLists.values) {
+        MapDragTrace.mark('RQ/sourceList.legacyInvoke');
+        service.invoke('foregroundSourceList', payload);
+      }
     for (final payload in latestCencIrLists.values) {
       service.invoke('foregroundCencIrList', payload);
     }
@@ -1264,15 +1832,30 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
   service.on('stopService').listen((event) {
     unawaited(() async {
       stopping = true;
+      dormantReaderWatch?.cancel();
+      dormantViews.clear();
+      stationBus?.close();
       notifications._stationBridgeCoalescer?.dispose();
       notifications._stationBridgeCoalescer = null;
       sourceRetryTimer?.cancel();
+      notificationDebounceTimer?.cancel();
       for (final timer in pendingEewNotifications.values) {
         timer.cancel();
       }
       await bufferedEvents.flush();
+      await managedArchiveQueue;
+      await drainHostedNiedHistory();
       await reloadFuture;
       await stopBackgroundSources();
+      if (hostedListWriter != null) {
+        try {
+          await hostedListWriter.close();
+        } catch (e, st) {
+          FlutterError.reportError(
+            FlutterErrorDetails(exception: e, stack: st),
+          );
+        }
+      }
       service.stopSelf();
     }());
   });
@@ -1282,6 +1865,14 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
 
 double backgroundLocalIntensityForEvent(UnifiedQuakeData event) {
   final position = LocationService().currentPosition;
+  if (event.source == 'kmaEew') {
+    return kmaEewLocalIntensityAt(
+          event,
+          position?.latitude,
+          position?.longitude,
+        ) ??
+        double.negativeInfinity;
+  }
   final lat = event.lat;
   final lng = event.lng;
   if (position != null && lat != null && lng != null) {

@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../hosted_catalogue_trace.dart';
 import 'api_json_decoder.dart';
 import 'package:http/http.dart' as http;
 import '../../models/quake_message.dart';
@@ -24,6 +25,9 @@ class UsgsEqlistService {
   static final UsgsEqlistService _instance = UsgsEqlistService._internal();
   factory UsgsEqlistService() => _instance;
   UsgsEqlistService._internal();
+
+  /// Independent instance per hosted configuration (including in-flight HTTP).
+  UsgsEqlistService.hosted();
 
   /// USGS GeoJSON API地址
   ///
@@ -75,78 +79,84 @@ class UsgsEqlistService {
         return;
       }
 
-      final data = decodeApiJsonResponse(resp);
+      final data = measureCatalogueParse(
+        'usgs.decode',
+        () => decodeApiJsonResponse(resp),
+      );
       final features = data['features'] as List?;
       onStatusChanged?.call(true);
       if (features == null || features.isEmpty) return;
 
       final currentPayload = normalizeFeatureForUnifiedUi(features.first);
 
-      _latestList.clear();
-      for (final f in features) {
-        final props = f['properties'];
-        if (props == null) continue;
-        final geom = f['geometry'];
-        if (geom == null) continue;
+      measureCatalogueParse('usgs.models', () {
+        _latestList.clear();
+        for (final f in features) {
+          final props = f['properties'];
+          if (props == null) continue;
+          final geom = f['geometry'];
+          if (geom == null) continue;
 
-        final coords = geom['coordinates'] as List?;
-        if (coords == null || coords.length < 3) continue;
+          final coords = geom['coordinates'] as List?;
+          if (coords == null || coords.length < 3) continue;
 
-        final double magnitude =
-            double.tryParse(props['mag']?.toString() ?? '') ?? 0.0;
-        final String place = props['place']?.toString() ?? 'Unknown';
-        final double longitude =
-            double.tryParse(coords[0]?.toString() ?? '') ?? 0.0;
-        final double latitude =
-            double.tryParse(coords[1]?.toString() ?? '') ?? 0.0;
-        final double depth =
-            double.tryParse(coords[2]?.toString() ?? '') ?? 0.0;
+          final double magnitude =
+              double.tryParse(props['mag']?.toString() ?? '') ?? 0.0;
+          final String place = props['place']?.toString() ?? 'Unknown';
+          final double longitude =
+              double.tryParse(coords[0]?.toString() ?? '') ?? 0.0;
+          final double latitude =
+              double.tryParse(coords[1]?.toString() ?? '') ?? 0.0;
+          final double depth =
+              double.tryParse(coords[2]?.toString() ?? '') ?? 0.0;
 
-        final int timeMs = props['time'] ?? 0;
-        final DateTime originTimeUtc = DateTime.fromMillisecondsSinceEpoch(
-          timeMs,
-          isUtc: true,
-        );
-        final DateTime originTime = originTimeUtc.toLocal();
+          final int timeMs = props['time'] ?? 0;
+          final DateTime originTimeUtc = DateTime.fromMillisecondsSinceEpoch(
+            timeMs,
+            isUtc: true,
+          );
+          final DateTime originTime = originTimeUtc.toLocal();
 
-        final String eventId =
-            f['id']?.toString() ?? props['code']?.toString() ?? 'usgs_$timeMs';
+          final String eventId =
+              f['id']?.toString() ??
+              props['code']?.toString() ??
+              'usgs_$timeMs';
 
-        final String cnPlace = getFEName(latitude, longitude);
+          final String cnPlace = getFEName(latitude, longitude);
 
-        final int maxIntensity = IntensityCalculator.calcCsisLevel(
-          magnitude,
-          depth,
-          0,
-        );
+          final int maxIntensity = IntensityCalculator.calcCsisLevel(
+            magnitude,
+            depth,
+            0,
+          );
 
-        final String status = props['status']?.toString() ?? '';
-        final String reviewType = status.toLowerCase() == 'reviewed'
-            ? '正式测定'
-            : '自动测定';
+          final String status = props['status']?.toString() ?? '';
+          final String reviewType = status.toLowerCase() == 'reviewed'
+              ? '正式测定'
+              : '自动测定';
 
-        _latestList.add(
-          QuakeMessage(
-            source: QuakeSourceType.usgs,
-            eventId: eventId,
-            location: cnPlace.isNotEmpty ? cnPlace : place,
-            magnitude: magnitude,
-            latitude: latitude,
-            longitude: longitude,
-            depth: depth,
-            originTime: originTime,
-            timeZone: _systemTimeZoneHours,
-            isHistory: true,
-            maxIntensity: maxIntensity,
-            reviewType: reviewType,
-            isInfoEvent: true,
-            usgsDetailUrl: props['detail']?.toString(),
-            usgsProductTypes: props['types']?.toString(),
-            usgsUpdated: int.tryParse(props['updated']?.toString() ?? ''),
-          ),
-        );
-      }
-
+          _latestList.add(
+            QuakeMessage(
+              source: QuakeSourceType.usgs,
+              eventId: eventId,
+              location: cnPlace.isNotEmpty ? cnPlace : place,
+              magnitude: magnitude,
+              latitude: latitude,
+              longitude: longitude,
+              depth: depth,
+              originTime: originTime,
+              timeZone: _systemTimeZoneHours,
+              isHistory: true,
+              maxIntensity: maxIntensity,
+              reviewType: reviewType,
+              isInfoEvent: true,
+              usgsDetailUrl: props['detail']?.toString(),
+              usgsProductTypes: props['types']?.toString(),
+              usgsUpdated: int.tryParse(props['updated']?.toString() ?? ''),
+            ),
+          );
+        }
+      });
       if (currentPayload != null) onCurrentUpdated?.call(currentPayload);
       // 当前事件会同步进入统一列表桶；随后用官方完整列表覆盖，避免重复条目。
       onListUpdated?.call(_latestList);

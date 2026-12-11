@@ -1,4 +1,5 @@
 import '../services/sources/api_json_decoder.dart';
+import '../services/native_eew_shindo.dart';
 import 'dart:math' as math;
 
 import 'cwa_prediction_towns.dart';
@@ -158,14 +159,28 @@ class CwaIntensityPrediction {
     var maximum = 0;
     final amplitude = 1.657 * math.exp(1.533 * magnitude) * adjustment;
     final depthSquared = depth * depth;
+    final useNative = NativeEewShindo.supported;
     for (final town in cwaPredictionTowns) {
       final name = '${town.county}${town.town}';
-      final surface = surfaceDistanceKm(lat, lng, town.lat, town.lng);
-      final distance = math.sqrt(surface * surface + depthSquared);
       // No measured site factor is present for these offshore reference points.
-      final predicted = rankForPga(
-        amplitude * math.pow(distance, -1.607) * (town.site ?? 1),
-      );
+      final site = town.site ?? 1.0;
+      final double pga;
+      if (useNative) {
+        pga = NativeEewShindo.cwaPga(
+          amplitude,
+          depthSquared,
+          lat,
+          lng,
+          town.lat,
+          town.lng,
+          site,
+        );
+      } else {
+        final surface = surfaceDistanceKm(lat, lng, town.lat, town.lng);
+        final distance = math.sqrt(surface * surface + depthSquared);
+        pga = amplitude * math.pow(distance, -1.607) * site;
+      }
+      final predicted = rankForPga(pga);
       final rank =
           reported[name] ??
           reported[town.area] ??

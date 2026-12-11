@@ -9,6 +9,9 @@ import 'package:flutter_map/flutter_map.dart';
 /// the aspect they reference is updated.
 @immutable
 class MapInheritedModel extends InheritedModel<_FlutterMapAspect> {
+  /// Optional camera events from the renderer that presents this view.
+  final Stream<MapEvent>? tileEvents;
+
   /// The current [FlutterMapData].
   /// Access the state by calling e.g. `MapController.of(context)`.
   final FlutterMapData data;
@@ -19,6 +22,7 @@ class MapInheritedModel extends InheritedModel<_FlutterMapAspect> {
     required MapCamera camera,
     required MapController controller,
     required MapOptions options,
+    this.tileEvents,
     required super.child,
   }) : data = FlutterMapData(
           camera: camera,
@@ -37,6 +41,16 @@ class MapInheritedModel extends InheritedModel<_FlutterMapAspect> {
   static MapCamera? maybeCameraOf(BuildContext context) =>
       _maybeOf(context, _FlutterMapAspect.camera)?.camera;
 
+  /// Reads the visible camera for hit testing without subscribing the caller.
+  static MapCamera? readCamera(BuildContext context) => context
+      .getInheritedWidgetOfExactType<MapInheritedModel>()
+      ?.data
+      .camera;
+
+  /// Reacts to zoom changes without subscribing to pans.
+  static double? maybeZoomOf(BuildContext context) =>
+      _maybeOf(context, _FlutterMapAspect.zoom)?.camera.zoom;
+
   /// Try to get the [MapController] instance for the given
   /// [FlutterMap] context.
   static MapController? maybeControllerOf(BuildContext context) =>
@@ -46,9 +60,17 @@ class MapInheritedModel extends InheritedModel<_FlutterMapAspect> {
   static MapOptions? maybeOptionsOf(BuildContext context) =>
       _maybeOf(context, _FlutterMapAspect.options)?.options;
 
+  /// The tile viewport follows these events when the presented camera differs
+  /// from the camera on the interaction controller.
+  static Stream<MapEvent>? maybeTileEventsOf(BuildContext context) =>
+      InheritedModel.inheritFrom<MapInheritedModel>(
+        context,
+        aspect: _FlutterMapAspect.tileEvents,
+      )?.tileEvents;
+
   @override
   bool updateShouldNotify(MapInheritedModel oldWidget) =>
-      data != oldWidget.data;
+      data != oldWidget.data || tileEvents != oldWidget.tileEvents;
 
   @override
   bool updateShouldNotifyDependent(
@@ -60,10 +82,14 @@ class MapInheritedModel extends InheritedModel<_FlutterMapAspect> {
         switch (dependency) {
           case _FlutterMapAspect.camera:
             if (data.camera != oldWidget.data.camera) return true;
+          case _FlutterMapAspect.zoom:
+            if (data.camera.zoom != oldWidget.data.camera.zoom) return true;
           case _FlutterMapAspect.controller:
             if (data.controller != oldWidget.data.controller) return true;
           case _FlutterMapAspect.options:
             if (data.options != oldWidget.data.options) return true;
+          case _FlutterMapAspect.tileEvents:
+            if (tileEvents != oldWidget.tileEvents) return true;
         }
       }
     }
@@ -92,4 +118,4 @@ class FlutterMapData {
   });
 }
 
-enum _FlutterMapAspect { camera, controller, options }
+enum _FlutterMapAspect { camera, zoom, controller, options, tileEvents }

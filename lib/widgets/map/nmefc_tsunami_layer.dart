@@ -3,6 +3,8 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 
 import '../../models/tsunami_message.dart';
+import 'cut17_tsunami_native_markers.dart';
+import 'vector_basemap_gpu_overlays.dart';
 
 class NmefcTsunamiLayer extends StatelessWidget {
   final TsunamiMessage? tsunami;
@@ -12,14 +14,38 @@ class NmefcTsunamiLayer extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final data = tsunami;
-    if (data == null || data.source != TsunamiSource.nmefc ||
-        !data.isActive || !data.isDisplayableAt(DateTime.now())) {
+    if (data == null ||
+        data.source != TsunamiSource.nmefc ||
+        !data.isActive ||
+        !data.isDisplayableAt(DateTime.now())) {
       return const SizedBox.shrink();
     }
 
     final markers = _buildObservationMarkers(context, data);
     if (markers.isEmpty) return const SizedBox.shrink();
 
+    if (VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) {
+      final zoom = MapInheritedModel.maybeZoomOf(context) ?? 5.0;
+      final size = (zoom * 1.9).clamp(9.5, 17.0);
+      return tsunamiNativeTooltips(
+        original: markers,
+        role: (_) => 'observation',
+        revision: (data, size, zoom >= 6.2),
+        slot: VectorBasemapGpuLayerSlot.tsunamiNmefcFallback,
+        visualKeys: [
+          for (final marker in markers)
+            (
+              ((marker.child as Tooltip).child as TsunamiObservationMarker)
+                  .color
+                  .toARGB32(),
+              ((marker.child as Tooltip).child as TsunamiObservationMarker)
+                  .size,
+              ((marker.child as Tooltip).child as TsunamiObservationMarker)
+                  .label,
+            ),
+        ],
+      );
+    }
     return MarkerLayer(markers: markers);
   }
 
@@ -27,13 +53,13 @@ class NmefcTsunamiLayer extends StatelessWidget {
     BuildContext context,
     TsunamiMessage data,
   ) {
-    double zoom = 5.0;
-    final camera = MapCamera.maybeOf(context);
-    if (camera != null) zoom = camera.zoom;
+    final zoom = MapInheritedModel.maybeZoomOf(context) ?? 5.0;
     final size = (zoom * 1.9).clamp(9.5, 17.0);
     final showLabel = zoom >= 6.2;
 
-    return data.observations.where((station) => station.hasValidPosition).map((station) {
+    return data.observations.where((station) => station.hasValidPosition).map((
+      station,
+    ) {
       final color = _waveHeightColor(station.maxWaveHeightMeters);
       return Marker(
         point: LatLng(station.latitude, station.longitude),

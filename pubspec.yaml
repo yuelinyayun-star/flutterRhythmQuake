@@ -16,10 +16,10 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.0.5+42
+version: 1.0.5+53
 
 environment:
-  sdk: ^3.11.0
+  sdk: ^3.13.0
 
 hooks:
   user_defines:
@@ -51,6 +51,9 @@ dependencies:
   path: ^1.8.3
   provider: ^6.1.1
   flutter_map: ^8.3.0
+  maplibre: ^0.4.1
+  maplibre_native_ffi: ^0.202611.0
+  maplibre_native: ^0.4.1
   latlong2: ^0.9.0
   geolocator: ^10.1.0
   ntp: ^2.0.0
@@ -76,6 +79,8 @@ dependencies:
   audioplayers: ^6.1.0
   crypto: ^3.0.6
   flutter_local_notifications: ^18.0.1
+  rhythmquake_eew_notifications:
+    path: packages/rhythmquake_eew_notifications
   flutter_background_service: ^5.1.0
   flutter_background_service_android: ^6.3.0
   flutter_background_service_ios: ^5.0.3
@@ -83,6 +88,10 @@ dependencies:
   iirjdart: ^0.1.0
 
 dependency_overrides:
+  maplibre_native:
+    path: third_party/maplibre_native_rq
+  maplibre_native_ffi:
+    path: third_party/maplibre_native_ffi_rq
   flutter_map:
     path: third_party/flutter_map
   # Project-owned Windows platform-thread fix; other platforms use upstream.
@@ -91,6 +100,10 @@ dependency_overrides:
   # Preserve the native channel when Windows speech activation fails at startup.
   flutter_tts:
     path: third_party/flutter_tts
+  # Android keep-alive fixes: START_STICKY, bounded startup wake lock, and
+  # periodic watchdog respawn for OriginOS / aggressive LMKD devices.
+  flutter_background_service_android:
+    path: third_party/flutter_background_service_android
 
 dev_dependencies:
   fake_async: ^1.3.3
@@ -104,7 +117,6 @@ dev_dependencies:
   # package. See that file for information about deactivating specific lint
   # rules and activating additional ones.
   flutter_lints: ^6.0.0
-  test: ^1.29.0
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec
@@ -168,6 +180,10 @@ flutter:
           weight: 500
         - asset: assets/fonts/MPLUSRounded1c-Bold.ttf
           weight: 700
+    - family: RQWeatherAlertHan
+      fonts:
+        - asset: assets/fonts/RQWeatherAlertHan-Heavy.ttf
+          weight: 900
     - family: JetBrainsMono
       fonts:
         - asset: assets/fonts/JetBrainsMono-Variable.ttf

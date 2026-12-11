@@ -145,4 +145,73 @@ void main() {
     },
     skip: nativeLibraryMissing,
   );
+
+  test(
+    'foreground service notification aggregates active API statuses per API',
+    () {
+      var callbackCount = 0;
+      final connections = BackgroundApiConnections(
+        sources: const {
+          BackgroundApi.wolfx: ['Wolfx'],
+          BackgroundApi.rhythm: ['SASMEX', 'Rhythm KMA'],
+          BackgroundApi.p2p: ['P2P'],
+        },
+        enabledInForeground: const {
+          BackgroundApi.wolfx,
+          BackgroundApi.rhythm,
+          BackgroundApi.p2p,
+        },
+        setSourceEnabled: (_, _) {},
+        whewsCoverageReady: () => false,
+        onActiveStatusChanged: () => callbackCount++,
+      );
+      addTearDown(connections.dispose);
+
+      connections.configure(
+        visible: false,
+        automatic: false,
+        manual: const {
+          BackgroundApi.wolfx,
+          BackgroundApi.rhythm,
+          BackgroundApi.p2p,
+        },
+        eligible: const {
+          BackgroundApi.wolfx,
+          BackgroundApi.rhythm,
+          BackgroundApi.p2p,
+        },
+      );
+      expect(callbackCount, greaterThan(0));
+      expect(
+        formatForegroundServiceNotification(connections.activeApiStatuses),
+        (
+          title: 'RhythmQuake 后台运行中（0/3 已连接）',
+          content: 'Wolfx 连接中 · Rhythm 连接中 · P2PQuake 连接中',
+        ),
+      );
+
+      connections.onStatus(SourceStatusUpdate('Wolfx', SourceStatus.connected));
+      connections.onStatus(
+        SourceStatusUpdate('SASMEX', SourceStatus.error),
+      );
+      connections.onStatus(
+        SourceStatusUpdate('Rhythm KMA', SourceStatus.connected),
+      );
+      connections.onStatus(SourceStatusUpdate('P2P', SourceStatus.error));
+
+      // Rhythm aggregates SASMEX + Rhythm KMA into a single entry.
+      expect(
+        formatForegroundServiceNotification(connections.activeApiStatuses),
+        (
+          title: 'RhythmQuake 后台运行中（2/3 已连接）',
+          content: 'Wolfx 已连接 · Rhythm 已连接 · P2PQuake 异常',
+        ),
+      );
+
+      expect(
+        formatForegroundServiceNotification(const []),
+        (title: 'RhythmQuake 后台运行中', content: '未启用后台 API 连接'),
+      );
+    },
+  );
 }

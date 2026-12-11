@@ -2,10 +2,17 @@ import 'dart:async';
 import 'dart:isolate';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show StandardMessageCodec, rootBundle;
+
 import '../../core/event_detection/event_detection_models.dart';
 import '../../core/nied_replay_logger.dart';
 import '../../models/source_payload.dart';
 import '../foreground_station_payload.dart';
+import '../../models/station_history_frame.dart';
+import '../nied_display_frame.dart';
+import '../nied_display_detection_frame.dart';
+import '../debug/map_drag_trace.dart';
+import '../nied_history_snapshot.dart';
 import '../ntp_service.dart';
 import '../station_history_capture.dart';
 import '../obs_automation_input_service.dart';
@@ -42,7 +49,22 @@ class NiedPipelineFrame {
     this.layerSignature,
     this.automationSamples, [
     this.inferenceDiagnostics = const {},
+    this.ingressRevision,
+    this.yahooDisplay,
+    this.yahooArchive,
+    this.hostedRows,
+    this.hostedReceipt,
+    this.hostedCatalogue,
+    this.hostedTransitionAt,
   ]);
+  final (Uint8List, Uint8List)? yahooDisplay;
+  final StationHistoryFrame? yahooArchive;
+  final Uint8List? hostedRows;
+  final DateTime? hostedReceipt;
+  final Uint8List? hostedCatalogue;
+  final DateTime? hostedTransitionAt;
+  int get stationCount => _stationFrame.stationCount;
+  int get hostedCatalogueVersion => _stationFrame.catalogueVersion;
   final String source;
   // Timer-free, native-owner-free display views, prepared by the data owner.
   final NiedSourceStationFrame _stationFrame;
@@ -68,6 +90,7 @@ class NiedPipelineFrame {
   final String layerSignature;
   final List<ObsStationInputSample> automationSamples;
   final Map<String, Object?> inferenceDiagnostics;
+  final int? ingressRevision;
 }
 
 /// One owner from live HTTP/WS ingress through KA, detection, inference input,
@@ -89,7 +112,6 @@ class NiedRealtimePipeline {
   final _pending = <int, Completer<void>>{};
   int _generation = 0, _nextId = 0;
   String? _source;
-  String _token = '';
   bool _estimate = false;
   int _sensitivity = 2;
   bool _disposed = false;
@@ -111,7 +133,14 @@ class NiedRealtimePipeline {
   NiedReplayConfig _replay = const NiedReplayConfig.disabled();
   final bool testMode;
   final String? testPrefecturesJson;
-  NiedRealtimePipeline({this.testMode = false, this.testPrefecturesJson});
+  final bool externalIngress;
+  final int? yahooBridgeGeneration;
+  NiedRealtimePipeline({
+    this.testMode = false,
+    this.testPrefecturesJson,
+    this.externalIngress = false,
+    this.yahooBridgeGeneration,
+  });
 
   bool get isRunning => _source != null;
 
@@ -137,11 +166,6 @@ class NiedRealtimePipeline {
     _estimate = estimate;
     await _ensureStarted();
     if (_source == source) _sendSettings();
-  }
-
-  void setApiToken(String value) {
-    _token = value;
-    _commands?.send(('token', value));
   }
 
   void setSensitivity(int value) {
@@ -172,6 +196,20 @@ class NiedRealtimePipeline {
     ));
   }
 
+  Future<void> acceptHostedColumns(NiedSourceStationFrame columns, {required bool recording}) {
+    if (!externalIngress || !isRunning) {
+      return Future.error(StateError('NIED external column owner is not running'));
+    }
+    return _request('hostedColumns',(columns,recording));
+  }
+
+  Future<void> acceptHostedArray(WhewsStationFrame frame, {required bool recording}) {
+    if (!externalIngress || frame.source != _source) {
+      return Future.error(StateError('Mismatched NIED array owner'));
+    }
+    return _request('hostedArray', (frame, recording));
+  }
+
   @visibleForTesting
   Future<void> injectArray(WhewsStationFrame frame, DateTime receivedAt) =>
       _request('array', (frame, receivedAt));
@@ -190,6 +228,35 @@ class NiedRealtimePipeline {
   Future<void> endGifInjection() => _request('endInjection', true);
   Future<void> importStations(Map<String, dynamic> originalSnapshot) =>
       _request('import', snapshotSourcePayload(originalSnapshot));
+
+  /// Run the normal native owner on externally captured JSON station frames.
+  /// This mode never starts a second source connection and does not auto-publish
+  /// archives: the caller owns frame routing and recording.
+  Future<void> acceptExternalFrame(
+    Map<String, dynamic> payload, {
+    int? revision,
+    TransferableTypedData? hostedRows,
+    bool hostedRecording = false,
+  }) {
+    if (!externalIngress || !isRunning) {
+      return Future.error(StateError('NIED external ingress is not running'));
+    }
+    if (payload['kind'] != 'nied' ||
+        payload['source'] != _source ||
+        payload['stations'] is! List) {
+      return Future.error(
+        ArgumentError('NIED frame must match the active source'),
+      );
+    }
+    if (hostedRows != null) {
+      return _request('hostedYahoo', (hostedRows, revision, hostedRecording));
+    }
+    return _request('externalFrame', (
+      snapshotSourcePayload(payload),
+      revision,
+      hostedRecording,
+    ));
+  }
 
   Future<void> _request(String kind, Object payload) async {
     final generation = _generation;
@@ -221,20 +288,22 @@ class NiedRealtimePipeline {
       } else if (message is NiedPipelineFrame) {
         _frameCount++;
         _lastDataTime = message.dataTime;
-        _stationCount = message.stations.length;
+        _stationCount = message.stationCount;
         _inferenceDiagnostics = message.inferenceDiagnostics;
         final capture = StationHistoryCapture.instance;
-        if (message.original != null) {
+        if (!externalIngress && message.original != null) {
           capture.restoreOriginal('${message.source}.nied', message.original!);
         }
         final frame = message;
-        LmoniImageService().acceptPreparedStations(frame.stations);
-        capture.publish(
-          'nied',
-          () => frame.history,
-          originalJson: frame.original,
-          receivedAt: frame.receivedAt,
-        );
+        if (!externalIngress) {
+          LmoniImageService().acceptPreparedStations(frame.stations);
+          capture.publish(
+            'nied',
+            () => frame.history,
+            originalJson: frame.original,
+            receivedAt: frame.receivedAt,
+          );
+        }
         onFrame?.call(frame);
       } else if (message is NiedSourceEstimationResult) {
         if (_estimate) onEstimate?.call(message);
@@ -306,13 +375,18 @@ class NiedRealtimePipeline {
           (
             responses.sendPort,
             source,
-            _token,
             _replay,
             _sensitivity,
             _estimate,
             (ntp.deviceOffset, ntp.lastSyncedAt, ntp.isSynced),
             testMode,
-            testPrefecturesJson,
+            externalIngress,
+            yahooBridgeGeneration,
+            // APK assets are not filesystem siblings of app_process. Read once
+            // through the owning FlutterEngine, then parse boundaries in the worker.
+            testPrefecturesJson ?? (externalIngress && !kIsWeb &&
+                defaultTargetPlatform==TargetPlatform.android && (source=='whews' || source=='jian')
+                ? await rootBundle.loadString('assets/maps/japan_prefectures.geojson') : null),
             NiedReplayLogger.instance.isEnabled,
             StationHistoryCapture.instance.recording,
           ),
@@ -395,12 +469,13 @@ class NiedRealtimePipeline {
 typedef _Configuration = (
   SendPort,
   String,
-  String,
   NiedReplayConfig,
   int,
   bool,
   (int, DateTime?, bool),
   bool,
+  bool,
+  int?,
   String?,
   bool,
   bool,
@@ -410,12 +485,13 @@ void _niedPipelineMain(_Configuration config) {
   final (
     output,
     source,
-    token,
     replay,
     sensitivity,
     estimate,
     clock,
     testMode,
+    externalIngress,
+    yahooBridgeGeneration,
     prefecturesJson,
     logging,
     recording,
@@ -434,6 +510,7 @@ void _niedPipelineMain(_Configuration config) {
     sensitivity,
     recording,
     prefecturesJson: prefecturesJson,
+    yahooBridgeGeneration: yahooBridgeGeneration,
   );
   final input = ReceivePort();
   Future<void> commands = Future.value();
@@ -446,7 +523,7 @@ void _niedPipelineMain(_Configuration config) {
             Isolate.exit();
           },
           onError: (Object error, StackTrace stack) {
-            output.send(('error', 'NIED shutdown failed'));
+            output.send(('error', 'NIED shutdown failed: $error'));
           },
         ),
       );
@@ -457,8 +534,6 @@ void _niedPipelineMain(_Configuration config) {
         case 'clock':
           final (offset, stamp, synced) = message.$2 as (int, DateTime?, bool);
           NtpService().restoreClockSample(offset, stamp, synced);
-        case 'token':
-          owner.whews.setApiToken(message.$2 as String);
         case 'settings':
           final (value, enabled, logging, recording) =
               message.$2 as (int, bool, bool, bool);
@@ -471,7 +546,28 @@ void _niedPipelineMain(_Configuration config) {
     final (id, kind, payload) = message as (int, String, Object);
     commands = commands.then((_) async {
       try {
-        if (kind == 'array') {
+        if(kind=='hostedColumns'){
+          final (columns, recording) = payload as (NiedSourceStationFrame, bool);
+          owner.recording=recording;
+          final stations=NiedSourceStationDecoder().apply(columns);
+          // External detector owns and mutates these runtime histories, including on source teardown.
+          for(final station in stations) { station.recentLevel=<int>[]; }
+          owner.accept(stations);
+        } else if (kind == 'hostedArray') {
+          final (frame, recording) = payload as (WhewsStationFrame, bool);
+          owner.recording = recording;
+          if (frame.receivedAt == null && frame.coordinates.isNotEmpty) {
+            throw StateError('NIED array observation missing ingress receipt');
+          }
+          // An empty lifecycle reset has zero observations and is never archived.
+          if (frame.coordinates.isEmpty) {
+            owner.array.configure(const []);
+            owner.inference.reset();
+            owner.accept(const [], hostedObservation:false, transitionAt:frame.transitionAt);
+          } else {
+            await owner.processArray(frame, frame.receivedAt!);
+          }
+        } else if (kind == 'array') {
           final (frame, received) = payload as (WhewsStationFrame, DateTime);
           await owner.processArray(frame, received);
         } else if (kind == 'gif') {
@@ -487,11 +583,30 @@ void _niedPipelineMain(_Configuration config) {
           owner.resetForInjection();
         } else if (kind == 'endInjection') {
           owner.resetForInjection();
-          if (!testMode) {
+          if (!testMode && !externalIngress) {
             owner.monitor.configureEndpoint(source);
             owner.monitor.configureReplay(replay);
             owner.monitor.start();
           }
+        } else if (kind == 'hostedYahoo') {
+          final (rows, revision, recording) = payload as (TransferableTypedData, int?, bool);
+          final raw = const StandardMessageCodec().decodeMessage(rows.materialize().asByteData());
+          owner.recording = recording;
+          owner.accept(ForegroundStationPayload.decodeNied(raw), ingressRevision: revision);
+        } else if (kind == 'externalFrame') {
+          final (raw, revision, recording) = payload as (Map<String, dynamic>, int?, bool);
+          owner.recording = recording;
+          final original = raw['originalJson'];
+          if (original is Map) {
+            StationHistoryCapture.instance.restoreOriginal(
+              '$source.nied',
+              original,
+            );
+          }
+          owner.accept(
+            ForegroundStationPayload.decodeNied(raw['stations']),
+            ingressRevision: revision,
+          );
         } else if (kind == 'import') {
           final raw = payload as Map<String, dynamic>;
           owner.accept(ForegroundStationPayload.decodeNied(raw['stations']));
@@ -503,7 +618,7 @@ void _niedPipelineMain(_Configuration config) {
     });
   });
   output.send(input.sendPort);
-  owner.start(token, replay, testMode: testMode);
+  if (!externalIngress) owner.start(replay, testMode: testMode);
 }
 
 class _NiedPipelineOwner {
@@ -514,6 +629,7 @@ class _NiedPipelineOwner {
     int sensitivity,
     this.recording, {
     this.prefecturesJson,
+    this.yahooBridgeGeneration,
   }) {
     configure(sensitivity, estimateEnabled);
     detector.onDetectionSnapshotChanged = (snapshot) {
@@ -539,16 +655,19 @@ class _NiedPipelineOwner {
   final SendPort output;
   final String source;
   final String? prefecturesJson;
+  final int? yahooBridgeGeneration;
   final image = LmoniImageService();
   final monitor = NiedMonitorService();
   final yahoo = NiedYahooService();
-  final whews = WhewsStationService(kind: WhewsStationKind.nied, apiToken: '');
+  final whews = WhewsStationService(kind: WhewsStationKind.nied);
   final jian = JianStationService(kind: WhewsStationKind.nied);
   final detector = ShakeDetectionService.forSource('nied', nativeOwner: true);
   final inference = SrevSourceProjection();
   int _hypFrames = 0, _hypUs = 0, _maxHypUs = 0;
   final array = NiedArrayObservationProcessor();
   final encoder = NiedSourceStationEncoder();
+  Uint8List? _encodedCatalogue;
+  int? _encodedVersion;
   final subscriptions = <StreamSubscription<dynamic>>[];
   ShakeDetectionSnapshot detection = ShakeDetectionService.idleSnapshot;
   EventDetection? eventDetection;
@@ -569,8 +688,7 @@ class _NiedPipelineOwner {
     if (!estimate) monitor.setPhysicalLayersEnabled(false);
   }
 
-  void start(String token, NiedReplayConfig replay, {required bool testMode}) {
-    whews.setApiToken(token);
+  void start(NiedReplayConfig replay, {required bool testMode}) {
     void status(bool value) => output.send(
       value ? WhewsSocketState.connected : WhewsSocketState.error,
     );
@@ -693,7 +811,7 @@ class _NiedPipelineOwner {
         frame.originalJson!,
       );
     }
-    accept(array.stations);
+    accept(array.stations, receiptOverride: frame.receivedAt);
   }
 
   Future<void> processGif(
@@ -718,7 +836,7 @@ class _NiedPipelineOwner {
     await Future<void>.delayed(Duration.zero);
   }
 
-  void accept(List<NiedStation> value) {
+  void accept(List<NiedStation> value, {int? ingressRevision, DateTime? receiptOverride, DateTime? transitionAt, bool hostedObservation = true}) {
     if (closed) return;
     stations = value;
     processing = true;
@@ -741,7 +859,7 @@ class _NiedPipelineOwner {
         if (_hypUs > _maxHypUs) _maxHypUs = _hypUs;
       }
     }
-    emit();
+    emit(ingressRevision: ingressRevision, hostedObservation: hostedObservation, receiptOverride: receiptOverride, transitionAt:transitionAt);
     if (estimateEnabled) {
       final time =
           value.fold<DateTime?>(null, (old, s) {
@@ -773,15 +891,23 @@ class _NiedPipelineOwner {
     emit();
   }
 
-  void emit() {
+  void emit({int? ingressRevision, bool hostedObservation = false, DateTime? receiptOverride, DateTime? transitionAt}) {
     if (closed) return;
     final frame = encoder.capture(stations, includeCatalogue: true);
+    if(yahooBridgeGeneration!=null && _encodedVersion!=frame.catalogueVersion) {
+      _encodedCatalogue=HostedNiedRows.encodeCatalogue(frame);
+      _encodedVersion=frame.catalogueVersion;
+    }
     final history = recording
         ? _niedFrameHistory(stations, source, detection)
         : null;
     DateTime? time;
+    DateTime? receipt = receiptOverride;
     final automation = <ObsStationInputSample>[];
     for (final station in stations) {
+      final observedReceipt = station.lastReceivedAt;
+      if (hostedObservation && receiptOverride == null && observedReceipt != null &&
+          (receipt == null || observedReceipt.isAfter(receipt))) receipt = observedReceipt;
       final stamp = station.lastDataTime;
       if (stamp != null && (time == null || stamp.isAfter(time))) time = stamp;
       if (station.isActive) {
@@ -806,6 +932,25 @@ class _NiedPipelineOwner {
         );
       }
     }
+    final archiveStamp=receipt??transitionAt;
+    final receivedAt = yahooBridgeGeneration == null ? DateTime.now() : archiveStamp ?? DateTime.now();
+    final original = StationHistoryCapture.instance.original('$source.nied');
+    final generation = yahooBridgeGeneration;
+    final yahooDisplay = generation == null || time == null ? null :
+        MapDragTrace.measure('RQ/stations.yahooOwner.encode', () {
+          final bytes = NiedDisplayFrame.encodeStations(
+            stations, generation: generation, frameStampMicros: time!.microsecondsSinceEpoch);
+          if (bytes == null) return null;
+          final station = NiedDisplayFrame.decode(bytes);
+          if (station == null) return null;
+          final grid = NiedDisplayDetectionFrame.encode(detection,
+            generation: generation, catalogueSignature: station.catalogueSignature,
+            frameStampMicros: station.frameStampMicros);
+          return grid == null ? null : (bytes, grid);
+        });
+    final yahooArchive = generation == null || history == null || archiveStamp == null ? null :
+        MapDragTrace.measure('RQ/stations.yahooOwner.archivePrepare', () =>
+          StationHistoryFrame(receivedAt: archiveStamp, snapshot: history, originalJson: transitionAt == null ? original : null));
     output.send(
       NiedPipelineFrame(
         source,
@@ -813,9 +958,9 @@ class _NiedPipelineOwner {
         detection,
         eventDetection,
         history,
-        StationHistoryCapture.instance.original('$source.nied'),
+        original,
         time,
-        DateTime.now(),
+        receivedAt,
         List.of(signals),
         Isolate.current.debugName,
         _layerSignature(),
@@ -829,6 +974,13 @@ class _NiedPipelineOwner {
           'pending': 0,
           'maxPending': 0,
         },
+        ingressRevision,
+        yahooDisplay,
+        yahooArchive,
+        generation == null ? null : HostedNiedRows.encode(frame,separateCatalogue:true),
+        receipt,
+        _encodedCatalogue,
+        transitionAt,
       ),
     );
     signals.clear();
@@ -866,38 +1018,7 @@ Map<String, dynamic> _niedFrameHistory(
   String source,
   ShakeDetectionSnapshot detection,
 ) {
-  return snapshotSourcePayload({
-    ...ForegroundStationPayload.nied(
-      stations,
-      source: source,
-      includeTrackingHistory: false,
-    ),
-    'detection': {
-      'stage': detection.stage.name,
-      'weakCount': detection.weakCount,
-      'detectedCount': detection.detectedCount,
-      'strongCount': detection.strongCount,
-      'maxShindo': detection.maxShindo,
-      'gridCells': {
-        for (final entry in detection.gridCells.entries)
-          entry.key: {
-            'lat': entry.value.center.latitude,
-            'lng': entry.value.center.longitude,
-            'level': entry.value.level,
-            'shindo': entry.value.shindo,
-          },
-      },
-      'detectedStations': [
-        for (final s in detection.detectedStations)
-          {
-            'code': s.code,
-            'prefecture': s.prefecture,
-            'level': s.level,
-            'jmaShindo': s.jmaShindo,
-            'detectState': s.detectState,
-            'detectReason': s.detectReason,
-          },
-      ],
-    },
-  });
+  return snapshotSourcePayload(
+    niedHistorySnapshot(stations, source, detection),
+  );
 }

@@ -10,12 +10,30 @@
 /// 3. 颜色由 `className` 字符串统一控制，UI + 地图使用同一色彩体系
 
 import 'quake_message.dart';
+import 'catalog_information_title.dart' show kmaInformationTitle;
 import 'source_payload.dart';
 import 'cmt_moment_tensor.dart';
 import 'cmt_solution_metadata.dart';
 import 'volcano_event_data.dart';
 import 'jma_lpgm_bulletin.dart';
 import '../services/native_jma_eew.dart';
+import '../utils/kma_location.dart';
+
+/// The upstream KMA bulletin product, not the app's EEW admission status.
+enum KmaEewProduct {
+  rapidReport('韩国气象厅地震速报'),
+  earlyWarning('韩国气象厅地震预警');
+
+  const KmaEewProduct(this.title);
+
+  final String title;
+
+  static KmaEewProduct? fromWire(Object? value) => switch (value) {
+    '지진속보' => rapidReport,
+    '지진조기경보' => earlyWarning,
+    _ => null,
+  };
+}
 
 class UnifiedQuakeData {
   final String source;
@@ -25,6 +43,7 @@ class UnifiedQuakeData {
   final int timeZone;
   final String titleText;
   final String reportNumText;
+  final KmaEewProduct? _savedKmaEewProduct;
   final bool useShindo;
   final String maxIntensity;
 
@@ -46,6 +65,10 @@ class UnifiedQuakeData {
   final bool isCanceled;
   final bool isAssumption;
   final String warnArea;
+
+  /// Source-reported jurisdictions associated with the maximum intensity.
+  /// Names alone are not warning coverage or individual intensity values.
+  final List<String> reportedMaxIntensityAreas;
   final String apiTypeLabel;
   final String? nodalPlane1;
   final String? nodalPlane2;
@@ -90,6 +113,7 @@ class UnifiedQuakeData {
     required this.timeZone,
     required this.titleText,
     required this.reportNumText,
+    KmaEewProduct? savedKmaEewProduct,
     required this.useShindo,
     required this.maxIntensity,
     this.displayEstimatedIntensity,
@@ -108,6 +132,7 @@ class UnifiedQuakeData {
     this.isCanceled = false,
     this.isAssumption = false,
     this.warnArea = '',
+    this.reportedMaxIntensityAreas = const [],
     this.apiTypeLabel = '',
     this.nodalPlane1,
     this.nodalPlane2,
@@ -126,7 +151,27 @@ class UnifiedQuakeData {
     this.sourcePayload,
     this.replaySessionId,
     this.replayClockOffset = Duration.zero,
-  });
+  }) : _savedKmaEewProduct = savedKmaEewProduct;
+
+  static List<String> parseReportedMaxIntensityAreas(Object? value) {
+    if (value is! List) return const [];
+    return List.unmodifiable({
+      for (final name in value.whereType<String>().map((name) => name.trim()))
+        if (name.isNotEmpty && name != '-' && name != '—') name,
+    });
+  }
+
+  bool get hasKmaDisplayLocation => source == 'kmaEew' || source == 'kmaEqlist';
+
+  static final _kmaPlaces = Expando<String>();
+  String get displayHypocenter => hasKmaDisplayLocation
+      ? (_kmaPlaces[this] ??= kmaChineseDisplayLocation(
+          hypocenter,
+          lat,
+          lng,
+          originalDetailBase64: sourcePayload?['detailOriginalBase64'],
+        ))
+      : hypocenter;
 
   static const UnifiedQuakeData empty = UnifiedQuakeData(
     source: '',
@@ -170,9 +215,53 @@ class UnifiedQuakeData {
   /// Presentation metadata only; PLUM keeps all existing EEW behavior.
   bool get isJmaPlumEew => source == 'jmaEew' && isEew && isAssumption;
   static const plumAssumedHypocenterLabel = 'PLUM所得假定震源';
-  String get displayTitleText => isJmaPlumEew && !titleText.contains('PLUM')
-      ? '$titleText（PLUM）'
-      : titleText;
+  bool get _hasKmaEewTitle =>
+      isEew && (source == 'kmaEew' || source == 'kma-eew');
+
+  /// UI fallback like ShakeAlert; never promote it to an upstream revision.
+  String get displayReportNumText =>
+      _hasKmaEewTitle && reportNumText.trim().isEmpty ? '第1報' : reportNumText;
+
+  KmaEewProduct? get _kmaEewProduct {
+    if (!_hasKmaEewTitle) return null;
+    final raw = sourcePayload;
+    final body = raw?['Data'];
+    final product = KmaEewProduct.fromWire(
+      (body is Map ? body['infoTypeName'] : raw?['infoTypeName'])
+          ?.toString()
+          .trim(),
+    );
+    if (product != null) return product;
+    if (_savedKmaEewProduct case final saved?) return saved;
+
+    // Old PEWS/Rhythm models hard-coded the same title for every binary
+    // bulletin. Neither that string nor the binary phase identifies its
+    // product. Do not claim an official warning from those fields.
+    if (origin == 8 || apiTypeLabel == 'KMA-PEWS' || apiTypeLabel == 'Rhythm') {
+      return null;
+    }
+    return switch (titleText.trim()) {
+      '지진속보' || '기상청 지진속보' => KmaEewProduct.rapidReport,
+      '지진조기경보' || '기상청 지진조기경보' => KmaEewProduct.earlyWarning,
+      _ => null,
+    };
+  }
+
+  String get displayTitleText {
+    if (_hasKmaEewTitle) {
+      return _kmaEewProduct?.title ?? kmaInformationTitle;
+    }
+    if (!isEew && source == 'kmaEqlist') {
+      final title = titleText.trim();
+      for (final status in const ['正式测定', '自动测定']) {
+        if (title.endsWith(status)) return '$kmaInformationTitle$status';
+      }
+      return kmaInformationTitle;
+    }
+    return isJmaPlumEew && !titleText.contains('PLUM')
+        ? '$titleText（PLUM）'
+        : titleText;
+  }
   String? get plumMissingParametersText =>
       isJmaPlumEew &&
           (!magnitude.isFinite || magnitude < 0 || !depth.isFinite || depth < 0)
@@ -220,6 +309,7 @@ class UnifiedQuakeData {
     'timeZone': timeZone,
     'titleText': titleText,
     'reportNumText': reportNumText,
+    if (_kmaEewProduct case final product?) 'kmaEewProduct': product.name,
     'useShindo': useShindo,
     'maxIntensity': maxIntensity,
     if (displayEstimatedIntensity != null)
@@ -239,6 +329,8 @@ class UnifiedQuakeData {
     'isCanceled': isCanceled,
     'isAssumption': isAssumption,
     'warnArea': warnArea,
+    if (reportedMaxIntensityAreas.isNotEmpty)
+      'reportedMaxIntensityAreas': reportedMaxIntensityAreas,
     'apiTypeLabel': apiTypeLabel,
     'nodalPlane1': nodalPlane1,
     'nodalPlane2': nodalPlane2,
@@ -287,6 +379,11 @@ class UnifiedQuakeData {
       timeZone: parseInt(map['timeZone']) ?? 8,
       titleText: map['titleText']?.toString() ?? '',
       reportNumText: map['reportNumText']?.toString() ?? '',
+      savedKmaEewProduct: switch (map['kmaEewProduct']) {
+        'rapidReport' => KmaEewProduct.rapidReport,
+        'earlyWarning' => KmaEewProduct.earlyWarning,
+        _ => null,
+      },
       useShindo: map['useShindo'] == true,
       maxIntensity: map['maxIntensity']?.toString() ?? '-',
       displayEstimatedIntensity: map['displayEstimatedIntensity']?.toString(),
@@ -314,6 +411,9 @@ class UnifiedQuakeData {
             )
           : map['isAssumption'] == true,
       warnArea: map['warnArea']?.toString() ?? '',
+      reportedMaxIntensityAreas: parseReportedMaxIntensityAreas(
+        map['reportedMaxIntensityAreas'],
+      ),
       apiTypeLabel: map['apiTypeLabel']?.toString() ?? '',
       nodalPlane1: map['nodalPlane1']?.toString(),
       nodalPlane2: map['nodalPlane2']?.toString(),
@@ -383,6 +483,7 @@ class UnifiedQuakeData {
     bool? isCanceled,
     bool? isAssumption,
     String? warnArea,
+    List<String>? reportedMaxIntensityAreas,
     String? apiTypeLabel,
     String? nodalPlane1,
     String? nodalPlane2,
@@ -411,6 +512,10 @@ class UnifiedQuakeData {
       timeZone: timeZone ?? this.timeZone,
       titleText: titleText ?? this.titleText,
       reportNumText: reportNumText ?? this.reportNumText,
+      savedKmaEewProduct:
+          sourcePayload == null && (source == null || source == this.source)
+          ? _kmaEewProduct
+          : null,
       useShindo: useShindo ?? this.useShindo,
       maxIntensity: maxIntensity ?? this.maxIntensity,
       displayEstimatedIntensity:
@@ -431,6 +536,8 @@ class UnifiedQuakeData {
       isCanceled: isCanceled ?? this.isCanceled,
       isAssumption: isAssumption ?? this.isAssumption,
       warnArea: warnArea ?? this.warnArea,
+      reportedMaxIntensityAreas:
+          reportedMaxIntensityAreas ?? this.reportedMaxIntensityAreas,
       apiTypeLabel: apiTypeLabel ?? this.apiTypeLabel,
       nodalPlane1: nodalPlane1 ?? this.nodalPlane1,
       nodalPlane2: nodalPlane2 ?? this.nodalPlane2,

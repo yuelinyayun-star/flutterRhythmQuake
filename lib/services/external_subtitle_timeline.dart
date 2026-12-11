@@ -104,7 +104,7 @@ class ExternalSubtitleTimeline {
     final old = _eew[key];
     if (identical(old?.event, event)) return false;
     final areas = event.source == 'jmaEew'
-        ? _jmaAreaPages(event)
+        ? jmaEewAreaPages(event)
         : const <String>[];
     final lines = _eewLines(event, domestic: key.$1 == 'CEA', areas: areas);
     final changed = <int>{
@@ -323,7 +323,6 @@ String _eewTitle(
   if (domestic) return '中国地震台网地震预警';
   if (japanese && event.isWarn) return '緊急地震速報（警報）';
   return switch (event.source) {
-    'kmaEew' || 'kma-eew' => '韩国气象厅地震预警',
     'sa' => '美国ShakeAlert地震预警',
     _ => event.displayTitleText,
   };
@@ -357,7 +356,7 @@ Iterable<String> _groups(Iterable<String> items, int size) sync* {
   }
 }
 
-List<String> _jmaAreaPages(UnifiedQuakeData event) {
+List<String> jmaEewAreaPages(UnifiedQuakeData event) {
   final raw = event.sourcePayload;
   final body = raw?['body'];
   final prefectures = _areaNames(body is Map ? body['prefectures'] : null);

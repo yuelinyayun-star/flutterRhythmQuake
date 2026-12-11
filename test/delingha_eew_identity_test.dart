@@ -202,8 +202,15 @@ void main() {
           try {
             expect(replay.totalReports, 2);
             expect(provider.unifiedEvents.single.reportNumText, '第1報');
+            final cameraIdentity = provider.cameraEewEventKey(
+              provider.unifiedEvents.single,
+            );
             async.elapse(jianDelay);
             expect(provider.unifiedEvents.single.reportNumText, '第2報');
+            expect(
+              provider.cameraEewEventKey(provider.unifiedEvents.single),
+              cameraIdentity,
+            );
             expect(
               provider.unifiedEvents.single.sourcePayload,
               jian.sourcePayload,

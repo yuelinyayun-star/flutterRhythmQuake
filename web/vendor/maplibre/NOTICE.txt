@@ -1,0 +1,3 @@
+Vendored offline Web runtime assets for maplibre_web 0.4.1:
+- maplibre-gl.mjs, maplibre-gl-worker.mjs, maplibre-gl.css: MapLibre GL JS 6.21.0 (BSD-3-Clause, https://github.com/maplibre/maplibre-gl-js)
+- pmtiles.js: PMTiles 4.5.0 (BSD-3-Clause, https://github.com/protomaps/PMTiles)

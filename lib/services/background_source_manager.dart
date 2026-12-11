@@ -1,10 +1,16 @@
 import 'dart:async';
+import 'dart:isolate' show TransferableTypedData, ReceivePort;
+
 import '../core/platform_info.dart';
 
-import 'package:flutter/foundation.dart' show debugPrint, kIsWeb;
+import 'package:flutter/foundation.dart' show debugPrint, kIsWeb, FlutterError, FlutterErrorDetails;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/quake_message.dart';
+import '../models/station_history_frame.dart';
+import '../models/snet_station.dart';
+import 'sources/shindo_color_util.dart';
+import 'station_history_capture.dart';
 import '../core/app_edition.dart';
 import '../core/background_api.dart';
 import '../core/background_station_connection.dart';
@@ -27,8 +33,6 @@ import 'sources/emsc_eqlist_service.dart';
 import 'sources/eqlist/cwa_eqlist_service.dart';
 import 'sources/eqlist/cenc_eqlist_service.dart';
 import 'sources/eqlist/jma_eqlist_service.dart';
-import 'sources/fan_service.dart';
-import 'sources/fssn_service.dart';
 import 'sources/global_quake_service.dart';
 import 'sources/jian_icl_service.dart';
 import 'sources/chinaeew_icl_service.dart';
@@ -38,24 +42,33 @@ import 'sources/p2pquake_service.dart';
 import 'sources/source_manager.dart';
 import 'sources/usgs_eqlist_service.dart';
 import 'sources/wolfx_service.dart';
+import 'hosted_source_lists.dart';
 import 'sources/whews_service.dart';
 import 'sources/jian_service.dart';
 import 'sources/sasmex_service.dart';
 import 'sources/kma_pews_eew_service.dart';
+import 'sources/rhythm_jma_service.dart';
 import 'sources/jian_station_service.dart';
-import 'wauth_credential_store.dart';
 import 'foreground_station_payload.dart';
+import 'debug/map_drag_trace.dart';
+import 'sources/nied_realtime_pipeline.dart';
+import 'sources/nied_source_station_frame.dart';
+import 'sources/hosted_nied_archive_queue.dart';
 import 'sources/cwa_station_service.dart';
 import 'sources/kma_monitor.dart';
+import 'sources/hosted_station_source_worker.dart';
 import 'sources/lmoni_image_service.dart';
 import 'sources/nied_monitor.dart';
 import 'sources/nied_background_worker.dart';
 import 'sources/nied_yahoo_service.dart';
+import 'sources/hosted_yahoo_source_worker.dart';
 import 'sources/palert_service.dart';
+import 'sources/native_station_runtime.dart';
 import 'sources/seisjs_service.dart';
 import 'sources/snet_service.dart';
 import 'sources/whews_station_service.dart';
 import 'sources/whews_socket_client.dart';
+import 'sources/hosted_aux_parse.dart';
 import 'sources/cenc_cmt_service.dart';
 import 'sources/usgs_cmt_service.dart';
 import 'sources/jma_cmt_service.dart';
@@ -124,6 +137,7 @@ SourceStatusUpdate? backgroundJianStatus() {
         );
 }
 
+ReceivePort? _backgroundCatalogueEvents;
 UsgsEqlistService? _backgroundOfficialUsgs;
 EmscEqlistService? _backgroundOfficialEmsc;
 CwaEqlistService? _backgroundOfficialCwa;
@@ -136,8 +150,24 @@ final List<StreamSubscription<dynamic>> _backgroundAuxSubscriptions = [];
 LmoniImageService? _backgroundLmoni;
 NiedMonitorService? _backgroundNiedMonitor;
 NiedYahooService? _backgroundYahoo;
+HostedYahooSourceWorker? _hostedYahoo;
 KmaMonitorService? _backgroundKma;
 CwaStationService? _backgroundCwa;
+HostedStationSourceWorker? _backgroundCwaWorker;
+HostedStationSourceWorker? _backgroundKmaWorker;
+HostedStationSourceWorker? _backgroundSeisJsWorker;
+HostedStationSourceWorker? _backgroundPAlertWorker;
+void Function()? _reportHostedPAlertUnavailable;
+
+void updateHostedStationWorkerRecording(bool recording) {
+  _backgroundCwaWorker?.setRecording(recording);
+  _backgroundKmaWorker?.setRecording(recording);
+  _backgroundSeisJsWorker?.setRecording(recording);
+  _backgroundPAlertWorker?.setRecording(recording);
+}
+
+KmaMonitorService? _arrayKmaArchive;
+String? _arrayKmaArchiveSource;
 SnetService? _backgroundSnet;
 SeisJsService? _backgroundSeisJs;
 PAlertService? _backgroundPAlert;
@@ -170,12 +200,151 @@ JmaLpgmService? _backgroundJmaLpgm;
 JmaMegaquakeAdvisoryService? _backgroundJmaMegaquake;
 Map<String, Object>? _backgroundSettings;
 String _backgroundNiedSource = 'lmoni';
+
+bool get _hostedNiedAndroid => !kIsWeb && Platform.isAndroid;
+NiedRealtimePipeline? _hostedNiedOwner;
+String? _hostedNiedSource;
+int _hostedNiedGeneration = 0;
+int _hostedNiedSequence = 0;
+final _hostedNiedArchiveQueue=HostedNiedArchiveQueue();
+Future<void> drainHostedNiedHistory() async {
+  await _hostedNiedInputs;
+  await _hostedNiedOutputs;
+  await _hostedNiedArchiveQueue.drained;
+}
+NiedPipelineFrame? _hostedNiedSeed;
+Future<bool> Function(NiedPipelineFrame,{required bool strict})? _hostedNiedSeedWriter;
+
+Future<void> seedLatestHostedNiedHistory() async {
+  final seed=_hostedNiedSeed, write=_hostedNiedSeedWriter;
+  final received=seed?.hostedReceipt;
+  if(seed==null || received==null || write==null || seed.source!=_backgroundNiedSource) return;
+  final age=DateTime.now().difference(received);
+  if(age.isNegative || age>const Duration(minutes:3)) return;
+  await _hostedNiedArchiveQueue.enqueue(() async { await write(seed,strict:false); });
+}
+Future<void> _hostedNiedInputs = Future<void>.value();
+Future<void> _hostedNiedOutputs = Future<void>.value();
+
+void _stopHostedNied() {
+  _hostedNiedGeneration++;
+  _hostedNiedSource = null;
+  _hostedNiedSeed=null;
+  _hostedNiedSeedWriter=null;
+  _hostedNiedOwner?.dispose();
+  _hostedNiedOwner = null;
+  _hostedNiedInputs = Future<void>.value();
+  _hostedNiedOutputs = Future<void>.value();
+}
+
+void _submitHostedNied(
+  String source, int sensitivity, bool Function() recording,
+  void Function(Map<String,dynamic>) publish,
+  Future<bool> Function(NiedPipelineFrame,{required bool strict})? archive,
+  {Map<String,dynamic>? payload, TransferableTypedData? rows, NiedSourceStationFrame? columns, WhewsStationFrame? arrayFrame,required void Function(Object,StackTrace) onFailure}
+) {
+  if (!NiedRealtimePipeline.supported || archive == null) {
+    onFailure(StateError('NIED native owner or background recorder unavailable'),StackTrace.current);
+    return;
+  }
+  if (_hostedNiedSource != source) {
+    _stopHostedNied();
+    _hostedNiedSource = source;
+    _hostedNiedSeedWriter=archive;
+    final gen = _hostedNiedGeneration;
+    final owner = _hostedNiedOwner = NiedRealtimePipeline(externalIngress:true,yahooBridgeGeneration:gen);
+    owner.onError = (error) => onFailure(error,StackTrace.current);
+    owner.onFrame = (frame) {
+      _hostedNiedOutputs = _hostedNiedOutputs.then((_) async {
+        if (gen != _hostedNiedGeneration || frame.source != _backgroundNiedSource) return;
+        final prepared = frame.yahooDisplay;
+        if (frame.hostedRows == null || (frame.dataTime != null && frame.stationCount > 0 && prepared == null)) {
+          throw StateError('NIED owner produced an incomplete typed frame');
+        }
+        final seq=++_hostedNiedSequence;
+        final event=frame.eventDetection;
+        // Display is not conditional on a recorder window, ACK or disk IO.
+        publish({
+          'kind':'niedPrepared','source':source,'generation':gen,'sequence':seq,
+          'dataTime':frame.dataTime?.toIso8601String(),'count':frame.stationCount,
+          'rows':frame.hostedRows!,'signature':frame.layerSignature,
+          'catalogueVersion':frame.hostedCatalogueVersion,'catalogue':frame.hostedCatalogue!,
+          if(prepared!=null) 'rqnd':prepared.$1, if(prepared!=null) 'rqdg':prepared.$2,
+          if(event!=null) 'event':{
+            'detector':event.detectorId,'source':event.sourceId,'id':event.eventId,'state':event.state.name,
+            'observed':event.observedAt.toIso8601String(),'started':event.startedAt?.toIso8601String(),
+            'updated':event.updatedAt?.toIso8601String(),'ended':event.endedAt?.toIso8601String(),
+            'members':event.memberStationIds,'score':event.detectionScore,'max':event.maxIntensity,
+            'reasons':event.reasonCodes.toList(),'metadata':event.metadata,
+          },
+        });
+        MapDragTrace.mark('RQ/stations.background.niedPreparedPublish');
+        if(frame.signals.isNotEmpty) publish({'kind':'niedAuthorityControl','source':source,
+          'generation':gen,'sequence':seq,'signals':frame.signals});
+        if(frame.hostedReceipt != null && frame.dataTime != null) {
+          _hostedNiedSeed=frame;
+          if(recording()) unawaited(_hostedNiedArchiveQueue.enqueue(() async {await archive(frame,strict:false);}).catchError(onFailure));
+        } else if(frame.stationCount==0) {
+          _hostedNiedSeed=null;
+          if(frame.hostedTransitionAt!=null && recording()) unawaited(_hostedNiedArchiveQueue.enqueue(() async {await archive(frame,strict:false);}).catchError(onFailure));
+        }
+      }).catchError(onFailure);
+    };
+    _hostedNiedInputs = owner.start(source: source,replay:const NiedReplayConfig.disabled(),
+      sensitivity:sensitivity,estimate:false).catchError(onFailure);
+  }
+  final gen=_hostedNiedGeneration;
+  final owner=_hostedNiedOwner!;
+  _hostedNiedInputs = _hostedNiedInputs.then((_) async {
+    if(gen!=_hostedNiedGeneration || _backgroundNiedSource!=source) return;
+    owner.setSensitivity(sensitivity);
+    if(arrayFrame!=null) {
+      await owner.acceptHostedArray(arrayFrame,recording:recording());
+    } else if(columns!=null) {
+      await owner.acceptHostedColumns(columns,recording:recording());
+    } else {
+      await owner.acceptExternalFrame(payload!,hostedRows:rows,hostedRecording:recording());
+    }
+    await _hostedNiedOutputs;
+  }).catchError(onFailure);
+}
+
+bool _backgroundUiVisible = false;
+Timer? _backgroundUiLayersResumeTimer;
 Set<BackgroundStationConnection> _pausedBackgroundStations = {};
 Timer? _backgroundFdsnStatusTimer;
 void Function(Map<String, dynamic>)? _onBackgroundStationData;
+void Function(String)? _onClearHostedStationSeed;
+final _hostedArchiveRoutes = <String, (bool, String)>{};
+
+void _syncHostedArchiveRoute(BackgroundStationConnection station, SharedPreferences prefs) {
+  final (kind, enableKey, source) = switch (station) {
+    BackgroundStationConnection.nied => ('nied','api_source_nied_monitor_enabled',prefs.getString('nied_data_source') ?? 'lmoni'),
+    BackgroundStationConnection.snet => ('snet','api_source_snet_enabled',prefs.getString('snet_data_source') ?? 'msil'),
+    BackgroundStationConnection.kma => ('kma','api_source_kma_pews_enabled',prefs.getString('kma_data_source') ?? 'pews'),
+    BackgroundStationConnection.trem => ('cwa','trem_station_enabled','cwa'),
+    BackgroundStationConnection.seisjs => ('seisjs','api_source_wolfx_seisjs_enabled','seisjs'),
+    BackgroundStationConnection.palert => ('palert','api_source_palert_enabled','palert'),
+    BackgroundStationConnection.lpgm => ('lpgm','api_source_nied_lpgm_enabled','lpgm'),
+    _ => ('','',''),
+  };
+  if (kind.isEmpty) return;
+  final route = (prefs.getBool(enableKey) ?? true, source == 'fan' && kind == 'kma' ? 'pews' : source);
+  final previous = _hostedArchiveRoutes[kind];
+  _hostedArchiveRoutes[kind] = route;
+  if (previous != null && previous != route) {
+    _onClearHostedStationSeed?.call(kind);
+    if (kind == 'kma') {
+      _arrayKmaArchive?.dispose();
+      _arrayKmaArchive = null;
+      _arrayKmaArchiveSource = null;
+    }
+  }
+}
 
 void setBackgroundPAlertDetectionSensitivity(int value) {
   _backgroundPAlert?.setSensitivity(value);
+  _backgroundPAlertWorker?.setSensitivity(value);
 }
 
 Map<String, Object> _settingsSnapshot(SharedPreferences prefs) => {
@@ -204,6 +373,9 @@ Future<bool> reloadBackgroundStationSettings() async {
 
 /// Apply Android visibility preferences without resetting the event processor.
 Future<void> syncBackgroundStationConnections({required bool uiVisible}) async {
+  _backgroundUiVisible = uiVisible;
+  _backgroundUiLayersResumeTimer?.cancel();
+  _backgroundUiLayersResumeTimer = null;
   if (_backgroundSettings == null) return;
   final prefs = await SharedPreferences.getInstance();
   await prefs.reload();
@@ -220,7 +392,25 @@ Future<void> syncBackgroundStationConnections({required bool uiVisible}) async {
     ...next.difference(_pausedBackgroundStations),
   };
   _pausedBackgroundStations = next;
-  await _applyBackgroundStationConnections(prefs, changed);
+  await _applyBackgroundStationConnections(
+    prefs,
+    changed,
+    skipStopBeforeStart: uiVisible,
+  );
+  if (!uiVisible) {
+    _syncUiOnlyBackgroundLayers(prefs, uiVisible: false);
+  } else {
+    // Let EEW APIs and real-time stations claim DNS/sockets first on resume,
+    // then bring up lower-priority radar/satellite/CMT overlays shortly after.
+    _backgroundUiLayersResumeTimer = Timer(
+      const Duration(milliseconds: 600),
+      () {
+        _backgroundUiLayersResumeTimer = null;
+        if (!_backgroundUiVisible || _backgroundSettings == null) return;
+        _syncUiOnlyBackgroundLayers(prefs, uiVisible: true);
+      },
+    );
+  }
 }
 
 Future<bool> _hasBackgroundJianCredential() async {
@@ -240,10 +430,6 @@ Future<void> _configureBackgroundApis(
   required bool uiVisible,
 }) async {
   final eligible = {...connections.enabledInForeground};
-  if (connections.enabledInForeground.contains(BackgroundApi.fan) &&
-      (prefs.getString(FanService.apiKeyPreferenceKey) ?? '').trim().isEmpty) {
-    eligible.remove(BackgroundApi.fan);
-  }
   if (!uiVisible &&
       eligible.contains(BackgroundApi.jian) &&
       !await _hasBackgroundJianCredential()) {
@@ -264,26 +450,40 @@ Future<void> _applyBackgroundStationConnections(
   Set<BackgroundStationConnection> stations, {
   bool initial = false,
   bool resetNiedWorker = false,
+  bool skipStopBeforeStart = false,
 }) async {
   for (final station in stations) {
+    _syncHostedArchiveRoute(station, prefs);
     final enabled = !_pausedBackgroundStations.contains(station);
+    final shouldStopFirst = !initial && !(skipStopBeforeStart && enabled);
     switch (station) {
       case BackgroundStationConnection.nied:
-        if (!initial) {
+        if (shouldStopFirst) {
           _backgroundNiedMonitor!.stop();
           // Ordinary source changes retain the original worker reset. A
           // visibility change must leave the independently enabled LPGM alive.
           if (resetNiedWorker && enabled) NiedBackgroundWorker.instance.stop();
           _backgroundLmoni!.stop();
+          _hostedYahoo?.stop();
           _backgroundYahoo!.stop();
           _backgroundWhewsNied!.stop();
           _backgroundJianNied!.stop();
         }
-        _backgroundNiedSource = prefs.getString('nied_data_source') ?? 'lmoni';
+        final nextNiedSource = prefs.getString('nied_data_source') ?? 'lmoni';
+        if (_hostedNiedAndroid &&
+            _hostedNiedOwner != null &&
+            (!enabled ||
+                !(prefs.getBool('api_source_nied_monitor_enabled') ?? true) ||
+                _backgroundNiedSource != nextNiedSource)) {
+          _stopHostedNied();
+        }
+        _backgroundNiedSource = nextNiedSource;
         if (enabled &&
             (prefs.getBool('api_source_nied_monitor_enabled') ?? true)) {
           if (_backgroundNiedSource == 'yahoo') {
-            _backgroundYahoo!.start();
+            if (_hostedYahoo != null && !(prefs.getBool('nied_replay_enabled') ?? false)) {
+              _hostedYahoo!.start();
+            } else { _backgroundYahoo!.start(); }
           } else if (_backgroundNiedSource != 'whews' &&
               _backgroundNiedSource != 'jian') {
             _backgroundNiedMonitor!.configureEndpoint(_backgroundNiedSource);
@@ -292,22 +492,31 @@ Future<void> _applyBackgroundStationConnections(
           }
         }
       case BackgroundStationConnection.kma:
-        if (!initial) {
+        if (shouldStopFirst) {
+          await _backgroundKmaWorker?.stop();
           _backgroundKma!.disconnect();
           _backgroundWhewsKma!.stop();
           _backgroundJianKma!.stop();
         }
-        final source = prefs.getString('kma_data_source') ?? 'pews';
+        final rawSource = prefs.getString('kma_data_source') ?? 'pews';
+        final source = rawSource == 'fan' ? 'pews' : rawSource;
         if (enabled &&
             (prefs.getBool('api_source_kma_pews_enabled') ?? true) &&
             source != 'whews' &&
             source != 'jian') {
           _backgroundKma!.setConnectionSource(source);
           _backgroundKma!.setExternalInputEnabled(false);
-          _backgroundKma!.connect();
+          final worker = _backgroundKmaWorker;
+          if (source == 'pews') {
+            if (worker == null) throw StateError('Hosted KMA worker not initialized');
+            await worker.start();
+          } else {
+            // The selected native PEWS-local feed, not a substitute on failure.
+            _backgroundKma!.connect();
+          }
         }
       case BackgroundStationConnection.snet:
-        if (!initial) {
+        if (shouldStopFirst) {
           _backgroundSnet!.stopMonitoring();
           _backgroundWhewsSnet!.stop();
           _backgroundJianSnet!.stop();
@@ -321,25 +530,41 @@ Future<void> _applyBackgroundStationConnections(
           unawaited(_backgroundSnet!.startMonitoring());
         }
       case BackgroundStationConnection.trem:
-        if (!initial) _backgroundCwa!.stop();
+        if (shouldStopFirst) {
+          await _backgroundCwaWorker?.stop();
+          _backgroundCwa!.stop();
+        }
         if (enabled && (prefs.getBool('trem_station_enabled') ?? true)) {
-          _backgroundCwa!.start();
+          final worker = _backgroundCwaWorker;
+          if (worker == null) throw StateError('Hosted CWA worker not initialized');
+          await worker.start();
         }
       case BackgroundStationConnection.seisjs:
-        if (!initial) _backgroundSeisJs!.disconnect();
+        if (shouldStopFirst) {
+          if (_backgroundSeisJsWorker != null) { await _backgroundSeisJsWorker!.stop(); } else { _backgroundSeisJs!.disconnect(); }
+        }
         if (enabled &&
             (prefs.getBool('api_source_wolfx_seisjs_enabled') ?? true)) {
-          _backgroundSeisJs!.connect();
+          final worker = _backgroundSeisJsWorker;
+          if (worker == null) throw StateError('Hosted SeisJS worker not initialized');
+          await worker.start();
         }
       case BackgroundStationConnection.palert:
-        if (!initial) _backgroundPAlert!.stop();
+        if (shouldStopFirst) {
+          if (_backgroundPAlertWorker != null) { await _backgroundPAlertWorker!.stop(); } else { _backgroundPAlert!.stop(); }
+        }
         if (enabled &&
             AppEdition.hasPAlertStations &&
             (prefs.getBool('api_source_palert_enabled') ?? true)) {
-          _backgroundPAlert!.start();
+          final worker = _backgroundPAlertWorker;
+          if (worker == null || !NativeStationRuntime.supported) {
+            _reportHostedPAlertUnavailable?.call();
+          } else {
+            await worker.start();
+          }
         }
       case BackgroundStationConnection.lpgm:
-        if (!initial) _backgroundLpgm!.stop();
+        if (shouldStopFirst) _backgroundLpgm!.stop();
         if (enabled &&
             (prefs.getBool('api_source_nied_lpgm_enabled') ?? true)) {
           unawaited(
@@ -347,7 +572,11 @@ Future<void> _applyBackgroundStationConnections(
           );
         }
       case BackgroundStationConnection.fdsn:
-        _syncBackgroundFdsn(prefs, enabled: enabled, initial: initial);
+        _syncBackgroundFdsn(
+          prefs,
+          enabled: enabled,
+          initial: initial || (skipStopBeforeStart && enabled),
+        );
       case BackgroundStationConnection.fssn:
         // The map layer owns its separate socket.
         break;
@@ -365,7 +594,7 @@ Future<void> _applyBackgroundStationConnections(
       .where((station) => prefs.getString('${station}_data_source') == 'whews')
       .toSet();
   if (whewsStations.isNotEmpty) {
-    await _startBackgroundWhewsStationsIfAuthorized(
+    _startBackgroundWhewsStations(
       prefs,
       whewsNied: _backgroundWhewsNied!,
       whewsKma: _backgroundWhewsKma!,
@@ -437,7 +666,9 @@ Iterable<Map<String, dynamic>> backgroundLocalWeatherSnapshots() sync* {
 Future<void> syncBackgroundSatelliteCloudLayers() async {
   final prefs = await SharedPreferences.getInstance();
   await prefs.reload();
-  final required = requiredWeatherMapSources(prefs);
+  final required = _backgroundUiVisible
+      ? requiredWeatherMapSources(prefs)
+      : const <String>{};
   final jma = required.contains('jmaSatelliteCloudLayer');
   final nsmc = required.contains('nsmcSatelliteCloudLayer');
   if (jma) {
@@ -474,11 +705,111 @@ Iterable<Map<String, dynamic>> backgroundSatelliteCloudSnapshots() sync* {
   }
 }
 
+/// Pause UI-only map overlays and CMT pollers when the Android UI is hidden
+/// so background mode does not waste bandwidth, CPU, or decoded image RAM.
+void _syncUiOnlyBackgroundLayers(
+  SharedPreferences prefs, {
+  required bool uiVisible,
+}) {
+  if (!uiVisible) {
+    _backgroundFanRadar?.stop(clear: true);
+    _backgroundCmaPrecipitation?.stop(clear: true);
+    _backgroundFanSatellite?.stop(clear: true);
+    _backgroundJmaRadar?.stop(clear: true);
+    _backgroundJmaSatelliteCloud?.stop(clear: true);
+    _backgroundNsmcSatelliteCloud?.stop(clear: true);
+    _backgroundVolcanoMap?.stop();
+    _backgroundTyphoon?.stop();
+    _backgroundCencCmt?.stop();
+    _backgroundUsgsCmt?.stop();
+    _backgroundJmaCmt?.stop();
+    _backgroundFnetCmt?.stop();
+    _backgroundHinetAquaCmt?.stop();
+    return;
+  }
+
+  final required = requiredWeatherMapSources(prefs);
+  if (required.contains('radarChinaLayer')) {
+    _backgroundFanRadar?.start(
+      interval: FanRadarService.refreshInterval,
+      retainDecodedImage: false,
+    );
+  } else {
+    _backgroundFanRadar?.stop(clear: true);
+  }
+  if (required.contains('precipitationChinaLayer')) {
+    _backgroundCmaPrecipitation?.start(
+      interval: FanRadarService.precipitationRefreshInterval,
+      retainDecodedImage: false,
+    );
+  } else {
+    _backgroundCmaPrecipitation?.stop(clear: true);
+  }
+  if (required.contains('jmaRadarLayer')) {
+    _backgroundJmaRadar?.start(interval: JmaRadarService.refreshInterval);
+  } else {
+    _backgroundJmaRadar?.stop(clear: true);
+  }
+  if (required.contains('jmaSatelliteCloudLayer')) {
+    _backgroundJmaSatelliteCloud?.start(
+      interval: JmaSatelliteCloudService.refreshInterval,
+    );
+  } else {
+    _backgroundJmaSatelliteCloud?.stop(clear: true);
+  }
+  if (required.contains('nsmcSatelliteCloudLayer')) {
+    _backgroundNsmcSatelliteCloud?.start(
+      interval: NsmcSatelliteCloudService.refreshInterval,
+    );
+  } else {
+    _backgroundNsmcSatelliteCloud?.stop(clear: true);
+  }
+  if (required.contains('satelliteCloudLayer')) {
+    _backgroundFanSatellite?.start(interval: const Duration(minutes: 30));
+  } else {
+    _backgroundFanSatellite?.stop(clear: true);
+  }
+  if (prefs.getBool('map_overlay_volcanoLayer') ?? false) {
+    _backgroundVolcanoMap?.start();
+  } else {
+    _backgroundVolcanoMap?.stop();
+  }
+  if (required.contains('typhoonLayer')) {
+    if (_backgroundTyphoon?.isRunning != true) _backgroundTyphoon?.start();
+  } else {
+    _backgroundTyphoon?.stop();
+  }
+
+  void configureCmt(
+    String source,
+    void Function()? start,
+    void Function()? stop,
+  ) {
+    if (prefs.getBool('api_source_${source}_cmt_enabled') ?? true) {
+      start?.call();
+    } else {
+      stop?.call();
+    }
+  }
+
+  configureCmt('cenc', _backgroundCencCmt?.start, _backgroundCencCmt?.stop);
+  configureCmt('usgs', _backgroundUsgsCmt?.start, _backgroundUsgsCmt?.stop);
+  configureCmt('jma', _backgroundJmaCmt?.start, _backgroundJmaCmt?.stop);
+  configureCmt('fnet', _backgroundFnetCmt?.start, _backgroundFnetCmt?.stop);
+  configureCmt(
+    'hinet_aqua',
+    _backgroundHinetAquaCmt?.start,
+    _backgroundHinetAquaCmt?.stop,
+  );
+}
+
 /// Targeted weather refresh: never tears down EEW, earthquake or station feeds.
 Future<void> syncBackgroundWeatherMapLayers() async {
   final prefs = await SharedPreferences.getInstance();
   await prefs.reload();
-  final required = requiredWeatherMapSources(prefs);
+  final required = _backgroundUiVisible
+      ? requiredWeatherMapSources(prefs)
+      : const <String>{};
   if (required.contains('radarChinaLayer')) {
     _backgroundFanRadar?.start(
       interval: FanRadarService.refreshInterval,
@@ -558,6 +889,7 @@ Future<void> startBackgroundSources({
   required void Function(UnifiedQuakeData event, bool isUpdate) onUnifiedEvent,
   required void Function(QuakeMessage event) onQuakeEvent,
   required void Function(String source, List<QuakeMessage> events) onSourceList,
+  HostedListWriter? catalogueWriter,
   required void Function(CencIrData data) onCencIrData,
   required void Function(String source, List<Map<String, dynamic>> items)
   onCencIrList,
@@ -565,21 +897,28 @@ Future<void> startBackgroundSources({
   required void Function(TsunamiMessage event) onTsunamiEvent,
   required void Function(SourceStatusUpdate update) onSourceStatus,
   required void Function(Map<String, dynamic> payload) onStationData,
+  required void Function(Map<String, dynamic>, StationHistoryFrame?)
+  onManagedStationData,
+  void Function(String)? onClearHostedStationSeed,
+  required void Function(HostedStationWorkerFrame) onHostedStationWorkerFrame,
   required void Function(String source, List<Map<String, dynamic>> items)
   onCmtList,
   required void Function(Map<String, dynamic> payload) onAuxData,
   required bool Function() isStationUiVisible,
   bool Function()? isStationHistoryRecording,
+  Future<bool> Function(NiedPipelineFrame, {required bool strict})? writeNiedPreparedHistory,
+  void Function(String title, String content)? onForegroundNotificationChanged,
 }) async {
   if (kIsWeb || !Platform.isAndroid) return;
+  HostedAuxParse.enabled = true;
   bool recording() => isStationHistoryRecording?.call() ?? false;
 
   await stopBackgroundSources();
 
   final prefs = await SharedPreferences.getInstance();
   await prefs.reload();
-  final whewsCredentials = _readBackgroundWhewsCredentials(prefs);
   _onBackgroundStationData = onStationData;
+  _onClearHostedStationSeed = onClearHostedStationSeed;
   await FdsnSourceCatalog.initializePreferences(prefs.getBool, prefs.setBool);
   await EpicenterRegionService.instance.load();
   final initialSettings = _settingsSnapshot(prefs);
@@ -661,14 +1000,15 @@ Future<void> startBackgroundSources({
   _backgroundEventProcessor = processor;
 
   // 创建新的源实例（isolate 内为独立对象，避免与主 isolate 共享状态）
-  final wolfx = WolfxService();
-  final whews = WhewsService(apiToken: '');
-  final fan = FanService(
-    apiKey: prefs.getString(FanService.apiKeyPreferenceKey) ?? '',
-  );
-  final fssn = FssnService();
-  final fssnEnabled = prefs.getBool(FssnService.enabledPreferenceKey) ?? true;
-  fan.setFssnDeliveryEnabled(!fssnEnabled);
+  final cencListEnabled = _isInfoSourceEnabled(prefs, QuakeSourceType.cenc);
+  final catalogueEpoch = catalogueWriter == null ? 0 : hostedListEpoch;
+  final wolfx = WolfxService(hostedCenc: cencListEnabled,
+    hostedList: catalogueWriter == null ? null : (key, bytes) {
+      unawaited(catalogueWriter.sendEncoded(catalogueEpoch,key,bytes).catchError(
+        (Object error, StackTrace stack) => FlutterError.reportError(
+          FlutterErrorDetails(exception:error,stack:stack))));
+    });
+  final whews = WhewsService();
   final nowQuakeCencIr = NowQuakeCencIntensityService();
   final jian = JianService();
   whews.setDefaultServerIndex(
@@ -679,8 +1019,6 @@ Future<void> startBackgroundSources({
   );
   final nowQuakeCencIrEnabled =
       prefs.getBool(NowQuakeCencIntensityService.preferenceKey) ?? true;
-  fan.setCencIrRequestsEnabled(!nowQuakeCencIrEnabled);
-  fan.setDefaultServerIndex(prefs.getInt('fan_default_server_index') ?? 0);
   final p2p = P2PQuakeService();
   final mock = MockInputService();
   final globalQuake = GlobalQuakeService();
@@ -738,7 +1076,8 @@ Future<void> startBackgroundSources({
   final niedSource = prefs.getString('nied_data_source') ?? 'lmoni';
   _backgroundNiedSource = niedSource;
   final yahoo = NiedYahooService();
-  final kma = KmaMonitorService();
+  final kma = KmaMonitorService()
+    ..managedRelayRecording = () => true;
   final cwa = CwaStationService();
   final snet = SnetService();
   final seisJs = SeisJsService();
@@ -797,59 +1136,53 @@ Future<void> startBackgroundSources({
   // 注册到 isolate 内的 SourceManager（新的单例实例）
   final manager = SourceManager();
   _backgroundManager = manager;
-  final cencListEnabled = _isInfoSourceEnabled(prefs, QuakeSourceType.cenc);
   if (cencListEnabled) {
     wolfx.onCencEqlistUpdated = (items) => onSourceList('cenc', items);
   }
   wolfx.onJmaEqlistUpdated = (items) => onSourceList('jma', items);
   wolfx.onJmaSpecialEqUpdated = jmaMegaquake.ingestWolfxSnapshot;
-  fan.onFssnListUpdated = (items) => onSourceList('fssn', items);
-  fssn.onFssnListUpdated = (items) => onSourceList('fssn', items);
-  fssn.onCmtListUpdated = (items) => onSourceList('fssnCmt', items);
-  fan.onCencListUpdated = (items) => onSourceList('cenc', items);
-  fan.onCwaListUpdated = (items) => onSourceList('cwa', items);
-  fan.onCencIrData = onCencIrData;
   nowQuakeCencIr.onCencIrData = onCencIrData;
-  fan.onCencIrListUpdated = (items) => onCencIrList('fan', items);
   nowQuakeCencIr.onCencIrListUpdated = (items) =>
       onCencIrList('nowquake', items);
-  fan.onWeatherAlarm = onWeatherAlarm;
   whews.onWeatherAlarm = onWeatherAlarm;
   manager.registerSource(wolfx);
   manager.registerSource(whews);
   manager.registerSource(jian);
-  manager.registerSource(fan);
-  manager.registerSource(fssn);
   manager.registerSource(nowQuakeCencIr);
   manager.registerSource(p2p);
   manager.registerSource(mock);
   final sasmex = SasmexService();
   final pewsEew = KmaPewsEewService();
   final rhythmKmaEew = RhythmKmaEewService();
-  final rhythmEnabled = prefs.getBool(SasmexService.enabledPreferenceKey) ?? true;
+  final rhythmJmaEew = RhythmJmaService();
+  final rhythmJmaInformation = RhythmJmaService(information: true);
+  final rhythmEnabled =
+      prefs.getBool(SasmexService.enabledPreferenceKey) ?? true;
   manager.registerSource(sasmex);
   manager.registerSource(pewsEew);
   manager.registerSource(rhythmKmaEew);
+  manager.registerSource(rhythmJmaEew);
+  manager.registerSource(rhythmJmaInformation);
   if (AppEdition.hasGlobalQuake) manager.registerSource(globalQuake);
   if (AppEdition.hasIcl) {
     manager.registerSource(jianIcl);
     manager.registerSource(chinaEewIcl);
   }
-  final credentials = await whewsCredentials;
-  whews.setApiToken(credentials?.apiToken ?? '');
   final whewsEnabled =
-      (credentials?.hasApiToken ?? false) &&
-      (prefs.getBool(WhewsService.enabledPreferenceKey) ?? false);
+      prefs.getBool(WhewsService.enabledPreferenceKey) ?? false;
   final apiConnections = BackgroundApiConnections(
     sources: {
       BackgroundApi.wolfx: [wolfx.name],
       BackgroundApi.jian: [jian.name],
       BackgroundApi.whews: [whews.name],
-      BackgroundApi.fan: [fan.name],
-      BackgroundApi.rhythm: [sasmex.name, rhythmKmaEew.name],
+      BackgroundApi.rhythm: [
+        sasmex.name,
+        rhythmKmaEew.name,
+        rhythmJmaEew.name,
+        rhythmJmaInformation.name,
+      ],
       BackgroundApi.kmaPews: [pewsEew.name],
       BackgroundApi.p2p: [p2p.name],
-      BackgroundApi.fssn: [fssn.name],
       BackgroundApi.nowQuake: [nowQuakeCencIr.name],
       if (AppEdition.hasGlobalQuake)
         BackgroundApi.globalQuake: [globalQuake.name],
@@ -859,16 +1192,16 @@ Future<void> startBackgroundSources({
       },
     },
     enabledInForeground: {
-      if (prefs.getBool('api_source_wolfx_enabled') ?? true) BackgroundApi.wolfx,
+      if (prefs.getBool('api_source_wolfx_enabled') ?? true)
+        BackgroundApi.wolfx,
       if (prefs.getBool(JianService.enabledPreferenceKey) ?? false)
         BackgroundApi.jian,
       if (whewsEnabled) BackgroundApi.whews,
-      if (prefs.getBool('api_source_fan_enabled') ?? true) BackgroundApi.fan,
       if (rhythmEnabled) BackgroundApi.rhythm,
       if (prefs.getBool(KmaPewsEewService.enabledPreferenceKey) ?? true)
         BackgroundApi.kmaPews,
-      if (prefs.getBool('api_source_p2pquake_enabled') ?? true) BackgroundApi.p2p,
-      if (fssnEnabled) BackgroundApi.fssn,
+      if (prefs.getBool('api_source_p2pquake_enabled') ?? true)
+        BackgroundApi.p2p,
       if (nowQuakeCencIrEnabled) BackgroundApi.nowQuake,
       if (AppEdition.hasGlobalQuake &&
           (prefs.getBool(GlobalQuakeService.enabledPreferenceKey) ?? false))
@@ -882,6 +1215,14 @@ Future<void> startBackgroundSources({
     },
     setSourceEnabled: manager.setSourceEnabled,
     whewsCoverageReady: () => whews.hasFullEewCoverage,
+    onActiveStatusChanged: onForegroundNotificationChanged == null
+        ? null
+        : () {
+            final active = _backgroundApiConnections?.activeApiStatuses;
+            if (active == null) return;
+            final formatted = formatForegroundServiceNotification(active);
+            onForegroundNotificationChanged(formatted.title, formatted.content);
+          },
   );
   _backgroundApiConnections = apiConnections;
   await _configureBackgroundApis(
@@ -890,30 +1231,9 @@ Future<void> startBackgroundSources({
     uiVisible: isStationUiVisible(),
   );
 
-  var nowQuakeStatus = SourceStatus.disconnected;
-  var fanCencIrFallbackActive = !nowQuakeCencIrEnabled;
-  void syncFanCencIrRequests() {
-    if (nowQuakeStatus == SourceStatus.connected &&
-        nowQuakeCencIr.hasUsableList) {
-      fanCencIrFallbackActive = false;
-    } else if (!nowQuakeCencIrEnabled ||
-        nowQuakeStatus == SourceStatus.error ||
-        nowQuakeStatus == SourceStatus.disconnected ||
-        (nowQuakeCencIr.hasCompletedListRequest &&
-            !nowQuakeCencIr.hasUsableList)) {
-      fanCencIrFallbackActive = true;
-    }
-    fan.setCencIrRequestsEnabled(fanCencIrFallbackActive);
-  }
-
-  nowQuakeCencIr.onListAvailabilityChanged = syncFanCencIrRequests;
   _backgroundSubscriptions.add(
     manager.onStatusUpdate.listen((update) {
       apiConnections.onStatus(update);
-      if (update.sourceName == nowQuakeCencIr.name) {
-        nowQuakeStatus = update.status;
-        syncFanCencIrRequests();
-      }
       onSourceStatus(update);
     }),
   );
@@ -924,14 +1244,14 @@ Future<void> startBackgroundSources({
     jian.onUnifiedEvent,
     wolfx.onUnifiedEvent,
     whews.onUnifiedEvent,
-    fan.onUnifiedEvent,
-    fssn.onUnifiedEvent,
     nowQuakeCencIr.onUnifiedEvent,
     p2p.onUnifiedEvent,
     mock.onUnifiedEvent,
     sasmex.onUnifiedEvent,
     pewsEew.onUnifiedEvent,
     rhythmKmaEew.onUnifiedEvent,
+    rhythmJmaEew.onUnifiedEvent,
+    rhythmJmaInformation.onUnifiedEvent,
     if (AppEdition.hasGlobalQuake) globalQuake.onUnifiedEvent,
     if (AppEdition.hasIcl) jianIcl.onUnifiedEvent,
     if (AppEdition.hasIcl) chinaEewIcl.onUnifiedEvent,
@@ -945,7 +1265,6 @@ Future<void> startBackgroundSources({
   for (final stream in [
     wolfx.onTsunamiEvent,
     p2p.onTsunamiEvent,
-    fan.onTsunamiEvent,
     whews.onTsunamiEvent,
     jian.onTsunamiEvent,
     mock.onTsunamiEvent,
@@ -961,6 +1280,26 @@ Future<void> startBackgroundSources({
     }
   }
 
+  if (catalogueWriter != null) {
+    final rx = _backgroundCatalogueEvents = ReceivePort();
+    rx.listen((dynamic message) {
+      if (rx != _backgroundCatalogueEvents || hostedListEpoch != catalogueEpoch) return;
+      if (message is (String, UnifiedQuakeData) && message.$1 == 'current') {
+        _handleUnifiedEvent(message.$2, processor, onUnifiedEvent);
+      } else if (message is (String, SourceStatus) && message.$1 == 'status') {
+        onSourceStatus(SourceStatusUpdate('EMSC',message.$2));
+      } else {
+        FlutterError.reportError(FlutterErrorDetails(exception:StateError('hosted list producer: $message')));
+      }
+    });
+    await catalogueWriter.startPollers({
+      if (_isInfoSourceEnabled(prefs, QuakeSourceType.usgs)) 'usgs',
+      if (_isInfoSourceEnabled(prefs, QuakeSourceType.emsc)) 'emsc',
+      if (_isInfoSourceEnabled(prefs, QuakeSourceType.cwa)) 'cwa',
+      if (cencListEnabled) 'cenc',
+      if (_isInfoSourceEnabled(prefs, QuakeSourceType.jma_fan)) 'jma',
+    }, rx.sendPort);
+  } else {
   if (_isInfoSourceEnabled(prefs, QuakeSourceType.usgs)) {
     _backgroundOfficialUsgs = officialUsgs;
     officialUsgs.onListUpdated = (items) => onSourceList('usgs', items);
@@ -1001,6 +1340,7 @@ Future<void> startBackgroundSources({
     _backgroundOfficialJma = officialJma;
     officialJma.onListUpdated = (items) => onSourceList('jma', items);
     officialJma.start();
+  }
   }
 
   void stationStatus(String source, bool connected) {
@@ -1089,126 +1429,284 @@ Future<void> startBackgroundSources({
     }
   });
 
+  void reportNiedFailure(Object error, StackTrace stack) {
+    MapDragTrace.mark('RQ/stations.background.niedOwnerError');
+    onSourceStatus(SourceStatusUpdate('NIED', SourceStatus.error));
+    FlutterError.reportError(FlutterErrorDetails(exception:error,stack:stack,library:'Android hosted NIED'));
+  }
+
+  final columnEncoder=NiedSourceStationEncoder();
+  void routeNiedStations(List<NiedStation> stations,String source,{
+    bool fromYahoo=false,bool catalogueOnly=false,Map<String,dynamic>? hostedPayload,
+    TransferableTypedData? hostedRows,
+  }) {
+    if(!_hostedNiedAndroid) {
+      final payload=hostedPayload??ForegroundStationPayload.nied(stations,source:source,includeTrackingHistory:false);
+      onStationData(catalogueOnly?{...payload,'catalogueOnly':true}:payload);
+      return;
+    }
+    if(source!=_backgroundNiedSource || fromYahoo!=(source=='yahoo') ||
+        (source!='yahoo' && source!='lmoni' && source!='kmoni')) return;
+    if(catalogueOnly) {
+      final payload=hostedPayload??ForegroundStationPayload.nied(stations,source:source,includeTrackingHistory:false);
+      _hostedNiedInputs=_hostedNiedInputs.then((_) {
+        if(source==_backgroundNiedSource) onStationData({...payload,'catalogueOnly':true});
+      }).catchError(reportNiedFailure);
+      return;
+    }
+    _submitHostedNied(source,prefs.getInt('shake_sensitivity')??2,recording,onStationData,
+      writeNiedPreparedHistory,payload:hostedPayload,rows:hostedRows,
+      columns:hostedRows==null ? columnEncoder.capture(stations,includeCatalogue:true) : null,
+      onFailure:reportNiedFailure);
+  }
+
+  void routeNiedArray(WhewsStationFrame frame) {
+    if(!_hostedNiedAndroid) { onStationData(_whewsNiedPayload(frame)); return; }
+    if(frame.source!=_backgroundNiedSource) return;
+    _submitHostedNied(frame.source,prefs.getInt('shake_sensitivity')??2,recording,onStationData,
+      writeNiedPreparedHistory,arrayFrame:frame,onFailure:reportNiedFailure);
+  }
+
   _backgroundStationSubscriptions.add(
     lmoni.stationStream.listen((stations) {
-      if (stations != null) {
-        onStationData(
-          ForegroundStationPayload.nied(
-            stations,
-            source: _backgroundNiedSource,
-            includeTrackingHistory: false,
-          ),
-        );
-      }
+      if (stations != null) routeNiedStations(stations, _backgroundNiedSource);
     }),
   );
+  if (_hostedNiedAndroid) {
+    _hostedYahoo = HostedYahooSourceWorker(
+      (payload, catalogue, rows) => routeNiedStations(const [], 'yahoo', fromYahoo: true,
+          catalogueOnly: catalogue, hostedPayload: payload, hostedRows: rows),
+      (connected) => stationStatus('NIED', connected),
+      () { if (_backgroundNiedSource == 'yahoo') reportNiedFailure(StateError('Yahoo source worker stopped'),StackTrace.current); },
+    );
+  }
   _backgroundStationSubscriptions.add(
-    yahoo.stationStream.listen((stations) {
-      if (stations != null) {
-        onStationData(
-          ForegroundStationPayload.nied(
-            stations,
-            source: 'yahoo',
-            includeTrackingHistory: false,
-          ),
-        );
-      }
+    yahoo.stationEvents.listen((event) {
+      routeNiedStations(
+        event.stations,
+        'yahoo',
+        fromYahoo: true,
+        catalogueOnly: event.catalogueOnly,
+      );
     }),
   );
+  void routeManagedStations(
+    Map<String, dynamic> payload, {
+    required bool native,
+    bool palertDetectionChange = false,
+    StationHistoryFrame? relayArchive,
+    DateTime? receivedAt,
+    bool displayOnly = false,
+  }) {
+    final forward = onManagedStationData;
+    final kind = payload['kind'] as String;
+    StationHistoryFrame? archive = relayArchive;
+    try {
+      if (kind == 'palert') {
+        displayOnly = hostedPAlertCatalogueOnly(payload,
+            transition: palertDetectionChange);
+        final original = payload['originalJson'];
+        final snapshot = Map<String, dynamic>.of(payload)
+          ..remove('originalJson')
+          ..remove('layerSignature');
+        final receiptText = payload['receivedTime'];
+        final receipt = receiptText is String
+            ? DateTime.tryParse(receiptText)
+            : null;
+        // The same data tick can have a separate detection/expiry transition.
+        // Its arrival is this callback; preserve the underlying source time
+        // and receipt inside the payload, rather than re-key the data frame.
+        final receivedAt = palertDetectionChange ? DateTime.now() : receipt;
+        if (receivedAt != null) {
+          archive = StationHistoryFrame(
+            receivedAt: receivedAt,
+            snapshot: snapshot,
+            originalJson: original is Map<String, dynamic> ? original : null,
+          );
+        }
+      } else if (receivedAt != null && archive == null) {
+        archive = StationHistoryFrame(receivedAt: receivedAt, snapshot: payload);
+      } else if (native && archive == null) {
+        final prepared = StationHistoryCapture.instance.latestFor(kind);
+        if (prepared != null &&
+            StationHistoryCapture.matchesDisplayFrame(prepared, payload)) {
+          archive = prepared;
+        }
+      }
+    } on Object catch (error) {
+      debugPrint('[Managed station archive unavailable] $error');
+    }
+    forward(displayOnly ? {...payload, 'archiveDisplayOnly': true} : payload, archive);
+  }
+
   _backgroundStationSubscriptions.add(
     kma.stationStream.listen((stations) {
-      onStationData(
-        ForegroundStationPayload.kma(
-          stations,
-          dataTime: kma.dataTimeNotifier.value,
-          layerSignature: kma.nativeLayerSignature,
-        ),
+      final relayArchive = kma.relayArchiveFor(stations);
+      routeManagedStations(
+        relayArchive?.snapshot ??
+            ForegroundStationPayload.kma(
+              stations,
+              dataTime: kma.dataTimeNotifier.value,
+              layerSignature: kma.nativeLayerSignature,
+            ),
+        native: kma.nativeActive,
+        relayArchive: relayArchive,
       );
     }),
   );
   _backgroundStationSubscriptions.add(
     cwa.stationStream.listen((stations) {
-      onStationData(
+      routeManagedStations(
         ForegroundStationPayload.cwa(
           stations,
           dataTime: cwa.dataTimeNotifier.value,
-          includeOriginalJson: recording(),
+          includeOriginalJson: true,
           layerSignature: cwa.nativeLayerSignature,
         ),
+        native: cwa.nativeActive,
       );
     }),
   );
   _backgroundStationSubscriptions.add(
     snet.stationStreamFromCallback.listen((stations) {
-      onStationData(ForegroundStationPayload.snet(stations));
+      routeManagedStations(ForegroundStationPayload.snet(stations),
+        native: false, receivedAt: snet.receiptFor(stations) ?? snet.transitionFor(stations),
+        displayOnly: stations.isEmpty && snet.transitionFor(stations) == null);
     }),
   );
   _backgroundStationSubscriptions.add(
     seisJs.stationStream.listen((stations) {
-      onStationData(
+      routeManagedStations(
         ForegroundStationPayload.seisjs(
           stations,
           dataTime: seisJs.dataTimeNotifier.value,
-          includeOriginalJson: recording(),
+          includeOriginalJson: true,
           layerSignature: seisJs.nativeLayerSignature,
         ),
+        native: seisJs.nativeActive,
       );
     }),
   );
   _backgroundStationSubscriptions.add(
     pAlert.stationStream.listen((stations) {
-      final snapshot = pAlert.historySnapshot(includeOriginalJson: recording());
+      final snapshot = pAlert.historySnapshot(includeOriginalJson: true);
       final signature = pAlert.nativeLayerSignature;
-      onStationData(
+      routeManagedStations(
         signature.isNotEmpty
             ? {...snapshot, 'layerSignature': signature}
             : snapshot,
+        native: pAlert.nativeActive,
       );
     }),
   );
   pAlert.onDetectionChanged = (snapshot) {
-    final payload = pAlert.historySnapshot(includeOriginalJson: recording());
+    final payload = pAlert.historySnapshot(includeOriginalJson: true);
     final signature = pAlert.nativeLayerSignature;
-    onStationData(
+    routeManagedStations(
       signature.isNotEmpty
           ? {...payload, 'layerSignature': signature}
           : payload,
+      native: pAlert.nativeActive,
+      palertDetectionChange: true,
     );
   };
+  // WHEWS/Jian aliases keep the selected wire identity used by the UI.
+  // Archive keys and station schema stay canonical for replay.
+  void routeArrayKmaSnet(WhewsStationFrame frame) {
+    final isKma = frame.kind == WhewsStationKind.kma;
+    final payload = isKma ? _whewsKmaPayload(frame) : _whewsSnetPayload(frame);
+    final forward = onManagedStationData;
+    if (prefs.getString(isKma ? 'kma_data_source' : 'snet_data_source') != frame.source) return;
+    final receipt = frame.receivedAt;
+    final clear = frame.coordinates.isEmpty && frame.values.isEmpty;
+    StationHistoryFrame? archive;
+    if (isKma) {
+      // Run the exact external KMA hold/history policy even between recording
+      // windows. This owner never opens a socket or registers UI listeners.
+      if (_arrayKmaArchiveSource != frame.source) {
+        _arrayKmaArchive?.dispose();
+        _arrayKmaArchive = KmaMonitorService.externalArchive()
+          ..setExternalInputEnabled(true);
+        _arrayKmaArchiveSource = frame.source;
+      }
+      final projection = _arrayKmaArchive!;
+      if (clear) {
+        projection.resetRealtimeState();
+      } else {
+        projection.setIntensityHoldFrames(prefs.getInt('kma_intensity_hold_frames') ?? 1);
+        final before = projection.dataTimeNotifier.value;
+        projection.ingestExternalFrame(timestamp: frame.dataTime,
+          coordinates: frame.coordinates, values: frame.values);
+        if (before == projection.dataTimeNotifier.value) {
+          // The existing KMA consumer rejects stale/invalid frames as well.
+          if (recording()) debugPrint('[Managed KMA] source frame rejected by KMA projection');
+        } else if (receipt != null) {
+          archive = StationHistoryFrame(receivedAt: receipt,
+            snapshot: ForegroundStationPayload.kma(projection.stations, dataTime: frame.dataTime),
+            originalJson: frame.originalJson);
+        }
+      }
+    } else if (!clear && receipt != null) {
+      if (frame.coordinates.length != frame.values.length) {
+        throw const FormatException('S-net array coordinate/value length mismatch');
+      }
+      final rows = List.generate(frame.coordinates.length, (i) {
+        final raw = frame.values[i];
+        final active = whewsNiedSnetValueIsValid(raw);
+        final code = frame.codes.length == frame.coordinates.length
+            ? frame.codes[i] : 'WHEWS-SNET-${i + 1}';
+        return SnetStation(code: code, name: code, coordinate: frame.coordinates[i],
+          depth: 0, network: frame.source == 'jian' ? 'Jian' : 'WHEWS', type: 'velocity')
+          ..shindo = active ? raw : -3.0
+          ..intensity = active ? raw : null
+          ..level = active ? ShindoColorUtil.shindoToRawLevel(raw) : -1
+          ..isActive = active
+          ..lastUpdate = frame.dataTime;
+      }, growable: false);
+      archive = StationHistoryFrame(receivedAt: receipt,
+        snapshot: ForegroundStationPayload.snet(rows), originalJson: frame.originalJson);
+    }
+    final clearAt = frame.transitionAt;
+    if (clear && clearAt != null) {
+      archive = StationHistoryFrame(receivedAt: clearAt,
+        snapshot: isKma ? ForegroundStationPayload.kma(const [], dataTime:null)
+            : ForegroundStationPayload.snet(const []));
+    }
+    if (isKma) {
+      // Late UI subscribers render the background owner's hold-adjusted view.
+      // Refeeding a cached original into the live detector would replay alerts.
+      payload['initialStations'] = archive?.snapshot['stations'] ??
+          ForegroundStationPayload.kma(_arrayKmaArchive!.stations,
+            dataTime: _arrayKmaArchive!.dataTimeNotifier.value)['stations'];
+    }
+    forward(clear && receipt == null && clearAt == null ? {...payload, 'archiveDisplayOnly': true} : payload, archive);
+  }
+
   _backgroundStationSubscriptions.add(
-    whewsNied.frameStream.listen((frame) {
-      onStationData(_whewsNiedPayload(frame));
-    }),
+    whewsNied.frameStream.listen(routeNiedArray),
   );
   _backgroundStationSubscriptions.add(
-    whewsSnet.frameStream.listen((frame) {
-      onStationData(_whewsSnetPayload(frame));
-    }),
+    whewsSnet.frameStream.listen(routeArrayKmaSnet),
   );
   _backgroundStationSubscriptions.add(
-    whewsKma.frameStream.listen((frame) {
-      onStationData(_whewsKmaPayload(frame));
-    }),
+    whewsKma.frameStream.listen(routeArrayKmaSnet),
   );
   _backgroundStationSubscriptions.add(
     jianNied.frameStream.listen(
-      (frame) => onStationData(_whewsNiedPayload(frame)),
+      routeNiedArray,
     ),
   );
   _backgroundStationSubscriptions.add(
-    jianSnet.frameStream.listen(
-      (frame) => onStationData(_whewsSnetPayload(frame)),
-    ),
+    jianSnet.frameStream.listen(routeArrayKmaSnet),
   );
   _backgroundStationSubscriptions.add(
-    jianKma.frameStream.listen(
-      (frame) => onStationData(_whewsKmaPayload(frame)),
-    ),
+    jianKma.frameStream.listen(routeArrayKmaSnet),
   );
 
   _backgroundAuxSubscriptions.add(
     lpgm.snapshotStream.listen((snapshot) {
-      onStationData(ForegroundStationPayload.lpgm(snapshot));
+      routeManagedStations(ForegroundStationPayload.lpgm(snapshot),
+        native: false, receivedAt: lpgm.receiptFor(snapshot));
     }),
   );
   for (final entry in fdsnStations.entries) {
@@ -1298,8 +1796,55 @@ Future<void> startBackgroundSources({
           .toList(growable: false),
     });
   });
+  _reportHostedPAlertUnavailable = () {
+    onSourceStatus(SourceStatusUpdate('P-Alert', SourceStatus.error));
+    MapDragTrace.mark('RQ/stations.hosted.palert.nativeUnavailable');
+    debugPrint('[Hosted P-Alert] native worker unavailable; not starting a Dart connection');
+  };
+  {
+    HostedStationSourceWorker makeWorker({
+      required String kind,
+      required String signalSource,
+      required String statusSource,
+    }) => HostedStationSourceWorker(
+      kind: kind,
+      onFrame: onHostedStationWorkerFrame,
+      onStatus: (connected) => stationStatus(statusSource, connected),
+      onSignal: (level, occurredAt) => onStationData({
+        'kind': 'signal',
+        'source': signalSource,
+        'action': level == null ? 'expired' : 'detected',
+        if (level != null) 'value': level,
+        if (occurredAt != null) 'detectedAt': occurredAt,
+      }),
+      onFailure: () {
+        onSourceStatus(SourceStatusUpdate(statusSource, SourceStatus.error));
+        MapDragTrace.mark('RQ/stations.hosted.$kind.workerError');
+        debugPrint('[Hosted station] $kind worker exited unexpectedly; no legacy connection started');
+      },
+    )..setRecording(recording());
+
+    _backgroundSeisJsWorker = makeWorker(kind: 'seisjs', signalSource: 'seisjs',
+        statusSource: 'SeisJS');
+    if (AppEdition.hasPAlertStations && NativeStationRuntime.supported) {
+      _backgroundPAlertWorker = makeWorker(kind: 'palert', signalSource: 'palert',
+          statusSource: 'P-Alert')
+          ..setSensitivity(prefs.getInt('shake_sensitivity') ?? 2);
+    }
+    _backgroundCwaWorker = makeWorker(
+      kind: 'cwa',
+      signalSource: 'trem',
+      statusSource: 'TREM',
+    );
+    _backgroundKmaWorker = makeWorker(
+      kind: 'kma',
+      signalSource: 'kma',
+      statusSource: 'KMA',
+    );
+  }
+  _backgroundUiVisible = isStationUiVisible();
   _pausedBackgroundStations = BackgroundStationConnection.paused(
-    uiVisible: isStationUiVisible(),
+    uiVisible: _backgroundUiVisible,
     read: prefs.getBool,
   );
   await _applyBackgroundStationConnections(
@@ -1308,39 +1853,12 @@ Future<void> startBackgroundSources({
     initial: true,
   );
 
-  final weatherSources = requiredWeatherMapSources(prefs);
-  if (weatherSources.contains('radarChinaLayer')) {
-    fanRadar.start(
-      interval: FanRadarService.refreshInterval,
-      retainDecodedImage: false,
-    );
-  }
-  if (weatherSources.contains('precipitationChinaLayer')) {
-    precipitation.start(
-      interval: FanRadarService.precipitationRefreshInterval,
-      retainDecodedImage: false,
-    );
-  }
-  if (weatherSources.contains('jmaRadarLayer')) {
-    jmaRadar.start(interval: JmaRadarService.refreshInterval);
-  }
-  if (weatherSources.contains('jmaSatelliteCloudLayer')) {
-    jmaSatelliteCloud.start(interval: JmaSatelliteCloudService.refreshInterval);
-  }
-  if (weatherSources.contains('nsmcSatelliteCloudLayer')) {
-    nsmcSatelliteCloud.start(
-      interval: NsmcSatelliteCloudService.refreshInterval,
-    );
-  }
-  if (weatherSources.contains('satelliteCloudLayer')) {
-    fanSatellite.start(interval: const Duration(minutes: 30));
-  }
-  if (prefs.getBool('map_overlay_volcanoLayer') ?? false) {
-    volcanoMap.start();
-  }
-  if (weatherSources.contains('typhoonLayer')) {
-    typhoon.start();
-  }
+  cencCmt.onListUpdated = (items) => onCmtList('cencCmt', items);
+  usgsCmt.onListUpdated = (items) => onCmtList('usgsCmt', items);
+  jmaCmt.onListUpdated = (items) => onCmtList('jmaCmt', items);
+  fnetCmt.onListUpdated = (items) => onCmtList('fnetCmt', items);
+  hinetAquaCmt.onListUpdated = (items) => onCmtList('hinetAquaCmt', items);
+  _syncUiOnlyBackgroundLayers(prefs, uiVisible: _backgroundUiVisible);
   jmaLpgm.start();
   jmaMegaquake.start();
 
@@ -1363,23 +1881,6 @@ Future<void> startBackgroundSources({
     }
   }
 
-  void configureCmt(String source, void Function() start) {
-    if ((prefs.getBool('api_source_${source}_cmt_enabled') ?? true)) {
-      start();
-    }
-  }
-
-  cencCmt.onListUpdated = (items) => onCmtList('cencCmt', items);
-  usgsCmt.onListUpdated = (items) => onCmtList('usgsCmt', items);
-  jmaCmt.onListUpdated = (items) => onCmtList('jmaCmt', items);
-  fnetCmt.onListUpdated = (items) => onCmtList('fnetCmt', items);
-  hinetAquaCmt.onListUpdated = (items) => onCmtList('hinetAquaCmt', items);
-  configureCmt('cenc', cencCmt.start);
-  configureCmt('usgs', usgsCmt.start);
-  configureCmt('jma', jmaCmt.start);
-  configureCmt('fnet', fnetCmt.start);
-  configureCmt('hinet_aqua', hinetAquaCmt.start);
-
   // 定期清理过期 slot，避免内存无限增长
   _backgroundTimers.add(
     Timer.periodic(const Duration(minutes: 1), (_) {
@@ -1387,16 +1888,13 @@ Future<void> startBackgroundSources({
     }),
   );
 
-  if (AppEdition.hasGlobalQuake &&
-      manager.isSourceEnabled(globalQuake.name)) {
+  if (AppEdition.hasGlobalQuake && manager.isSourceEnabled(globalQuake.name)) {
     globalQuake.connect();
   }
-  if (AppEdition.hasIcl &&
-      manager.isSourceEnabled(jianIcl.name)) {
+  if (AppEdition.hasIcl && manager.isSourceEnabled(jianIcl.name)) {
     jianIcl.connect();
   }
-  if (AppEdition.hasIcl &&
-      manager.isSourceEnabled(chinaEewIcl.name)) {
+  if (AppEdition.hasIcl && manager.isSourceEnabled(chinaEewIcl.name)) {
     chinaEewIcl.connect();
   }
 
@@ -1405,12 +1903,22 @@ Future<void> startBackgroundSources({
 
 /// 停止前台服务 isolate 中的所有连接，供服务退出和设置重载使用。
 Future<void> stopBackgroundSources() async {
+  _backgroundCatalogueEvents?.close();
+  _backgroundCatalogueEvents = null;
+  if (_hostedNiedAndroid) _stopHostedNied();
   _backgroundSettings = null;
+  _backgroundUiVisible = false;
+  _backgroundUiLayersResumeTimer?.cancel();
+  _backgroundUiLayersResumeTimer = null;
   _backgroundApiConnections?.dispose();
   _backgroundApiConnections = null;
   _pausedBackgroundStations = {};
   _backgroundFdsnStatusTimer?.cancel();
   _backgroundFdsnStatusTimer = null;
+  for (final kind in _hostedArchiveRoutes.keys) { _onClearHostedStationSeed?.call(kind); }
+  _hostedArchiveRoutes.clear();
+  _onClearHostedStationSeed = null;
+  _reportHostedPAlertUnavailable = null;
   _onBackgroundStationData = null;
   _backgroundSeenStatePersistTimer?.cancel();
   _backgroundSeenStatePersistTimer = null;
@@ -1437,7 +1945,17 @@ Future<void> stopBackgroundSources() async {
   _backgroundNiedMonitor?.stop();
   if (_backgroundNiedMonitor != null) NiedBackgroundWorker.instance.stop();
   _backgroundLmoni?.stop();
+  _hostedYahoo?.stop();
+  _hostedYahoo = null;
   _backgroundYahoo?.stop();
+  await _backgroundKmaWorker?.stop();
+  await _backgroundCwaWorker?.stop();
+  _backgroundKmaWorker = null;
+  _backgroundCwaWorker = null;
+  await _backgroundSeisJsWorker?.stop();
+  await _backgroundPAlertWorker?.stop();
+  _backgroundSeisJsWorker = null;
+  _backgroundPAlertWorker = null;
   _backgroundKma?.disconnect();
   _backgroundCwa?.stop();
   _backgroundSnet?.stopMonitoring();
@@ -1475,6 +1993,9 @@ Future<void> stopBackgroundSources() async {
   _backgroundLmoni = null;
   _backgroundNiedMonitor = null;
   _backgroundYahoo = null;
+  _arrayKmaArchive?.dispose();
+  _arrayKmaArchive = null;
+  _arrayKmaArchiveSource = null;
   _backgroundKma = null;
   _backgroundCwa = null;
   _backgroundSnet = null;
@@ -1612,64 +2133,34 @@ void _startBackgroundJianStations(
   }
 }
 
-Future<void> _startBackgroundWhewsStationsIfAuthorized(
+void _startBackgroundWhewsStations(
   SharedPreferences prefs, {
   required WhewsStationService whewsNied,
   required WhewsStationService whewsSnet,
   required WhewsStationService whewsKma,
   Set<String> only = const {'nied', 'snet', 'kma'},
-}) async {
-  WAuthCredentials credentials;
-  try {
-    credentials = await WAuthCredentialStore().readAndMigrate(
-      preferences: prefs,
-    );
-  } catch (_) {
-    if (only.contains('nied')) whewsNied.stop();
-    if (only.contains('snet')) whewsSnet.stop();
-    if (only.contains('kma')) whewsKma.stop();
-    debugPrint('WHEWS station credential storage unavailable.');
-    return;
-  }
-  final token = credentials.apiToken.trim();
-  final auth = prefs.getBool(WhewsService.enabledPreferenceKey) ?? false;
-  if (only.contains('nied')) whewsNied.setApiToken(token);
-  if (only.contains('snet')) whewsSnet.setApiToken(token);
-  if (only.contains('kma')) whewsKma.setApiToken(token);
-  if (token.isEmpty) return;
+}) {
+  final apiEnabled = prefs.getBool(WhewsService.enabledPreferenceKey) ?? false;
   if (only.contains('nied') &&
-      auth &&
+      apiEnabled &&
       (prefs.getBool('api_source_nied_monitor_enabled') ?? true) &&
       prefs.getString('nied_data_source') == 'whews' &&
       (prefs.getBool('api_source_whews_nied_enabled') ?? false)) {
     whewsNied.start();
   }
   if (only.contains('snet') &&
-      auth &&
+      apiEnabled &&
       (prefs.getBool('api_source_snet_enabled') ?? true) &&
       prefs.getString('snet_data_source') == 'whews' &&
       (prefs.getBool('api_source_whews_snet_enabled') ?? false)) {
     whewsSnet.start();
   }
   if (only.contains('kma') &&
-      auth &&
+      apiEnabled &&
       (prefs.getBool('api_source_kma_pews_enabled') ?? true) &&
       prefs.getString('kma_data_source') == 'whews' &&
       (prefs.getBool('api_source_whews_kma_station_enabled') ?? false)) {
     whewsKma.start();
-  }
-}
-
-Future<WAuthCredentials?> _readBackgroundWhewsCredentials(
-  SharedPreferences prefs,
-) async {
-  try {
-    return await WAuthCredentialStore().readAndMigrate(
-      preferences: prefs,
-    );
-  } catch (_) {
-    debugPrint('WHEWS credential storage unavailable.');
-    return null;
   }
 }
 
@@ -1771,9 +2262,8 @@ Future<void> _persistSeenRows(
 }
 
 Map<String, int> _readAcceptedEewRows(SharedPreferences prefs) {
-  return _readAcceptedEewStates(
-    prefs,
-  ).map((key, value) => MapEntry(key, value.reportNum));
+  return _readAcceptedEewStates(prefs)
+      .map((key, value) => MapEntry(key, value.reportNum));
 }
 
 Map<String, _AcceptedEewState> _readAcceptedEewStates(SharedPreferences prefs) {

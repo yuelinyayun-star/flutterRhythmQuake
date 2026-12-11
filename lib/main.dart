@@ -39,13 +39,10 @@ import 'services/obs_automation_runtime_service.dart';
 import 'services/web_startup_status_stub.dart'
     if (dart.library.html) 'services/web_startup_status_web.dart'
     as web_startup;
-import 'services/wauth_credential_store.dart';
 import 'services/sources/source_manager.dart';
 import 'services/sources/wolfx_service.dart';
 import 'services/sources/whews_service.dart';
 import 'services/sources/jian_service.dart';
-import 'services/sources/fan_service.dart';
-import 'services/sources/fssn_service.dart';
 import 'services/sources/nowquake_cenc_intensity_service.dart';
 import 'services/sources/p2pquake_service.dart';
 import 'services/sources/mock_input_service.dart';
@@ -54,10 +51,12 @@ import 'services/sources/jian_icl_service.dart';
 import 'services/sources/chinaeew_icl_service.dart';
 import 'services/sources/sasmex_service.dart';
 import 'services/sources/kma_pews_eew_service.dart';
+import 'services/sources/rhythm_jma_service.dart';
 import 'services/sources/fdsn_motion_service.dart';
 import 'services/sources/fdsn_source_catalog.dart';
 import 'services/debug/local_inject_server.dart';
 import 'widgets/ui/external_subtitle_host.dart';
+import 'widgets/ui/mobile_eew_card_host.dart';
 import 'services/sources/china_weather_alert_map_service.dart';
 import 'widgets/map/quake_map_view.dart';
 import 'widgets/ui/ui_runtime_flags.dart';
@@ -174,28 +173,16 @@ void _startDeferredServices(
   });
 }
 
-void _restoreWhewsConnections(
-  SharedPreferences prefs,
-  WhewsService whews,
-  WAuthCredentials credentials,
-) {
-  // The business socket authenticates this token; OAuth userinfo is not a gate.
-  final hasToken = credentials.hasApiToken;
-  final token = hasToken ? credentials.apiToken.trim() : '';
-  whews.setApiToken(token);
-  QuakeMapView.whewsApiTokenNotifier.value = token;
+void _restoreWhewsConnections(SharedPreferences prefs) {
   QuakeMapView.whewsNiedEnabledNotifier.value =
-      hasToken &&
       (prefs.getBool(QuakeMapView.whewsNiedEnabledPreferenceKey) ?? false);
   QuakeMapView.whewsSnetEnabledNotifier.value =
-      hasToken &&
       (prefs.getBool(QuakeMapView.whewsSnetEnabledPreferenceKey) ?? false);
   QuakeMapView.whewsKmaEnabledNotifier.value =
-      hasToken &&
       (prefs.getBool(QuakeMapView.whewsKmaEnabledPreferenceKey) ?? false);
   SourceManager().setSourceEnabled(
     'WHEWS',
-    hasToken && (prefs.getBool(WhewsService.enabledPreferenceKey) ?? false),
+    prefs.getBool(WhewsService.enabledPreferenceKey) ?? false,
   );
 }
 
@@ -250,17 +237,6 @@ void main() async {
   final prefs = await SharedPreferences.getInstance();
   await FdsnSourceCatalog.initializePreferences(prefs.getBool, prefs.setBool);
   await _clearLegacyFanTileCacheOnce(prefs);
-  web_startup.setWebStartupStage('正在读取登录配置…');
-  WAuthCredentials whewsCredentials;
-  try {
-    whewsCredentials = await WAuthCredentialStore().readAndMigrate(
-      preferences: prefs,
-    );
-  } catch (error) {
-    whewsCredentials = const WAuthCredentials();
-    await prefs.setBool(WhewsService.apiAuthorizedPreferenceKey, false);
-    debugPrint('WAuth secure credential load failed: $error');
-  }
   web_startup.setWebStartupStage('正在初始化语音设置…');
   await TtsService().init();
   final savedLat = prefs.getDouble('map_view_lat');
@@ -286,8 +262,8 @@ void main() async {
   );
   await prefs.remove('tencent_wmts_api_key');
   await prefs.remove('tencent_wmts_secret_key');
-  final fanServerIndex = prefs.getInt('fan_default_server_index') ?? 0;
-  final savedTileKey = prefs.getString('tile_key') ?? 'petalLight';
+  final savedTileKey =
+      prefs.getString('tile_key') ?? MapConfig.vectorBasemapKey;
   final tileKey = MapConfig.normalizeBaseTileKey(savedTileKey);
   if (tileKey != savedTileKey) {
     await prefs.setString('tile_key', tileKey);
@@ -306,7 +282,7 @@ void main() async {
 
   // 3. 注册并启动地震数据源
   final wolfx = WolfxService();
-  final whews = WhewsService(apiToken: '');
+  final whews = WhewsService();
   final jian = JianService();
   whews.setDefaultServerIndex(
     prefs.getInt(WhewsService.defaultServerPreferenceKey) ?? 0,
@@ -314,23 +290,17 @@ void main() async {
   jian.setDefaultServerIndex(
     prefs.getInt(JianService.defaultServerPreferenceKey) ?? 0,
   );
-  final fan = FanService(
-    apiKey: prefs.getString(FanService.apiKeyPreferenceKey) ?? '',
-  );
-  final fssn = FssnService();
-  final fssnEnabled = prefs.getBool(FssnService.enabledPreferenceKey) ?? true;
-  fan.setFssnDeliveryEnabled(!fssnEnabled);
   final nowQuakeCencIr = NowQuakeCencIntensityService();
   final nowQuakeCencIrEnabled =
       prefs.getBool(NowQuakeCencIntensityService.preferenceKey) ?? true;
-  fan.setCencIrRequestsEnabled(!nowQuakeCencIrEnabled);
-  fan.setDefaultServerIndex(fanServerIndex);
   final p2p = P2PQuakeService();
   final mock = MockInputService();
   final globalQuake = GlobalQuakeService();
   final jianIcl = JianIclService();
   final chinaEewIcl = ChinaEewIclService();
   final sasmex = SasmexService();
+  final rhythmJmaEew = RhythmJmaService();
+  final rhythmJmaInformation = RhythmJmaService(information: true);
   globalQuake.configureServers(
     primaryHost:
         prefs.getString(GlobalQuakeService.primaryHostPreferenceKey) ??
@@ -358,14 +328,14 @@ void main() async {
     jian.name,
     prefs.getBool(JianService.enabledPreferenceKey) ?? false,
   );
-  SourceManager().registerSource(fan);
-  SourceManager().registerSource(fssn);
-  SourceManager().setSourceEnabled(FssnService.sourceName, fssnEnabled);
   SourceManager().registerSource(nowQuakeCencIr);
   SourceManager().registerSource(p2p);
   SourceManager().registerSource(mock);
   SourceManager().registerSource(sasmex);
-  final rhythmEnabled = prefs.getBool(SasmexService.enabledPreferenceKey) ?? true;
+  SourceManager().registerSource(rhythmJmaEew);
+  SourceManager().registerSource(rhythmJmaInformation);
+  final rhythmEnabled =
+      prefs.getBool(SasmexService.enabledPreferenceKey) ?? true;
   if (KmaPewsEewService.supported) {
     SourceManager().registerSource(KmaPewsEewService());
     SourceManager().registerSource(RhythmKmaEewService());
@@ -379,15 +349,19 @@ void main() async {
     );
   }
   SourceManager().setSourceEnabled(SasmexService.sourceName, rhythmEnabled);
+  SourceManager().setSourceEnabled(
+    RhythmJmaService.eewSourceName,
+    rhythmEnabled,
+  );
+  SourceManager().setSourceEnabled(
+    RhythmJmaService.informationSourceName,
+    rhythmEnabled,
+  );
   if (AppEdition.hasGlobalQuake) SourceManager().registerSource(globalQuake);
   if (AppEdition.hasIcl) {
     SourceManager().registerSource(jianIcl);
     SourceManager().registerSource(chinaEewIcl);
   }
-  SourceManager().setSourceEnabled(
-    'FAN',
-    prefs.getBool('api_source_fan_enabled') ?? true,
-  );
   SourceManager().setSourceEnabled(nowQuakeCencIr.name, nowQuakeCencIrEnabled);
   SourceManager().setSourceEnabled(
     'Wolfx',
@@ -398,7 +372,7 @@ void main() async {
     'P2P',
     prefs.getBool('api_source_p2pquake_enabled') ?? true,
   );
-  _restoreWhewsConnections(prefs, whews, whewsCredentials);
+  _restoreWhewsConnections(prefs);
   _startDeferredServices(prefs, globalQuake, jianIcl, chinaEewIcl);
 
   // 4. 桌面端窗口初始化（Web 自动跳过）
@@ -436,6 +410,8 @@ void main() async {
           ChangeNotifierProvider(
             create: (_) => ExternalSubtitleSettings(prefs),
           ),
+        if (MobileEewCardSettings.supported)
+          ChangeNotifierProvider(create: (_) => MobileEewCardSettings(prefs)),
       ],
       child: const RhythmQuakeApp(),
     ),
@@ -471,16 +447,8 @@ MapStateProvider _createMapStateProvider(
     persist: false,
   );
   provider.setOverlayEnabled(
-    'cloudLayer',
-    prefs.getBool('map_overlay_cloudLayer') ?? false,
-  );
-  provider.setOverlayEnabled(
     'windLayer',
     prefs.getBool('map_overlay_windLayer') ?? false,
-  );
-  provider.setOverlayEnabled(
-    'rainLayer',
-    prefs.getBool('map_overlay_rainLayer') ?? false,
   );
   provider.setOverlayEnabled(
     'radarChinaLayer',
@@ -505,10 +473,6 @@ MapStateProvider _createMapStateProvider(
   provider.setOverlayEnabled(
     'satelliteCloudLayer',
     prefs.getBool('map_overlay_satelliteCloudLayer') ?? false,
-  );
-  provider.setOverlayEnabled(
-    'cnContour',
-    prefs.getBool('map_overlay_cnContour') ?? false,
   );
   provider.setOverlayEnabled(
     'cnFault',
@@ -574,6 +538,14 @@ class _RhythmQuakeAppState extends State<RhythmQuakeApp> {
       onStateChange: (state) {
         SoundEffectService().onLifecycleStateChanged(state);
         BackgroundService().onLifecycleStateChanged(state);
+        if (!kIsWeb &&
+            defaultTargetPlatform == TargetPlatform.android &&
+            (state == AppLifecycleState.hidden ||
+                state == AppLifecycleState.paused)) {
+          final cache = PaintingBinding.instance.imageCache;
+          cache.clear();
+          cache.clearLiveImages();
+        }
       },
     );
     SoundEffectService().onLifecycleStateChanged(
@@ -592,6 +564,7 @@ class _RhythmQuakeAppState extends State<RhythmQuakeApp> {
 
   @override
   Widget build(BuildContext context) {
+    const mainScreen = ExternalSubtitleHost(child: MainScreen());
     return MaterialApp(
       title: 'RhythmQuake',
       debugShowCheckedModeBanner: false,
@@ -606,7 +579,9 @@ class _RhythmQuakeAppState extends State<RhythmQuakeApp> {
               fontFamily: 'MPLUSRounded1c',
             ),
           ),
-      home: const ExternalSubtitleHost(child: MainScreen()),
+      home: MobileEewCardSettings.supported
+          ? const MobileEewCardHost(child: mainScreen)
+          : mainScreen,
     );
   }
 }

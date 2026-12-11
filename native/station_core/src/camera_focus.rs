@@ -16,6 +16,57 @@ fn number(v: &Value, k: &str) -> Result<f64, String> {
         .ok_or_else(|| format!("Invalid {k}"))
 }
 
+fn eew_information_focus(v: &Value) -> Result<Value, String> {
+    let sources = v["eewSources"].as_array().ok_or("Invalid EEW sources")?;
+    let reports = v["reports"].as_array().ok_or("Invalid information reports")?;
+    let mut best: Option<(Option<i64>, &Value, u32)> = None;
+    for report in reports {
+        if report["canceled"] == true || report["isJmaLpgm"] == true {
+            continue;
+        }
+        let source = s(report, "source");
+        let paired: &[&str] = match source {
+            "jmaEqlist" | "p2pJmaEqlist" => &["jmaEew"],
+            "cwaEqlist" => &["cwaEew"],
+            "kmaEqlist" => &["kmaEew"],
+            "cencEqlist" => &["ceaEew", "scEew", "cqEew", "fjEew"],
+            "usgsEqlist" => &["sa"],
+            _ => continue,
+        };
+        if !sources
+            .iter()
+            .any(|eew| eew.as_str().is_some_and(|id| paired.contains(&id)))
+        {
+            continue;
+        }
+        let preliminary = match source {
+            "jmaEqlist" | "p2pJmaEqlist" => {
+                if matches!(s(report, "title"), "遠地噴火に関する情報" | "その他の情報") {
+                    continue;
+                }
+                jma_preliminary_information(report)
+            }
+            _ => s(report, "review") == "automatic",
+        };
+        let time = report["time"].as_i64();
+        if best.is_none_or(|(previous, _, _)| time > previous) {
+            best = Some((time, &report["index"], if preliminary { 3000 } else { 6500 }));
+        }
+    }
+    Ok(best.map_or(Value::Null, |(_, index, hold)| {
+        json!({"index":index,"holdMs":hold})
+    }))
+}
+
+fn jma_preliminary_information(report: &Value) -> bool {
+    matches!(s(report, "product"), "VXSE51" | "VXSE52")
+        || matches!(s(report, "issueType"), "ScalePrompt" | "Destination")
+        || matches!(
+            s(report, "title"),
+            "震度速報" | "震源に関する情報" | "震源情報"
+        )
+}
+
 // Geometry may use continuous longitudes across the date line. This is not
 // epicenter admission: source/event coordinate validation stays unchanged.
 fn prepare_geometry(coordinates: &[f64]) -> Value {
@@ -61,6 +112,7 @@ fn prepare_geometry(coordinates: &[f64]) -> Value {
 
 fn execute(v: &Value) -> Result<Value, String> {
     match s(v, "op") {
+        "eewInformationFocus" => eew_information_focus(v),
         "eventCameraTarget" => {
             // Wave bounds determine scale, never replace the established
             // epicenter-group center with a Mercator bounds midpoint.

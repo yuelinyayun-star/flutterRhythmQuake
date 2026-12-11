@@ -92,6 +92,7 @@ zhcn.UserDataRemoved=个人设置和缓存已删除。
 zhcn.BrandTagline=实时地震与多灾种监测
 zhcn.PreviewLabel=界面预览 · 不可安装
 zhcn.PreviewNotice=此版本仅用于检查安装界面，不能安装程序。请关闭预览并运行 RhythmQuake_Setup 安装包。
+zhcn.VcRuntimeWarning=检测到系统可能缺少 Microsoft Visual C++ 运行库（VCRUNTIME140.dll、VCRUNTIME140_1.dll、MSVCP140.dll）。安装不会受到影响，但程序首次启动可能失败。是否打开 Microsoft 官方下载页面？
 zhcn.MigratingLegacy=正在迁移旧版 RhythmQuake 安装…
 zhcn.LegacyUninstallFailed=旧版 RhythmQuake 无法自动迁移。请先在 Windows“已安装的应用”中卸载旧版后重试。个人设置和地图缓存不会被删除。
 
@@ -103,6 +104,7 @@ en.UserDataRemoved=Personal settings and cache were removed.
 en.BrandTagline=Real-time earthquake and multi-hazard monitoring
 en.PreviewLabel=UI preview - cannot install
 en.PreviewNotice=This build only previews the installer interface. Close it and run the RhythmQuake_Setup package to install.
+en.VcRuntimeWarning=Microsoft Visual C++ Runtime may be missing (VCRUNTIME140.dll, VCRUNTIME140_1.dll, MSVCP140.dll). Installation will continue, but the application may fail to start. Open the Microsoft official download page now?
 en.MigratingLegacy=Migrating the previous RhythmQuake installation…
 en.LegacyUninstallFailed=The previous RhythmQuake installation could not be migrated automatically. Uninstall it from Windows Installed apps and try again. Your settings and map cache will be preserved.
 
@@ -114,6 +116,7 @@ ja.UserDataRemoved=個人設定とキャッシュを削除しました。
 ja.BrandTagline=リアルタイム地震・マルチハザード監視
 ja.PreviewLabel=プレビュー・インストール不可
 ja.PreviewNotice=このビルドは画面確認専用です。閉じてから RhythmQuake_Setup を実行してください。
+ja.VcRuntimeWarning=Microsoft Visual C++ ランタイム（VCRUNTIME140.dll、VCRUNTIME140_1.dll、MSVCP140.dll）が不足している可能性があります。インストールは続行できますが、初回起動に失敗する場合があります。Microsoft 公式ダウンロードページを開きますか？
 ja.MigratingLegacy=以前の RhythmQuake インストールを移行しています…
 ja.LegacyUninstallFailed=以前の RhythmQuake を自動的に移行できませんでした。Windows の「インストールされているアプリ」から旧版をアンインストールして、もう一度実行してください。個人設定と地図キャッシュは保持されます。
 
@@ -185,6 +188,11 @@ var
   TitleBarSubclassCallback: NativeInt;
   LegacyInstallDir: String;
   LegacyUninstaller: String;
+  VcRuntimePanel: TPanel;
+  VcRuntimeTitle: TNewStaticText;
+  VcRuntimeText: TNewStaticText;
+  VcRuntimeDownload: TNewButton;
+  VcRuntimeContinue: TNewButton;
 
 function StretchBlt(Dest: HDC; X, Y, W, H: Integer; Source: HDC;
   SX, SY, SW, SH: Integer; RasterOp: LongWord): Boolean;
@@ -587,6 +595,86 @@ begin
     Result := ExpandConstant('{autopf}\{#MyAppName}');
 end;
 
+function HasVisualCRuntime: Boolean;
+begin
+  Result := FileExists(ExpandConstant('{sys}\\VCRUNTIME140.dll')) and
+    FileExists(ExpandConstant('{sys}\\VCRUNTIME140_1.dll')) and
+    FileExists(ExpandConstant('{sys}\\MSVCP140.dll'));
+end;
+
+procedure OpenVcRuntimeDownload(Sender: TObject);
+var
+  ResultCode: Integer;
+begin
+  ShellExec('', 'https://aka.ms/vs/17/release/vc_redist.x64.exe', '', '',
+    SW_SHOWNORMAL, ewNoWait, ResultCode);
+end;
+
+procedure ContinueWithoutVcRuntime(Sender: TObject);
+begin
+  VcRuntimePanel.Visible := False;
+end;
+
+procedure ShowVcRuntimeNotice;
+begin
+  if HasVisualCRuntime then Exit;
+  VcRuntimePanel.Visible := True;
+  VcRuntimePanel.BringToFront;
+  VcRuntimeTitle.BringToFront;
+  VcRuntimeText.BringToFront;
+  VcRuntimeDownload.BringToFront;
+  VcRuntimeContinue.BringToFront;
+end;
+
+procedure CreateVcRuntimeNotice;
+begin
+  VcRuntimePanel := TPanel.Create(WizardForm);
+  VcRuntimePanel.Parent := WizardForm;
+  VcRuntimePanel.BevelOuter := bvNone;
+  VcRuntimePanel.StyleElements := [];
+  VcRuntimePanel.Color := ColorHeader;
+  VcRuntimePanel.SetBounds(ScaleX(318), ScaleX(154),
+    WizardForm.ClientWidth - ScaleX(350), ScaleX(172));
+
+  VcRuntimeTitle := TNewStaticText.Create(WizardForm);
+  VcRuntimeTitle.Parent := VcRuntimePanel;
+  VcRuntimeTitle.Caption := 'Microsoft Visual C++ Runtime';
+  VcRuntimeTitle.Font.Name := 'Segoe UI';
+  VcRuntimeTitle.Font.Size := 12;
+  VcRuntimeTitle.Font.Style := [fsBold];
+  VcRuntimeTitle.Font.Color := ColorText;
+  VcRuntimeTitle.SetBounds(ScaleX(18), ScaleX(16),
+    VcRuntimePanel.Width - ScaleX(36), ScaleX(28));
+
+  VcRuntimeText := TNewStaticText.Create(WizardForm);
+  VcRuntimeText.Parent := VcRuntimePanel;
+  VcRuntimeText.AutoSize := False;
+  VcRuntimeText.WordWrap := True;
+  VcRuntimeText.Caption := CustomMessage('VcRuntimeWarning');
+  VcRuntimeText.Font.Name := 'Segoe UI';
+  VcRuntimeText.Font.Size := 9;
+  VcRuntimeText.Font.Color := ColorMuted;
+  VcRuntimeText.SetBounds(ScaleX(18), ScaleX(48),
+    VcRuntimePanel.Width - ScaleX(36), ScaleX(68));
+
+  VcRuntimeDownload := TNewButton.Create(WizardForm);
+  VcRuntimeDownload.Parent := VcRuntimePanel;
+  VcRuntimeDownload.Caption := '下载 Microsoft VC++';
+  VcRuntimeDownload.Font.Name := 'Segoe UI';
+  VcRuntimeDownload.Font.Size := 9;
+  VcRuntimeDownload.SetBounds(ScaleX(18), ScaleX(122), ScaleX(150), ScaleX(30));
+  VcRuntimeDownload.OnClick := @OpenVcRuntimeDownload;
+
+  VcRuntimeContinue := TNewButton.Create(WizardForm);
+  VcRuntimeContinue.Parent := VcRuntimePanel;
+  VcRuntimeContinue.Caption := '继续安装';
+  VcRuntimeContinue.Font.Name := 'Segoe UI';
+  VcRuntimeContinue.Font.Size := 9;
+  VcRuntimeContinue.SetBounds(ScaleX(178), ScaleX(122), ScaleX(108), ScaleX(30));
+  VcRuntimeContinue.OnClick := @ContinueWithoutVcRuntime;
+  VcRuntimePanel.Visible := False;
+end;
+
 procedure InitializeWizard;
 begin
   CreateCustomTitleBar;
@@ -607,10 +695,12 @@ begin
 
   CreateBrandSidebar;
   CreateBottomProgress;
+  CreateVcRuntimeNotice;
 
   WizardForm.RunList.SetBounds(ScaleX(318), ScaleX(150),
     WizardForm.FinishedPage.ClientWidth - ScaleX(350), ScaleX(76));
   BringBrandSidebarToFront;
+  ShowVcRuntimeNotice;
 end;
 
 procedure LayoutStepContent;

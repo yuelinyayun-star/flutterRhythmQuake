@@ -6,6 +6,8 @@ import 'package:latlong2/latlong.dart';
 import '../../models/quake_message.dart';
 import '../../models/cmt_moment_tensor.dart';
 import '../../core/utils/world_wrap.dart';
+import 'station_gpu_overlay_layers.dart';
+import 'vector_basemap_gpu_overlays.dart';
 
 class FssnCmtLayer extends StatelessWidget {
   final List<FssnCmtMarker>? markers;
@@ -14,10 +16,65 @@ class FssnCmtLayer extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (markers == null || markers!.isEmpty) return const SizedBox.shrink();
+    final items = markers;
+    if (items == null || items.isEmpty) return const SizedBox.shrink();
+
+    if (VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) {
+      final gpuBadges = <GpuBadgeMarker>[];
+      for (var i = 0; i < items.length; i++) {
+        final m = items[i];
+        if (!m.latitude.isFinite || !m.longitude.isFinite) continue;
+        final cd = m.centroidDepth != null && m.centroidDepth! > 0
+            ? m.centroidDepth!.toInt()
+            : -1;
+        gpuBadges.add(
+          GpuBadgeMarker(
+            coordinate: LatLng(m.latitude, m.longitude),
+            spriteKey: _cmtSpriteKey(m),
+            logicalSize: const Size(84.0, 84.0),
+            sortKey: 95.0 + i * 0.01,
+            paintSprite: (canvas, size) {
+              final center = Offset(size.width / 2, size.height / 2);
+              _paintCmtBeachball(
+                canvas,
+                center,
+                18.0,
+                momentTensor: m.momentTensor,
+                nodalPlane: m.nodalPlane1,
+                nodalPlane2: m.nodalPlane2,
+              );
+              if (cd > 0) {
+                final cdTp = TextPainter(
+                  text: TextSpan(
+                    text: 'Cd: ${cd}km',
+                    style: const TextStyle(
+                      color: Colors.yellow,
+                      fontSize: 9,
+                      fontWeight: FontWeight.w500,
+                      shadows: [Shadow(color: Colors.black87, blurRadius: 3)],
+                    ),
+                  ),
+                  textDirection: TextDirection.ltr,
+                )..layout();
+                cdTp.paint(
+                  canvas,
+                  Offset(center.dx - cdTp.width / 2, center.dy + 22),
+                );
+                cdTp.dispose();
+              }
+            },
+          ),
+        );
+      }
+      return GpuBadgeMarkerLayer(
+        markers: gpuBadges,
+        slot: VectorBasemapGpuLayerSlot.eventMarkers,
+        fallbackBuilder: (_) => const SizedBox.shrink(),
+      );
+    }
 
     return CustomPaint(
-      painter: _CmtPainter(markers: markers!, camera: MapCamera.of(context)),
+      painter: _CmtPainter(markers: items, camera: MapCamera.of(context)),
       size: Size.infinite,
     );
   }
@@ -97,17 +154,36 @@ class CmtBeachball extends StatelessWidget {
     )) {
       return SizedBox.square(dimension: diameter);
     }
+    final dpr =
+        MediaQuery.maybeDevicePixelRatioOf(context) ??
+        View.of(context).devicePixelRatio;
     return RepaintBoundary(
-      child: CustomPaint(
-        size: Size.square(diameter),
-        painter: _CmtBeachballPainter(
-          momentTensor: momentTensor,
-          nodalPlane: nodalPlane,
-          nodalPlane2: nodalPlane2,
-        ),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final size = constraints.constrain(Size.square(diameter));
+          if (size.shortestSide <= 0) return SizedBox.fromSize(size: size);
+          return _CmtBeachballImage(input: this, size: size, dpr: dpr);
+        },
       ),
     );
   }
+}
+
+// The atlas ID is the complete painting-input tuple, not a Dart hash.
+// Double.toString round-trips the input. Keep both planes even when the
+// tensor supplies the fill: both official plane traces are drawn over it.
+String _cmtSpriteKey(FssnCmtMarker marker) {
+  final t = marker.momentTensor;
+  final tensor = t == null
+      ? '-'
+      : [t.mnn, t.mee, t.mdd, t.mne, t.mnd, t.med].join(',');
+  String planeKey(String? raw) {
+    final p = _StrikeDipRake.tryParse(raw);
+    return p == null ? '-' : '${p.strike},${p.dip},${p.rake}';
+  }
+
+  return 'cmt_v2:$tensor:${planeKey(marker.nodalPlane1)}:'
+      '${planeKey(marker.nodalPlane2)}:${marker.centroidDepth}';
 }
 
 class _CmtPainter extends CustomPainter {
@@ -182,34 +258,153 @@ class _CmtPainter extends CustomPainter {
   bool shouldRepaint(covariant _CmtPainter oldDelegate) => true;
 }
 
-class _CmtBeachballPainter extends CustomPainter {
-  final CmtMomentTensor? momentTensor;
-  final String? nodalPlane;
-  final String? nodalPlane2;
+typedef _CmtBallKey = ({
+  (double, double, double, double, double, double)? tensor,
+  String? plane1,
+  String? plane2,
+  Size size,
+  double dpr,
+});
 
-  const _CmtBeachballPainter({
-    this.momentTensor,
-    this.nodalPlane,
-    this.nodalPlane2,
+class _CmtBeachballImage extends StatefulWidget {
+  const _CmtBeachballImage({
+    required this.input,
+    required this.size,
+    required this.dpr,
   });
+
+  final CmtBeachball input;
+  final Size size;
+  final double dpr;
+
+  @override
+  State<_CmtBeachballImage> createState() => _CmtBeachballImageState();
+}
+
+class _CmtBeachballImageState extends State<_CmtBeachballImage> {
+  // Cover the original AA edge and strokes outside the nominal diameter.
+  static const _bleed = 2.0;
+  static const _budget = 8 * 1024 * 1024;
+  static const _maxEntries = 128;
+  static final _cache = <_CmtBallKey, ui.Image>{};
+  static var _bytes = 0;
+
+  _CmtBallKey? _currentKey;
+  ui.Image? _image;
+
+  static int _imageBytes(ui.Image image) => image.width * image.height * 4;
+
+  void _updateImage() {
+    final input = widget.input;
+    final t = input.momentTensor;
+    final key = (
+      tensor: t == null ? null : (t.mnn, t.mee, t.mdd, t.mne, t.mnd, t.med),
+      plane1: input.nodalPlane,
+      plane2: input.nodalPlane2,
+      size: widget.size,
+      dpr: widget.dpr,
+    );
+    if (key == _currentKey) return;
+    var fromCache = _cache.remove(key);
+    if (fromCache == null) {
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder)
+        ..scale(key.dpr)
+        ..translate(_bleed, _bleed);
+      _paintCmtBeachball(
+        canvas,
+        key.size.center(Offset.zero),
+        key.size.shortestSide / 2,
+        momentTensor: t,
+        nodalPlane: key.plane1,
+        nodalPlane2: key.plane2,
+      );
+      final picture = recorder.endRecording();
+      try {
+        fromCache = picture.toImageSync(
+          ((key.size.width + _bleed * 2) * key.dpr).ceil(),
+          ((key.size.height + _bleed * 2) * key.dpr).ceil(),
+        );
+      } finally {
+        picture.dispose();
+      }
+      final bytes = _imageBytes(fromCache);
+      if (bytes <= _budget) {
+        _cache[key] = fromCache;
+        _bytes += bytes;
+        while (_bytes > _budget || _cache.length > _maxEntries) {
+          final oldest = _cache.remove(_cache.keys.first)!;
+          _bytes -= _imageBytes(oldest);
+          oldest.dispose();
+        }
+      }
+    } else {
+      _cache[key] = fromCache;
+    }
+    // Each mounted painter owns its handle independently of LRU eviction.
+    final previous = _image;
+    _image = _cache.containsKey(key) ? fromCache.clone() : fromCache;
+    _currentKey = key;
+    previous?.dispose();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _updateImage();
+  }
+
+  @override
+  void didUpdateWidget(covariant _CmtBeachballImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _updateImage();
+  }
+
+  @override
+  void dispose() {
+    _image?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => CustomPaint(
+    size: widget.size,
+    painter: _CmtBeachballBitmapPainter(_image!, widget.dpr, _bleed),
+  );
+}
+
+class _CmtBeachballBitmapPainter extends CustomPainter {
+  const _CmtBeachballBitmapPainter(this.image, this.dpr, this.bleed);
+
+  final ui.Image image;
+  final double dpr;
+  final double bleed;
 
   @override
   void paint(Canvas canvas, Size size) {
-    _paintCmtBeachball(
-      canvas,
-      Offset(size.width / 2, size.height / 2),
-      size.shortestSide / 2,
-      momentTensor: momentTensor,
-      nodalPlane: nodalPlane,
-      nodalPlane2: nodalPlane2,
+    final source = Rect.fromLTWH(
+      0,
+      0,
+      image.width.toDouble(),
+      image.height.toDouble(),
+    );
+    final target = Rect.fromLTWH(
+      -bleed,
+      -bleed,
+      image.width / dpr,
+      image.height / dpr,
+    );
+    canvas.drawImageRect(
+      image,
+      source,
+      target,
+      Paint()..filterQuality = FilterQuality.low,
     );
   }
 
   @override
-  bool shouldRepaint(covariant _CmtBeachballPainter oldDelegate) =>
-      oldDelegate.momentTensor != momentTensor ||
-      oldDelegate.nodalPlane != nodalPlane ||
-      oldDelegate.nodalPlane2 != nodalPlane2;
+  bool shouldRepaint(covariant _CmtBeachballBitmapPainter oldDelegate) =>
+      !identical(oldDelegate.image, image) || oldDelegate.dpr != dpr;
 }
 
 void _paintCmtBeachball(

@@ -180,11 +180,14 @@ class StationDashboard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (phoneMode) {
-      return Column(
-        children: [
-          Expanded(child: _buildTopMaxSection(context)),
-          Expanded(child: _buildBottomMaxSection(context)),
-        ],
+      // The six cards occupy separate rectangles and use the same filter.
+      return BackdropGroup(
+        child: Column(
+          children: [
+            Expanded(child: _buildTopMaxSection(context)),
+            Expanded(child: _buildBottomMaxSection(context)),
+          ],
+        ),
       );
     }
     return Positioned(
@@ -342,7 +345,7 @@ class StationDashboard extends StatelessWidget {
               child: RepaintBoundary(
                 child: ClipRRect(
                   borderRadius: BorderRadius.circular(8),
-                  child: BackdropFilter(
+                  child: BackdropFilter.grouped(
                     filter: ImageFilter.blur(sigmaX: 8, sigmaY: 8),
                     child: Container(
                       width: double.infinity,

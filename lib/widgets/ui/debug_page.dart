@@ -1179,7 +1179,7 @@ class _DebugPageState extends State<DebugPage> {
             const SizedBox(height: 6),
             Text(
               fallback
-                  ? 'Mapbox is selected, but token is empty. Current map falls back to Petal Dark.'
+                  ? 'Mapbox is selected, but token is empty. Current map falls back to Vector Basemap.'
                   : 'Default EEWCE-like style: mapbox/dark-v11. Replace account, style id, or token here when quota changes.',
               style: TextStyle(
                 color: Colors.white.withValues(alpha: 0.72),

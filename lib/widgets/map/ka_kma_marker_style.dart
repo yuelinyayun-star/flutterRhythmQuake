@@ -7,8 +7,13 @@ class KaKmaMarkerStyle {
   static const double labeledMarkerSize = 14.0;
 
   /// Keep KMA station dots the same size as the NIED station layer.
+  /// Preserves the overview curve (`0.9..7.5` for zoom `3..10`) and continues
+  /// growing smoothly up to `11.5dp` when zoomed in closely (`zoom 10..14`).
   static double dotSizeForZoom(double zoom) {
-    return (0.9 + (zoom - 3) * 0.95).clamp(0.9, 7.5).toDouble();
+    if (zoom <= 10.0) {
+      return (0.9 + (zoom - 3) * 0.95).clamp(0.9, 7.5).toDouble();
+    }
+    return (7.5 + (zoom - 10.0) * 1.0).clamp(7.5, 11.5).toDouble();
   }
 
   static double borderWidthForZoom(double zoom) {

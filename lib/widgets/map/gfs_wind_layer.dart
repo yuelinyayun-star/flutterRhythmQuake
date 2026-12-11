@@ -1,12 +1,18 @@
 import 'dart:async';
+
+import '../../services/debug/map_drag_trace.dart';
+
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' show VertexMode, Vertices;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_map/flutter_map.dart';
 
 import '../../services/sources/gfs_wind_service.dart';
+import 'gfs_wind_web.dart' if (dart.library.ffi) 'gfs_wind_native.dart';
+import 'vector_basemap_gpu_overlays.dart';
 
 class GfsWindLayer extends StatefulWidget {
   const GfsWindLayer({super.key, this.service});
@@ -30,6 +36,9 @@ class _GfsWindLayerState extends State<GfsWindLayer> {
   bool _loading = false;
   bool _animationVisible = false;
   _WindBounds? _wanted;
+  static int _nativeSequence = 0;
+  GfsWindNativeRenderer? _native;
+  MapCamera? _nativeCamera;
 
   @override
   void initState() {
@@ -55,6 +64,7 @@ class _GfsWindLayerState extends State<GfsWindLayer> {
         state == null ||
         state == AppLifecycleState.resumed ||
         state == AppLifecycleState.inactive;
+    _native?.setVisible(_animationVisible && visible && _grid != null);
     if (_grid == null || !_animationVisible || !visible) {
       _animation?.cancel();
       _animation = null;
@@ -65,6 +75,15 @@ class _GfsWindLayerState extends State<GfsWindLayer> {
     _clock.start();
     _animation = Timer.periodic(const Duration(milliseconds: 40), (_) {
       _flow.tick(_clock.elapsed);
+      final renderer = _native;
+      final camera = _nativeCamera;
+      final grid = _grid;
+      if (renderer != null &&
+          renderer.canSubmit &&
+          camera != null &&
+          grid != null) {
+        renderer.submit(_flow.nativeFrame(camera, grid));
+      }
     });
   }
 
@@ -115,6 +134,7 @@ class _GfsWindLayerState extends State<GfsWindLayer> {
     _debounce?.cancel();
     _refresh?.cancel();
     _animation?.cancel();
+    _native?.dispose();
     _lifecycle.dispose();
     _flow.dispose();
     _service.close();
@@ -125,6 +145,31 @@ class _GfsWindLayerState extends State<GfsWindLayer> {
   Widget build(BuildContext context) {
     final camera = MapCamera.of(context);
     _schedule(camera);
+    final nativeOnly = !kIsWeb && VectorBasemapGpuOverlayScope.useNativeLayersOf(context);
+    final scope = VectorBasemapGpuOverlayScope.maybeOf(context);
+    final controller = nativeOnly ? scope?.controller : null;
+    final active = _native;
+    final pixelRatio = nativeOnly
+        ? MediaQuery.devicePixelRatioOf(context)
+        : 1.0;
+    if (!identical(controller, active?.controller)) {
+      active?.dispose();
+      _native = null;
+      if (controller != null && !controller.isDisposed) {
+        final renderer = GfsWindNativeRenderer(
+          controller,
+          'gfs_wind_${++_nativeSequence}',
+          pixelRatio: pixelRatio,
+        );
+        _native = renderer;
+        unawaited(renderer.start());
+      }
+      _syncAnimation();
+    } else {
+      active?.setPixelRatio(pixelRatio);
+    }
+    _nativeCamera = nativeOnly ? camera : null;
+    if (nativeOnly) return const SizedBox.shrink();
     final grid = _grid;
     if (grid == null) return const SizedBox.shrink();
     return MobileLayerTransformer(
@@ -209,6 +254,7 @@ class _WindFlow extends ChangeNotifier {
   final _colors = Int32List(_maxVertices);
   final _indices = Uint16List(_maxParticles * _trailSamples * 12);
   final _paint = Paint();
+  final _nativeSegments = Float64List(_maxParticles * _trailSamples * 6);
   Duration _frame = Duration.zero;
   Duration _paintedFrame = Duration.zero;
   MapCamera? _camera;
@@ -220,7 +266,19 @@ class _WindFlow extends ChangeNotifier {
   }
 
   void paint(Canvas canvas, Size size, MapCamera camera, GfsWindGrid grid) {
-    if (size.isEmpty) return;
+    _render(canvas, size, camera, grid);
+  }
+
+  Float64List nativeFrame(MapCamera camera, GfsWindGrid grid) =>
+      _render(null, camera.size, camera, grid);
+
+  Float64List _render(
+    Canvas? canvas,
+    Size size,
+    MapCamera camera,
+    GfsWindGrid grid,
+  ) {
+    if (size.isEmpty) return Float64List.sublistView(_nativeSegments, 0, 0);
     final previous = _camera;
     final reset = previous?.crs != camera.crs || !identical(grid, _grid);
     final origin = camera.pixelOrigin;
@@ -231,6 +289,7 @@ class _WindFlow extends ChangeNotifier {
       visible.bottomRight / scale,
     );
     final worldWidth = camera.getWorldWidthAtZoom(0);
+    final diameter = worldWidth > 0 ? worldWidth : 256.0;
     final count = (size.width * size.height / 1550).round().clamp(
       36,
       _maxParticles,
@@ -245,8 +304,15 @@ class _WindFlow extends ChangeNotifier {
         particle.remaining = 0;
       }
     }
+    // Light deterministic sampling, one actually visible moving head required.
+    final sampleWitness =
+        MapDragTrace.enabled &&
+        _frame.inMilliseconds ~/ 500 !=
+            (_frame.inMilliseconds - dt * 1000).floor() ~/ 500;
+    var onScreenWind = false;
     var vertexCount = 0;
     var indexCount = 0;
+    var segmentCount = 0;
     for (var i = 0; i < count; i++) {
       final particle = _particles[i];
       final head = particle.head;
@@ -277,6 +343,23 @@ class _WindFlow extends ChangeNotifier {
       final segments = particle.segments;
       if (segments == 0 || particle.remaining <= 0) continue;
       final opacity = 192 * math.min(1.0, particle.remaining / 0.24);
+      if (canvas == null) {
+        var start = particle.head;
+        for (var age = 0; age < segments; age++) {
+          final end = particle.at(age + 1);
+          if (start != end) {
+            final base = segmentCount++ * 6;
+            _nativeSegments[base] = start.dx / diameter;
+            _nativeSegments[base + 1] = start.dy / diameter;
+            _nativeSegments[base + 2] = end.dx / diameter;
+            _nativeSegments[base + 3] = end.dy / diameter;
+            _nativeSegments[base + 4] = opacity * (1 - age / segments);
+            _nativeSegments[base + 5] = opacity * (1 - (age + 1) / segments);
+          }
+          start = end;
+        }
+        continue;
+      }
       var last = particle.head;
       var point = last;
       for (var age = 0; age <= segments; age++) {
@@ -289,6 +372,17 @@ class _WindFlow extends ChangeNotifier {
         final normalY = dx * width;
         final x = point.dx * scale - origin.dx;
         final y = point.dy * scale - origin.dy;
+        if (sampleWitness &&
+            age == 0 &&
+            opacity >= 1 &&
+            x >= 0 &&
+            y >= 0 &&
+            x < size.width &&
+            y < size.height &&
+            dt > 0 &&
+            segments > 0) {
+          onScreenWind = true;
+        }
         final offset = vertexCount * 2;
         _positions[offset] = x - normalX;
         _positions[offset + 1] = y - normalY;
@@ -318,7 +412,9 @@ class _WindFlow extends ChangeNotifier {
         point = next;
       }
     }
-    if (indexCount == 0) return;
+    if (canvas == null || indexCount == 0) {
+      return Float64List.sublistView(_nativeSegments, 0, segmentCount * 6);
+    }
     final vertices = Vertices.raw(
       VertexMode.triangles,
       Float32List.sublistView(_positions, 0, vertexCount * 2),
@@ -326,7 +422,9 @@ class _WindFlow extends ChangeNotifier {
       indices: Uint16List.sublistView(_indices, 0, indexCount),
     );
     canvas.drawVertices(vertices, BlendMode.dst, _paint);
+    if (onScreenWind) MapDragTrace.mark('RQ/wind.draw.visible');
     vertices.dispose();
+    return Float64List.sublistView(_nativeSegments, 0, 0);
   }
 }
 

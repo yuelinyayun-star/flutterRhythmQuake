@@ -180,93 +180,22 @@ class LocationService {
   /// 通过 IP 地理定位拿一个城市级粗略位置，作为无 GPS 设备的兜底。
   ///
   /// IP 回退链，按可用性与平台兼容性排序：
-  /// 1. fanstudio geo_ip.php（https，返回中文省/市/区 + 经纬度，iOS/Web/Android 通吃）
-  /// 2. wolfx ip.php 取公网 IP 后，带 ?ip= 显式查 fanstudio（应对 CDN 误判访客 IP）
-  /// 3. Jian GET IP 查询（https，无需令牌）
-  /// 4. ip-api.com（http，Android cleartext 已开，最后兜底）
+  /// 1. Jian GET IP 查询（https，无需令牌）
+  /// 2. ip-api.com（http，Android cleartext 已开，最后兜底）
   ///
   /// 任一步成功即返回；全部失败才置 failed。
   /// IP 坐标精度仅城市级，行政区文本会结合离线反查尽量细化到县/区。
   Future<Position?> _requestIpFallbackPosition() async {
-    // 1. fanstudio 直查（访客 IP 自动判定）
-    final pos = await _requestFanstudioGeoIp(ip: null);
-    if (pos != null) return pos;
-
-    // 2. wolfx 取公网 IP → 带 ?ip= 显式查 fanstudio（应对 CDN 误判访客 IP）
-    final ip = await _requestWolfxPublicIp();
-    if (ip != null) {
-      final pos2 = await _requestFanstudioGeoIp(ip: ip);
-      if (pos2 != null) return pos2;
-    }
-
-    // 3. Jian GET IP 查询备用，和其他 Jian GET 共用每 IP 限频队列。
+    // 1. Jian GET IP 查询，和其他 Jian GET 共用每 IP 限频队列。
     final jianPosition = await _requestJianGeoIp();
     if (jianPosition != null) return jianPosition;
 
-    // 4. ip-api.com 兜底（http，Android cleartext 已开）
+    // 2. ip-api.com 兜底（http，Android cleartext 已开）
     final pos3 = await _requestIpApiGeo();
     if (pos3 != null) return pos3;
 
     _setStatus(LocationServiceStatus.failed);
     return null;
-  }
-
-  /// fanstudio geo_ip.php：返回中文 country/province/city + latitude/longitude。
-  ///
-  /// 升级后 `city` 可能直接返回区/县级名称（如「西城区」），也可能单独提供
-  /// `district` / `county` 字段；解析时会自动识别并拼成可读区域标签。
-  /// 传 [ip] 时走 ?ip= 显式查询，不传时由服务端自动判定访客 IP。
-  Future<Position?> _requestFanstudioGeoIp({String? ip}) async {
-    final url = ip == null
-        ? 'https://api.fanstudio.tech/tool/geo_ip.php'
-        : 'https://api.fanstudio.tech/tool/geo_ip.php?ip=${Uri.encodeComponent(ip)}';
-    try {
-      final resp = await http
-          .get(
-            Uri.parse(url),
-            headers: const {
-              'Accept': 'application/json',
-              'User-Agent':
-                  'flutterrhythmquake/1.0 (+https://api.fanstudio.tech/)',
-            },
-          )
-          .timeout(const Duration(seconds: 5));
-      if (resp.statusCode != 200) return null;
-      final data = decodeApiJsonResponse(resp);
-      if (data is! Map) return null;
-
-      final lookup = parseFanstudioGeoIpResponse(
-        Map<String, dynamic>.from(data),
-      );
-      if (lookup == null) return null;
-
-      return _buildIpPosition(
-        lookup.latitude,
-        lookup.longitude,
-        lookup.regionLabel,
-      );
-    } catch (_) {
-      return null;
-    }
-  }
-
-  /// wolfx ip.php：纯文本返回访客公网 IP（如 "114.114.114.114"）。
-  Future<String?> _requestWolfxPublicIp() async {
-    try {
-      final resp = await http
-          .get(Uri.parse('https://api.wolfx.jp/ip.php'))
-          .timeout(const Duration(seconds: 5));
-      if (resp.statusCode != 200) return null;
-      final ip = resp.body.trim();
-      // 简单校验：非空、无空白/HTML、形似 IPv4 或 IPv6。
-      if (ip.isEmpty || ip.contains(' ') || ip.contains('<')) return null;
-      final ipv4 = RegExp(r'^\d{1,3}(\.\d{1,3}){3}$');
-      final ipv6 = RegExp(r'^[0-9a-fA-F:]+$');
-      if (!ipv4.hasMatch(ip) && !ipv6.hasMatch(ip)) return null;
-      return ip;
-    } catch (_) {
-      return null;
-    }
   }
 
   Future<Position?> _requestJianGeoIp() async {

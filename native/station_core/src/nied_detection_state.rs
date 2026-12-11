@@ -83,7 +83,17 @@ fn stamp() -> i64 {
         .as_micros() as i64
 }
 impl State {
-    fn new(xy: Vec<f64>, rows: Vec<(String, bool, i64, String, i64)>) -> Self {
+    fn new(
+        xy: Vec<f64>,
+        rows: Vec<(String, bool, i64, String, i64)>,
+        srev_names: Option<&[String]>,
+    ) -> Self {
+        // The SREV branch never reads the KA display detector. In particular,
+        // do not build its all-pairs topology synchronously just to drop it.
+        let (detector, srev) = match srev_names {
+            Some(names) => (None, Some(SrevNied::new(&xy, names))),
+            None => (Some(crate::nied_topology::display_detector(&xy)), None),
+        };
         let view = rows
             .iter()
             .map(|r| View {
@@ -94,8 +104,8 @@ impl State {
             })
             .collect::<Vec<_>>();
         Self {
-            detector: Some(crate::nied_topology::display_detector(&xy)),
-            srev: None,
+            detector,
+            srev,
             xy,
             ids: rows.iter().map(|r| r.4).collect(),
             codes: rows.into_iter().map(|r| r.0).collect(),
@@ -122,10 +132,6 @@ impl State {
             queue: VecDeque::new(),
             closed: false,
         }
-    }
-    fn enable_srev(&mut self, names: &[String]) {
-        self.srev = Some(SrevNied::new(&self.xy, names));
-        self.detector = None;
     }
     fn expire(&mut self) -> bool {
         let mut expired = false;
@@ -567,8 +573,7 @@ pub unsafe extern "C" fn rq_nied_detection_create(
         if xy.iter().any(|v| !v.is_finite()) {
             return ptr::null_mut();
         }
-        let mut state=State::new(xy,rows);
-        if let Some(names)=names{state.enable_srev(&names);}
+        let state = State::new(xy, rows, names.as_deref());
         let shared = Arc::new(Shared {
             state: Mutex::new(state),
             wake: Condvar::new(),
@@ -715,10 +720,47 @@ pub extern "C" fn rq_nied_detection_frames() -> u64 {
 mod tests {
     use super::*;
     #[test]
+    fn srev_constructor_skips_ka_and_preserves_first_observation() {
+        let xy = vec![35.0, 140.0, 35.1, 140.1];
+        let rows = vec![
+            ("test-a".into(), false, 0, String::new(), 0),
+            ("test-b".into(), false, 0, String::new(), 1),
+        ];
+        let names = vec!["test-a".into(), "test-b".into()];
+        // This is the old construction order, including the discarded KA
+        // topology. Compare first observation output, not merely field shape.
+        let mut previous = State::new(xy.clone(), rows.clone(), None);
+        assert!(previous.detector.is_some() && previous.srev.is_none());
+        previous.srev = Some(SrevNied::new(&previous.xy, &names));
+        previous.detector = None;
+
+        let mut current = State::new(xy, rows, Some(&names));
+        assert!(current.detector.is_none() && current.srev.is_some());
+        let mut observations = [0; ROW * 2];
+        for (i, row) in observations.chunks_exact_mut(ROW).enumerate() {
+            row[0] = 6 + i as i64;
+            row[1] = 30f64.to_bits() as i64;
+            row[2] = row[0];
+            row[3] = f64::NAN.to_bits() as i64;
+            row[5] = 1_796_560_000_000_123;
+            row[6] = 1;
+        }
+        previous.apply(&observations, 2).unwrap();
+        current.apply(&observations, 2).unwrap();
+        assert!(!current.queue.is_empty());
+        assert_eq!(current.queue, previous.queue);
+        assert_eq!(current.source_time, previous.source_time);
+        assert_eq!(current.layer, previous.layer);
+        assert!(current.view == previous.view);
+        assert_eq!(current.until, previous.until);
+    }
+
+    #[test]
     fn expiry_keeps_station_transition_separate_from_coalesced_projection() {
         let mut state = State::new(
             vec![35.0, 140.0],
             vec![("test".into(), false, 0, String::new(), 0)],
+            None,
         );
         let mut row = [0; ROW];
         row[0] = 10;
@@ -744,6 +786,7 @@ mod tests {
         let mut state = State::new(
             vec![35.0, 140.0],
             vec![("test".into(), false, 0, String::new(), 0)],
+            None,
         );
         let mut row = [0; ROW];
         row[0] = 10;

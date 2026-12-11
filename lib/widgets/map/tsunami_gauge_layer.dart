@@ -1,12 +1,16 @@
 import 'dart:async';
+
 import 'package:flutter/foundation.dart' show kIsWeb, defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
+
 import '../../models/tsunami_gauge_plan.dart';
 import '../../models/tsunami_message.dart';
 import '../../services/tsunami_gauge_service.dart';
 import 'tsunami_gauge_marker.dart';
+import 'vector_basemap_gpu_overlays.dart';
+import 'cut17_tsunami_native_markers.dart';
 
 class TsunamiGaugeLayer extends StatefulWidget {
   const TsunamiGaugeLayer({
@@ -33,6 +37,7 @@ class _TsunamiGaugeLayerState extends State<TsunamiGaugeLayer> {
   TsunamiGaugePlan? _displayPlan;
   double? _displayZoom;
   Widget? _displayLayer;
+  bool? _displayNative;
   final _gaugeChildren = <TsunamiGaugeData, Widget>{};
   DateTime get _now => widget.now?.call() ?? DateTime.now();
   void _scheduleExpiry(DateTime? deadline) {
@@ -119,16 +124,97 @@ class _TsunamiGaugeLayerState extends State<TsunamiGaugeLayer> {
         return const SizedBox.shrink();
       }
       final plan = snapshot.data!;
-      final zoom = MapCamera.maybeOf(context)?.zoom ?? 5;
+      final zoom = MapInheritedModel.maybeZoomOf(context) ?? 5;
       // Pans still let MarkerLayer project/cull, but keep its marker list and
       // label children. Fractional zooms change only bounds and paint transforms.
-      if (identical(_displayPlan, plan) && _displayZoom == zoom) {
+      final native = VectorBasemapGpuOverlayScope.useNativeLayersOf(context);
+      if (identical(_displayPlan, plan) &&
+          _displayZoom == zoom &&
+          _displayNative == native) {
         return _displayLayer!;
       }
       if (!identical(_displayPlan, plan)) _gaugeChildren.clear();
       final scale = TsunamiGaugeMarker.scaleAtZoom(zoom);
+      final selected = plan.atZoom(zoom).toList(growable: false);
+      if (native) {
+        _displayPlan = plan;
+        _displayZoom = zoom;
+        _displayNative = true;
+        return _displayLayer = TsunamiNativeMarkerLayer(
+          revision: (
+            plan,
+            zoom.floor().clamp(
+              0,
+              plan.levels.isEmpty ? 0 : plan.levels.length - 1,
+            ),
+          ),
+          slot: tsunamiGaugeSlot(widget.tsunami.source),
+          scaleGauge: true,
+          sprites: [
+            for (final gauge in selected)
+              TsunamiNativeSprite(
+                latitude: gauge.latitude,
+                longitude: gauge.longitude,
+                attributes: {
+                  'rqRole': 'gauge',
+                  'gaugeId': gauge.id,
+                  'gaugeName': gauge.name,
+                  'hasForecast': gauge.forecastFraction != null,
+                  'hasObserved': gauge.observedFraction != null,
+                },
+                size: const Size(
+                  TsunamiGaugeMarker.markerWidth,
+                  TsunamiGaugeMarker.markerHeight,
+                ),
+                // MarkerLayer aligns the geographic point 96 px below the top;
+                // the centre is therefore 26 px above it.
+                offset: const Offset(
+                  0,
+                  TsunamiGaugeMarker.markerHeight * -0.3714285714 / 2,
+                ),
+                visualKey: (
+                  gauge.name,
+                  gauge.forecastText,
+                  gauge.forecastUnit,
+                  gauge.forecastLabel,
+                  gauge.observationText,
+                  gauge.observationUnit,
+                  gauge.observationLabel,
+                  gauge.forecastFraction,
+                  gauge.observedFraction,
+                ),
+                body: TsunamiGaugeMarker(data: gauge),
+              ),
+          ],
+          controls: MarkerLayer(
+            markers: [
+              for (final gauge in selected)
+                Marker(
+                  point: LatLng(gauge.latitude, gauge.longitude),
+                  alignment: const Alignment(0, -0.3714285714),
+                  width: TsunamiGaugeMarker.markerWidth * scale,
+                  height: TsunamiGaugeMarker.markerHeight * scale,
+                  child: Semantics(
+                    button: true,
+                    label:
+                        '${gauge.name}，${gauge.forecastLabel} ${gauge.forecastText}${gauge.forecastUnit}，${gauge.observationLabel} ${gauge.observationText}${gauge.observationUnit}',
+                    child: GestureDetector(
+                      behavior: HitTestBehavior.opaque,
+                      key: ValueKey(
+                        'tsunami_gauge_${widget.tsunami.source.name}_${gauge.id}',
+                      ),
+                      onTap: () => _showDetails(context, plan, gauge),
+                      child: const SizedBox.expand(),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        );
+      }
+      _displayNative = false;
       final markers = [
-        for (final gauge in plan.atZoom(zoom))
+        for (final gauge in selected)
           Marker(
             point: LatLng(gauge.latitude, gauge.longitude),
             // Keep the foot of the water column on the station, as SREV does.

@@ -123,6 +123,8 @@ final class NativeUnifiedEventOwner implements Finalizable {
       'isCanceled': e.isCanceled,
       'isAssumption': e.isAssumption,
       'warnArea': e.warnArea,
+      if (e.source == 'kmaEew')
+        'reportedMaxIntensityAreas': e.reportedMaxIntensityAreas,
       'apiTypeLabel': e.apiTypeLabel,
       'nodalPlane1': e.nodalPlane1,
       'nodalPlane2': e.nodalPlane2,

@@ -1,13 +1,16 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:flutterrhythmquake/models/eew_event_group.dart';
 import 'package:flutterrhythmquake/models/station_history_frame.dart';
 import 'package:flutterrhythmquake/models/unified_quake_data.dart';
 import 'package:flutterrhythmquake/services/background_station_history_recorder.dart';
 import 'package:flutterrhythmquake/services/debug/station_replay_blocks.dart';
 import 'package:flutterrhythmquake/services/eew_history_store.dart';
+import 'package:flutterrhythmquake/services/station_history_capture.dart';
 import 'package:flutterrhythmquake/services/history_storage_io.dart';
 
 Future<List<StationHistoryFrame>> _hydrate(dynamic frames) async => [
@@ -112,8 +115,276 @@ Future<Directory> _deleteLater(Directory temp) async {
   return temp;
 }
 
+class _OneSaveFailure extends EewHistoryStore {
+  _OneSaveFailure(DirectoryHistoryStorage storage)
+    : super(preferenceKey: _preferenceKey, storage: storage);
+
+  final firstFailure = Completer<void>();
+  final recovered = Completer<void>();
+
+  @override
+  Future<void> save(SharedPreferences prefs, List<EewEventGroup> groups) async {
+    if (!firstFailure.isCompleted) {
+      firstFailure.complete();
+      throw StateError('fixture disk failure');
+    }
+    await super.save(prefs, groups);
+    if (!recovered.isCompleted) recovered.complete();
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('known save failure releases managed and NIED prepared writers until retry succeeds', () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final event = _eewEvent('recover-managed-writer');
+    final now = event.reportTime!.toUtc();
+    final temp = await _deleteLater(
+      await Directory.systemTemp.createTemp('rq-managed-failure'),
+    );
+    final store = _OneSaveFailure(DirectoryHistoryStorage('${temp.path}/v3'));
+    final recorder = BackgroundStationHistoryRecorder(
+      preferenceKey: _preferenceKey,
+      onRecordingEnded: (_) {},
+      store: store,
+      clock: () => now,
+    );
+    await recorder.setRecording(
+      true,
+      groups: [
+        {
+          'recordKey': EewHistoryStore.recordKeyFor(
+            _preferenceKey,
+            event.source,
+            event.eventId,
+          ),
+          'firstArrivedAt': now.toIso8601String(),
+          'latest': event.toMap(),
+        },
+      ],
+      preferences: prefs,
+    );
+    await store.firstFailure.future.timeout(const Duration(seconds: 8));
+    await Future<void>.delayed(Duration.zero);
+    final managed = StationHistoryFrame.fromMap(_frameMap('kma', now));
+    final nied = StationHistoryFrame.fromMap(
+      _frameMap('nied', now, detection: _detection),
+    );
+    await expectLater(
+      recorder.acceptManagedFrame(managed, 'kma'),
+      throwsStateError,
+    );
+    expect(await recorder.acceptPreparedNiedFrame(nied), isFalse);
+    // The background owner retries the stored observation without UI recording.
+    await store.recovered.future.timeout(const Duration(seconds: 8));
+    await Future<void>.delayed(Duration.zero);
+    expect(
+      await recorder.acceptManagedFrame(managed, 'kma'),
+      ManagedArchiveResult.accepted,
+    );
+    expect(await recorder.acceptPreparedNiedFrame(nied), isTrue);
+    await recorder.setRecording(false, preferences: prefs);
+  });
+
+  test('managed source records once and only matches an exact display frame', () async {
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final event = _eewEvent('rec-managed');
+    final time = event.reportTime!.toUtc();
+    final (temp, store, recorder, ended) = await _recorderFixture(
+      prefs,
+      () => time,
+    );
+    await _deleteLater(temp);
+    final key = EewHistoryStore.recordKeyFor(
+      _preferenceKey,
+      event.source,
+      event.eventId,
+    );
+    final prepared = <StationHistoryFrame>[];
+    for (final kind in BackgroundStationHistoryRecorder.managedKinds) {
+      final stationKey = kind == 'lpgm' ? 'topStations' : 'stations';
+      final sourceTime = time.subtract(const Duration(milliseconds: 75));
+      final display = {
+        'kind': kind,
+        'dataTime': sourceTime.toIso8601String(),
+        stationKey: [
+          {'id': 1, 'level': 3},
+        ],
+      };
+      final frame = StationHistoryFrame(
+        receivedAt: time,
+        snapshot: {
+          ...display,
+          stationKey: [
+            {'id': 1, 'level': 3, 'ownerField': 'retained'},
+          ],
+          if (kind == 'palert')
+            'detectionGrid': [
+              {'lat': 23.5, 'level': 3},
+            ],
+        },
+        originalJson: {'raw': kind},
+      );
+      expect(StationHistoryCapture.matchesDisplayFrame(frame, display), isTrue);
+      expect(
+        StationHistoryCapture.matchesDisplayFrame(frame, {
+          ...display,
+          stationKey: [
+            {'id': 1, 'level': 4},
+          ],
+        }),
+        isFalse,
+      );
+      expect(
+        StationHistoryCapture.matchesDisplayFrame(frame, {
+          ...display,
+          'dataTime': time.toIso8601String(),
+        }),
+        isFalse,
+      );
+      expect(
+        await recorder.acceptManagedFrame(frame, kind),
+        ManagedArchiveResult.noWindow,
+      );
+      prepared.add(frame);
+    }
+    await recorder.setRecording(
+      true,
+      groups: [
+        {
+          'recordKey': key,
+          'firstArrivedAt': time.toIso8601String(),
+          'latest': event.toMap(),
+        },
+      ],
+      preferences: prefs,
+    );
+    expect(
+      await recorder.acceptManagedFrame(null, 'palert', displayOnly: true),
+      ManagedArchiveResult.displayOnly,
+    );
+    await expectLater(recorder.acceptManagedFrame(null, 'kma'), throwsStateError);
+    await expectLater(
+      recorder.acceptManagedFrame(
+        prepared.firstWhere((frame) => frame.kind != 'cwa'),
+        'cwa',
+      ),
+      throwsStateError,
+    );
+    for (final frame in prepared) {
+      expect(
+        await recorder.acceptManagedFrame(frame, frame.kind),
+        ManagedArchiveResult.accepted,
+      );
+      // Retries to the shared sink must not duplicate a committed archive key.
+      expect(
+        await recorder.acceptManagedFrame(frame, frame.kind),
+        ManagedArchiveResult.accepted,
+      );
+    }
+    await recorder.setRecording(false, preferences: prefs);
+    expect(ended.single.single['frameKeys'], hasLength(StationHistoryFrame.kinds.length));
+    final restored = await store.restoreForStartup(prefs, lazyReports: true);
+    final hydrated = await store.loadStationFrames(restored.single);
+    final frames = await _hydrate(hydrated.stationFrames);
+    expect(
+      frames.map((f) => f.toMap()),
+      unorderedEquals(prepared.map((f) => f.toMap())),
+    );
+  });
+
+  test(
+    'background missing-index compatibility is opt-in and keeps old refs',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final oldEvent = _eewEvent('missing-ref');
+      final newEvent = _eewEvent('fresh-ref');
+      final time = newEvent.reportTime!.toUtc();
+      String keyOf(UnifiedQuakeData event) => EewHistoryStore.recordKeyFor(
+        _preferenceKey,
+        event.source,
+        event.eventId,
+      );
+      Map<String, dynamic> seed(UnifiedQuakeData event) => {
+        'recordKey': keyOf(event),
+        'firstArrivedAt': time.toIso8601String(),
+        'latest': event.toMap(),
+      };
+      final oldKey = keyOf(oldEvent), newKey = keyOf(newEvent);
+      for (final scenario in ['strict', 'new', 'activeMissing']) {
+        final temp = await Directory.systemTemp.createTemp('rq-missing-index');
+        await _deleteLater(temp);
+        final files = DirectoryHistoryStorage('${temp.path}/v3');
+        final store = EewHistoryStore(
+          preferenceKey: _preferenceKey,
+          storage: files,
+        );
+        final ended = <List<Map<String, dynamic>>>[];
+        final recorder = BackgroundStationHistoryRecorder(
+          preferenceKey: _preferenceKey,
+          onRecordingEnded: ended.add,
+          store: store,
+          clock: () => time,
+          preserveMissingIndexedRecords: scenario != 'strict',
+        );
+        await files.write(store.indexKey, [oldKey]);
+        final start = recorder.setRecording(
+          true,
+          groups: [
+            seed(newEvent),
+            if (scenario == 'activeMissing') seed(oldEvent),
+          ],
+          preferences: prefs,
+        );
+        if (scenario == 'strict') {
+          await expectLater(start, throwsFormatException);
+          await expectLater(
+            recorder.setRecording(false, preferences: prefs),
+            throwsFormatException,
+          );
+          expect(await files.read(store.indexKey), [oldKey]);
+        } else {
+          await start;
+          final raw = StationHistoryFrame.fromMap(
+            _frameMap('nied', time, detection: _detection),
+          );
+          expect(
+            await recorder.acceptPreparedNiedFrame(raw),
+            scenario == 'new',
+          );
+          await recorder.setRecording(false, preferences: prefs);
+          expect(await files.read(store.indexKey), [oldKey, newKey]);
+          expect(
+            ended.single.single['frameKeys'],
+            scenario == 'new' ? hasLength(1) : isEmpty,
+          );
+          final reader = EewHistoryStore(
+            preferenceKey: _preferenceKey,
+            storage: files,
+          );
+          if (scenario == 'new') {
+            final restored = await reader.restoreForStartup(
+              prefs,
+              lazyReports: true,
+              migrateLegacy: false,
+              preserveMissingIndexedRecords: true,
+            );
+            final loaded = await reader.loadStationFrames(restored.single);
+            expect(
+              (await _hydrate(loaded.stationFrames)).single.toMap(),
+              raw.toMap(),
+            );
+          }
+        }
+        expect(await files.read(oldKey), isNull);
+        await files.close();
+      }
+    },
+  );
 
   test('recorder persists forwarded UI frames, dedups and finalizes', () async {
     SharedPreferences.setMockInitialValues({});
@@ -192,6 +463,63 @@ void main() {
       everyElement('nied'),
     );
   });
+
+  test(
+    'prepared NIED recording writes once without UI or lossy fallback',
+    () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final event = _eewEvent('rec-native-prepared');
+      var now = event.reportTime!.toUtc();
+      final (temp, store, recorder, ended) = await _recorderFixture(
+        prefs,
+        () => now,
+      );
+      await _deleteLater(temp);
+      final frame = StationHistoryFrame.fromMap(
+        _frameMap('nied', now, detection: _detection),
+      );
+      expect(await recorder.acceptPreparedNiedFrame(frame), isFalse);
+      await recorder.setRecording(
+        true,
+        groups: [
+          {
+            'recordKey': EewHistoryStore.recordKeyFor(
+              _preferenceKey,
+              event.source,
+              event.eventId,
+            ),
+            'firstArrivedAt': now.toIso8601String(),
+            'latest': event.toMap(),
+          },
+        ],
+        enabledKinds: ['nied'],
+        preferences: prefs,
+      );
+      expect(
+        await recorder.acceptPreparedNiedFrame(
+          StationHistoryFrame.fromMap(_frameMap('nied', now)),
+        ),
+        isFalse,
+      );
+      expect(await recorder.acceptPreparedNiedFrame(frame), isTrue);
+      expect(await recorder.acceptPreparedNiedFrame(frame), isTrue);
+      now = now.add(const Duration(seconds: 1));
+      recorder.observeStationPayload({'kind': 'nied', 'stations': <Object>[]});
+      await recorder.setRecording(false, preferences: prefs);
+      expect(ended.single.single['frameKeys'] as List, hasLength(1));
+      final restored = await store.restoreForStartup(
+        prefs,
+        lazyReports: true,
+        migrateLegacy: false,
+      );
+      final hydrated = await store.loadStationFrames(restored.single);
+      final frames = await _hydrate(hydrated.stationFrames);
+      expect(frames.single.snapshot, equals(frame.snapshot));
+      expect(frames.single.originalJson, equals(frame.originalJson));
+      expect(frames.single.receivedAt, frame.receivedAt);
+    },
+  );
 
   test(
     'background payloads take over once UI forwarding goes silent',

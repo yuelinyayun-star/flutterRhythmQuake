@@ -844,7 +844,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
                 : japan
                 ? '日本气象厅预报见气象站信息'
                 : '当地天气预报暂未覆盖',
-            sourceText: china ? '数据来源：中国天气网、中国气象局、FAN Studio' : null,
+            sourceText: china ? '数据来源：中国天气网、中国气象局' : null,
           );
         return MobileWeatherHome(
           state: china ? state : const ChinaWeatherHourlyState(),
@@ -883,7 +883,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
               ).showSnackBar(const SnackBar(content: Text('等待定位信息')));
             }
           },
-          sourceText: china ? '数据来源：中国天气网、中国气象局、FAN Studio' : null,
+          sourceText: china ? '数据来源：中国天气网、中国气象局' : null,
           advice: china
               ? MobileWeatherAdvice(state: state)
               : const SizedBox.shrink(),

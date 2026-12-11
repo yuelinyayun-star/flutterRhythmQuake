@@ -3,6 +3,8 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 
 import '../../models/tsunami_message.dart';
+import 'cut17_tsunami_native_markers.dart';
+import 'vector_basemap_gpu_overlays.dart';
 import 'nmefc_tsunami_layer.dart';
 
 class InternationalTsunamiLayer extends StatelessWidget {
@@ -89,9 +91,32 @@ class InternationalTsunamiLayer extends StatelessWidget {
             ),
           ),
     ];
-    return markers.isEmpty
-        ? const SizedBox.shrink()
-        : MarkerLayer(markers: markers);
+    if (markers.isEmpty) return const SizedBox.shrink();
+    if (VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) {
+      return tsunamiNativeTooltips(
+        original: markers,
+        role: (marker) =>
+            (marker.child as Tooltip).child is TsunamiObservationMarker
+            ? "observation"
+            : "origin",
+        revision: (data, showObservations),
+        slot: tsunamiInternationalSlot(data.source),
+        tapOnTouch: true,
+        visualKeys: [
+          for (final marker in markers)
+            if ((marker.child as Tooltip).child is TsunamiObservationMarker)
+              (
+                'observation',
+                color.toARGB32(),
+                ((marker.child as Tooltip).child as TsunamiObservationMarker)
+                    .label,
+              )
+            else
+              ('epicenter', isInformation, color.toARGB32()),
+        ],
+      );
+    }
+    return MarkerLayer(markers: markers);
   }
 
   static Color _gradeColor(String className) {

@@ -23,7 +23,8 @@ void main() {
       final edges = <double>[];
       for (final zoom in [4.0, 7.0, 10.0, 12.0]) {
         final world = 256.0 * math.pow(2, zoom);
-        final screen = math.min(viewport.width / 480, viewport.height / 360);
+        final rawScreen = math.min(viewport.width / 480, viewport.height / 360);
+        final screen = math.max(rawScreen, kJmaRegionValueBadgeMinScreenScale);
         final expected =
             2.2 * screen * (4 + math.sqrt(world / (3600 * screen)));
         final edge = jmaRegionValueBadgeEdge(world, viewport);
@@ -34,6 +35,17 @@ void main() {
       expect(edges.last / edges.first, greaterThan(2.5));
       debugPrint('SREV_BADGE_SCALE viewport=$viewport zoom4/7/10/12=$edges');
     }
+    // Portrait phone stays visually proportional to desktop (no 3x shrinkage).
+    final worldZoom7 = 256.0 * math.pow(2, 7.0);
+    final desktopEdge = jmaRegionValueBadgeEdge(
+      worldZoom7,
+      const Size(1584, 850),
+    );
+    final mobileEdge = jmaRegionValueBadgeEdge(
+      worldZoom7,
+      const Size(360, 800),
+    );
+    expect(mobileEdge / desktopEdge, greaterThan(0.9));
   });
 
   test(

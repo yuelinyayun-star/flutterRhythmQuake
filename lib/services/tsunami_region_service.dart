@@ -3,7 +3,8 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import '../models/tsunami_message.dart';
 import 'native_tsunami_regions.dart';
-import 'sources/native_http_client.dart';
+import 'tsunami_region_http_web.dart'
+    if (dart.library.ffi) 'tsunami_region_http_io.dart';
 
 /// Rust prepares source geometry or named coastal zones; Dart passes bytes only.
 class TsunamiRegionService {
@@ -39,7 +40,7 @@ class TsunamiRegionService {
     }
     final client =
         _client ??
-        NativeHttpClient(requestTimeout: const Duration(seconds: 10));
+        createTsunamiRegionClient();
     try {
       for (final resource in plan['resources'] as List) {
         final url = resource['url'] as String;

@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:latlong2/latlong.dart';
 import '../../core/intensity_class.dart';
@@ -28,12 +29,14 @@ class UnifiedEventWaveLayers extends StatelessWidget {
     required this.mapEvents,
     required this.waveColor,
     required this.blinkOn,
+    this.blinkListenable,
     this.userPosition,
   });
   final List<UnifiedQuakeData> events;
   final List<QuakeMessage> mapEvents;
   final Color Function(String) waveColor;
   final bool blinkOn;
+  final ValueListenable<bool>? blinkListenable;
   final LatLng? userPosition;
 
   Color _waveColorForEvent(UnifiedQuakeData event) {
@@ -104,6 +107,7 @@ class UnifiedEventWaveLayers extends StatelessWidget {
             userPosition: userPosition,
             colorMode: SWaveColorMode.intensity,
             blinkOn: u.isEew ? blinkOn : true,
+            blinkListenable: u.isEew ? blinkListenable : null,
             sWaveColor: _waveColorForEvent(u),
           ),
         ),

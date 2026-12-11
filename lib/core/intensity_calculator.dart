@@ -1,6 +1,8 @@
 import 'dart:math';
 import 'package:latlong2/latlong.dart';
 
+import '../services/native_eew_shindo.dart';
+
 class IntensityLevel {
   final String label;
   final String description;
@@ -157,6 +159,17 @@ class IntensityCalculator {
     double locLng, {
     double arv = 1.0,
   }) {
+    if (NativeEewShindo.supported) {
+      return NativeEewShindo.jma(
+        mj,
+        dep,
+        hypoLat,
+        hypoLng,
+        locLat,
+        locLng,
+        arv,
+      );
+    }
     if (mj.isNaN || dep.isNaN) return -3.0;
     if (mj < 0 ||
         dep < 0 ||

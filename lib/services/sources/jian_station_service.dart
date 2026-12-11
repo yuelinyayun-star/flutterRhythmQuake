@@ -163,6 +163,7 @@ class JianStationService {
 
   void _handleMessage(dynamic message) {
     try {
+      final receivedAt = DateTime.now().toUtc();
       final decoded = _coordinates.isEmpty
           ? (message is String
                 ? decodeApiJson(message)
@@ -225,6 +226,7 @@ class JianStationService {
         WhewsStationFrame(
           kind: kind,
           dataTime: dataTime,
+          receivedAt: receivedAt,
           coordinates: _coordinates,
           values: values,
           source: 'jian',
@@ -349,6 +351,7 @@ class JianStationService {
       WhewsStationFrame(
         kind: kind,
         dataTime: lastTime,
+        transitionAt: DateTime.now().toUtc(),
         coordinates: const [],
         values: const [],
         source: 'jian',

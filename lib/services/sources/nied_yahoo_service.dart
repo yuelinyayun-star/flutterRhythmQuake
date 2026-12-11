@@ -1,13 +1,23 @@
 import 'dart:async';
+
 import 'api_json_decoder.dart';
+
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
+
 import '../../core/source_estimation/kotoho7_js_receiver_bridge.dart';
 import '../../models/nied_station_db.dart';
 import '../../services/ntp_service.dart';
 import 'jp_shindo_scale.dart';
 import 'nied_monitor.dart';
+
+/// One ordered Yahoo source event. A site-list publication is topology,
+/// not a measurement, even though its rows share the legacy station shape.
+typedef NiedYahooStationEvent = ({
+  List<NiedStation> stations,
+  bool catalogueOnly,
+});
 
 class NiedYahooService {
   static final NiedYahooService _instance = NiedYahooService._internal();
@@ -26,14 +36,31 @@ class NiedYahooService {
     'Pragma': 'no-cache',
   };
 
-  final _stationController = StreamController<List<NiedStation>?>.broadcast();
+  final _stationController =
+      StreamController<NiedYahooStationEvent>.broadcast();
   final _statusController = StreamController<bool>.broadcast();
 
-  Stream<List<NiedStation>?> get stationStream => _stationController.stream;
+  // Keep the existing row-only API for local and legacy consumers.
+  Stream<List<NiedStation>?> get stationStream =>
+      stationEvents.map((event) => event.stations);
+  Stream<NiedYahooStationEvent> get stationEvents => _stationController.stream;
+
+  void _publishStations(
+    List<NiedStation> stations, {
+    bool catalogueOnly = false,
+  }) {
+    _stationController.add((
+      stations: List<NiedStation>.unmodifiable(stations),
+      // Empty updates keep their ordinary reset semantics.
+      catalogueOnly: catalogueOnly && stations.isNotEmpty,
+    ));
+  }
+
   Stream<bool> get statusStream => _statusController.stream;
   final ValueNotifier<DateTime?> dataFrameTime = ValueNotifier(null);
 
   void Function(bool connected)? onStatusChanged;
+  Future<DateTime> Function()? hostClock;
 
   List<NiedStation>? _stations;
   String? _siteConfigId;
@@ -134,7 +161,7 @@ class NiedYahooService {
           _siteConfigId = siteConfigId;
           _buildStations(items);
           if (publish && _stations != null) {
-            _stationController.add(List.unmodifiable(_stations!));
+            _publishStations(_stations!, catalogueOnly: true);
           }
           unawaited(_tick());
         } else if (items == null) {
@@ -244,7 +271,7 @@ class NiedYahooService {
       dataFrameTime.value = null;
       _lastDelayDecayAt = null;
       _realtimeDelayMs = _defaultRealtimeDelayMs;
-      _stationController.add(const <NiedStation>[]);
+      _publishStations(const <NiedStation>[]);
       await _fetchStationList(forceRebuild: true, generation: generation);
       if (!_isCurrentRun(generation)) return;
       if (_stations != null && _stations!.isNotEmpty) {
@@ -291,7 +318,10 @@ class NiedYahooService {
 
       _tickCount++;
       _decayRealtimeDelayIfNeeded();
-      final jstNow = NtpService().now
+      final clock = hostClock;
+      final nowUtc = clock == null ? NtpService().now : await clock();
+      if (!_isCurrentRun(generation)) return;
+      final jstNow = nowUtc
           .toUtc()
           .add(const Duration(hours: 9))
           .subtract(Duration(milliseconds: _realtimeDelayMs));
@@ -387,7 +417,7 @@ class NiedYahooService {
 
         _logZeroOrAboveStations(dataTime ?? timeKey);
 
-        _stationController.add(List.unmodifiable(_stations!));
+        _publishStations(_stations!);
         _statusController.add(true);
         onStatusChanged?.call(true);
       } catch (e) {
@@ -474,7 +504,7 @@ class NiedYahooService {
       }
 
       _logZeroOrAboveStations(timeKey);
-      _stationController.add(List.unmodifiable(_stations!));
+      _publishStations(_stations!);
       _statusController.add(true);
       onStatusChanged?.call(true);
       await _waitForReplaySourceBridgeBackpressure();

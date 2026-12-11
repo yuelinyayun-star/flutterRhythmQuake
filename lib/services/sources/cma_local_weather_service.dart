@@ -1,3 +1,4 @@
+import 'hosted_aux_parse.dart';
 import 'source_http_client.dart';
 import 'dart:async';
 import 'api_json_decoder.dart';
@@ -515,30 +516,18 @@ class CmaLocalWeatherService {
       await Future.wait(
         batch.map((id) async {
           try {
-            final response = await (_sharedWorkerClient ?? createSourceHttpClient())
-                .get(
-                  sourceUri(Uri.parse('$_observationBaseUrl$id')),
-                  headers: _requestHeaders,
-                )
-                .timeout(const Duration(seconds: 8));
+            final response =
+                await (_sharedWorkerClient ?? createSourceHttpClient())
+                    .get(
+                      sourceUri(Uri.parse('$_observationBaseUrl$id')),
+                      headers: _requestHeaders,
+                    )
+                    .timeout(const Duration(seconds: 8));
             if (response.statusCode == 200) {
-              final decoded = decodeApiJsonBytes(response.bodyBytes);
-              if (decoded is Map) {
-                final fallbackStation = CmaWeatherStation(
-                  id: id,
-                  name: '',
-                  latitude: 0,
-                  longitude: 0,
-                );
-                final observation = cmaObservationFromJson(
-                  Map<String, dynamic>.from(decoded),
-                  fallbackStation,
-                );
-                if (observation != null) {
-                  _batchBuffer[id] = observation;
-                  _scheduleBatchFlush();
-                }
-              }
+              final fallbackStation=CmaWeatherStation(id:id,name:'',latitude:0,longitude:0);
+              final observation=await HostedAuxParse.run('cmaObservation',(response.bodyBytes,fallbackStation,false),_observation);
+              if(observation!=null){ _batchBuffer[id]=observation; _scheduleBatchFlush(); }
+
             }
           } catch (_) {
             // 后台预加载忽略网络偶发抖动
@@ -607,25 +596,24 @@ class CmaLocalWeatherService {
           )
           .timeout(const Duration(seconds: 20));
       if (response.statusCode == 200) {
-        final decoded = decodeApiJsonBytes(response.bodyBytes);
-        if (decoded is Map && _cmaInt(decoded['code']) == 0) {
-          final data = decoded['data'];
-          if (data is Map && data['city'] is List) {
-            final list = cmaStationSummariesFromRows(data['city'] as List);
-            if (list.isNotEmpty) {
-              stationDirectoryNotifier.value = list;
-              _lastDirectoryFetchTime = DateTime.now();
-              debugPrint(
-                '[CMAWeather] loaded ${list.length} station summaries for map/sidebar',
-              );
-              // 自动在后台启动全国降雨站的高精度预加载，用户操作前已就绪
-              final rainStationIds = list
-                  .where((s) => s.isRaining)
-                  .take(40)
-                  .map((s) => s.id);
-              preloadStations(rainStationIds);
-            }
-          }
+        final parsed = await HostedAuxParse.run('cmaDirectory', (
+          response.bodyBytes,
+          null as double?,
+          null as double?,
+        ), _directory);
+        final list = parsed.$1;
+        if (list.isNotEmpty) {
+          stationDirectoryNotifier.value = list;
+          _lastDirectoryFetchTime = DateTime.now();
+          debugPrint(
+            '[CMAWeather] loaded ${list.length} station summaries for map/sidebar',
+          );
+          // 自动在后台启动全国降雨站的高精度预加载，用户操作前已就绪
+          final rainStationIds = list
+              .where((s) => s.isRaining)
+              .take(40)
+              .map((s) => s.id);
+          preloadStations(rainStationIds);
         }
       }
     } catch (error) {
@@ -765,12 +753,7 @@ class CmaLocalWeatherService {
       if (response.statusCode != 200) {
         throw StateError('HTTP ${response.statusCode}');
       }
-      final decoded = decodeApiJsonBytes(response.bodyBytes);
-      if (decoded is! Map) throw const FormatException('response is not map');
-      final observation = cmaObservationFromJson(
-        Map<String, dynamic>.from(decoded),
-        station,
-      );
+      final observation=await HostedAuxParse.run('cmaObservation',(response.bodyBytes,station,true),_observation);
       if (observation == null) {
         throw const FormatException('invalid observation payload');
       }
@@ -834,6 +817,44 @@ class CmaLocalWeatherService {
     }
   }
 
+  static CmaLocalWeatherObservation? _observation((List<int>,CmaWeatherStation,bool) input){
+    final decoded=decodeApiJsonBytes(input.$1);
+    if(decoded is! Map){if(input.$3)throw const FormatException('response is not map');return null;}
+    return cmaObservationFromJson(Map<String,dynamic>.from(decoded),input.$2);
+  }
+
+  @visibleForTesting
+  static Future<(List<CmaStationSummary>, CmaWeatherStation?)>
+  parseOriginalDirectoryForTest(List<int> bytes, double lat, double lng) =>
+      HostedAuxParse.run('cmaNearestDirectory', (
+        bytes,
+        lat as double?,
+        lng as double?,
+      ), _directory);
+
+  static (List<CmaStationSummary>, CmaWeatherStation?) _directory(
+    (List<int>, double?, double?) input,
+  ) {
+    final decoded = decodeApiJsonBytes(input.$1);
+    final data = decoded is Map && _cmaInt(decoded['code']) == 0
+        ? decoded['data']
+        : null;
+    if (data is! Map || data['city'] is! List)
+      return (<CmaStationSummary>[], null);
+    final rows = data['city'] as List;
+    final list = cmaStationSummariesFromRows(rows);
+    return (
+      list,
+      input.$2 == null || input.$3 == null
+          ? null
+          : cmaNearestStationFromRows(
+              rows,
+              latitude: input.$2!,
+              longitude: input.$3!,
+            ),
+    );
+  }
+
   Future<CmaWeatherStation?> _fetchNearestStation(
     double latitude,
     double longitude,
@@ -848,21 +869,17 @@ class CmaLocalWeatherService {
       if (response.statusCode != 200) {
         throw StateError('HTTP ${response.statusCode}');
       }
-      final decoded = decodeApiJsonBytes(response.bodyBytes);
-      if (decoded is! Map || _cmaInt(decoded['code']) != 0) return null;
-      final data = decoded['data'];
-      if (data is! Map || data['city'] is! List) return null;
-      final cityList = data['city'] as List;
-      final summaries = cmaStationSummariesFromRows(cityList);
+      final parsed = await HostedAuxParse.run('cmaNearestDirectory', (
+        response.bodyBytes,
+        latitude as double?,
+        longitude as double?,
+      ), _directory);
+      final summaries = parsed.$1;
       if (summaries.isNotEmpty) {
         stationDirectoryNotifier.value = summaries;
         _lastDirectoryFetchTime = DateTime.now();
       }
-      final station = cmaNearestStationFromRows(
-        cityList,
-        latitude: latitude,
-        longitude: longitude,
-      );
+      final station = parsed.$2;
       if (station != null) {
         debugPrint(
           '[CMAWeather] nearest station: ${station.name}(${station.id})',

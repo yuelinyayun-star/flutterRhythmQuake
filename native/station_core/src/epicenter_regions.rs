@@ -68,7 +68,7 @@ fn grid() -> &'static ChinaGrid {
     GRID.get_or_init(ChinaGrid::new)
 }
 
-fn admin() -> &'static Regions {
+pub(crate) fn admin() -> &'static Regions {
     static ADMIN: OnceLock<Regions> = OnceLock::new();
     ADMIN.get_or_init(|| Regions::new(ADMIN_DATA))
 }

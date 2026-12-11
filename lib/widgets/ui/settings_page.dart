@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:ui';
 import 'dart:ui' as ui;
@@ -18,21 +17,16 @@ import '../../core/background_station_connection.dart';
 import '../../providers/page_background_provider.dart';
 import '../../models/notification_event_settings.dart';
 import '../../services/location_service.dart';
-import '../../services/wauth_browser_stub.dart'
-    if (dart.library.html) '../../services/wauth_browser_web.dart';
 import '../../services/background_service.dart';
 import '../../services/tts_service.dart';
-import '../../services/sources/fan_service.dart';
-import '../../services/sources/fssn_service.dart';
 import '../../services/sources/whews_service.dart';
 import '../../services/sources/jian_service.dart';
-import '../../services/whews_authorization_policy.dart';
 import '../../services/sources/sasmex_service.dart';
 import '../../services/sources/kma_pews_eew_service.dart';
+import '../../services/sources/rhythm_jma_service.dart';
 import 'jian_auth_settings.dart';
 import 'settings_controls.dart';
 import 'eew_history_settings.dart';
-import 'wauth_token_field.dart';
 import '../../services/sources/nowquake_cenc_intensity_service.dart';
 import '../../services/sources/fdsn_motion_service.dart';
 import '../../services/sources/fdsn_source_catalog.dart';
@@ -41,8 +35,6 @@ import '../../core/fdsn_intensity.dart';
 import '../../services/sources/nied_monitor.dart';
 import '../../services/sources/source_manager.dart';
 import '../../services/sources/eqlist/eqlist_manager.dart';
-import '../../services/wauth_service.dart';
-import '../../services/wauth_credential_store.dart';
 import '../map/map_config.dart';
 import '../map/quake_map_view.dart';
 import '../../models/quake_message.dart';
@@ -53,6 +45,7 @@ import 'manual_location_dialog.dart';
 import 'system_voice_prompt.dart';
 import 'obs_automation_presets_page.dart';
 import 'external_subtitle_host.dart';
+import 'mobile_eew_card_host.dart';
 import 'ui_runtime_flags.dart';
 import 'ui_scale.dart';
 import 'unified_carousel_settings.dart';
@@ -83,22 +76,11 @@ class _SettingsPageState extends State<SettingsPage>
 
   _SettingsCategory _selectedCategory = _SettingsCategory.api;
   String _settingsQuery = '';
-  bool _fanEnabled = true;
-  bool _fssnEnabled = true;
   bool _whewsEnabled = false;
   bool _jianEnabled = false;
   bool _whewsNiedEnabled = false;
   bool _whewsSnetEnabled = false;
   bool _whewsKmaEnabled = false;
-  final WAuthService _wauthService = WAuthService();
-  String _wauthApiToken = '';
-  final _wauthTokenController = TextEditingController();
-  Map<String, dynamic>? _wauthUserInfo;
-  bool _wauthBusy = false;
-  bool _wauthBrowserOpened = false;
-  bool _wauthSaving = false;
-  bool _hasWAuthApiToken = false;
-  String? _wauthError;
   bool _nowQuakeCencIrEnabled = true;
   bool _cencCmtEnabled = true;
   bool _usgsCmtEnabled = true;
@@ -116,20 +98,16 @@ class _SettingsPageState extends State<SettingsPage>
   bool _niedLpgmEnabled = true;
   bool _snetEnabled = true;
   bool _fdsnSeedLinkEnabled = false;
-  int _fanServerIndex = 0;
   int _jianServerIndex = 0;
   int _whewsServerIndex = 0;
-  String _tileKey = 'petalLight';
-  bool _overlayCloud = false;
+  String _tileKey = MapConfig.vectorBasemapKey;
   bool _overlayWind = false;
-  bool _overlayRain = false;
   bool _overlayRadarChina = false;
   bool _overlayPrecipitationChina = false;
   bool _overlayJmaRadar = false;
   bool _overlayJmaSatelliteCloud = false;
   bool _overlayNsmcSatelliteCloud = false;
   bool _overlaySatelliteCloud = false;
-  bool _overlayCnContour = false;
   bool _overlayCnFault = false;
   bool _overlayJpFault = false;
   bool _overlayJmaVolcano = false;
@@ -179,18 +157,14 @@ class _SettingsPageState extends State<SettingsPage>
       TextEditingController();
   final TextEditingController _infoActionWhitelistController =
       TextEditingController();
-  final TextEditingController _fanApiKeyController = TextEditingController();
   final TextEditingController _gptSovitsUrlController = TextEditingController();
   final TextEditingController _gptSovitsRefAudioController =
       TextEditingController();
   final TextEditingController _gptSovitsPromptTextController =
       TextEditingController();
 
-  static const String _fanServerKey = 'fan_default_server_index';
   static const String _tileKeyKey = 'tile_key';
-  static const String _overlayCloudKey = 'map_overlay_cloudLayer';
   static const String _overlayWindKey = 'map_overlay_windLayer';
-  static const String _overlayRainKey = 'map_overlay_rainLayer';
   static const String _overlayRadarChinaKey = 'map_overlay_radarChinaLayer';
   static const String _overlayPrecipitationChinaKey =
       'map_overlay_precipitationChinaLayer';
@@ -201,7 +175,6 @@ class _SettingsPageState extends State<SettingsPage>
       'map_overlay_nsmcSatelliteCloudLayer';
   static const String _overlaySatelliteCloudKey =
       'map_overlay_satelliteCloudLayer';
-  static const String _overlayCnContourKey = 'map_overlay_cnContour';
   static const String _overlayCnFaultKey = 'map_overlay_cnFault';
   static const String _overlayJpFaultKey = 'map_overlay_jpFault';
   static const String _overlayJmaVolcanoKey = 'map_overlay_volcanoLayer';
@@ -229,7 +202,6 @@ class _SettingsPageState extends State<SettingsPage>
   static const String _weatherLocalLevelKey = 'weather_alarm_local_level';
   static const String _mapViewLatKey = 'map_view_lat';
   static const String _mapViewLngKey = 'map_view_lng';
-  static const String _fanEnabledKey = QuakeMapView.fanEnabledPreferenceKey;
   static const String _whewsEnabledKey = 'api_source_whews_enabled';
   static const String _whewsNiedEnabledKey =
       QuakeMapView.whewsNiedEnabledPreferenceKey;
@@ -302,14 +274,12 @@ class _SettingsPageState extends State<SettingsPage>
       accent: Color(0xFF62C6FF),
       keywords: [
         'api',
-        'fan',
         'wolfx',
         'whews',
         'jian',
         'rhythm',
         'sasmex',
         'p2pquake',
-        'fssn',
         'nowquake',
         'cmt',
         'cenc',
@@ -331,7 +301,6 @@ class _SettingsPageState extends State<SettingsPage>
         '开关',
         '鉴权',
         'token',
-        'wauth',
         '账号',
         '授权',
         '服务器',
@@ -368,7 +337,6 @@ class _SettingsPageState extends State<SettingsPage>
         '风场',
         '降水',
         '雷达',
-        '等高线',
         '断层',
         '中国断层',
         '日本断层',
@@ -384,6 +352,9 @@ class _SettingsPageState extends State<SettingsPage>
         '通知',
         '推送',
         '提醒',
+        '字幕',
+        '应用外显示',
+        '浮窗',
       ],
     ),
     _SettingsCategoryInfo(
@@ -402,7 +373,6 @@ class _SettingsPageState extends State<SettingsPage>
         '降水',
         '雷达',
         'jma',
-        '等高线',
         '台风',
         '当地',
         '省级',
@@ -520,22 +490,8 @@ class _SettingsPageState extends State<SettingsPage>
     final tts = TtsService();
     await tts.init();
     final ttsVoices = await tts.loadVoices();
-    WAuthCredentials credentials;
-    try {
-      credentials = await _wauthService.credentialStore.readAndMigrate(
-        preferences: prefs,
-      );
-    } catch (_) {
-      credentials = const WAuthCredentials();
-    }
-    Map<String, dynamic>? cachedWAuthUserInfo;
-    if (credentials.hasApiToken) {
-      cachedWAuthUserInfo = _readCachedWAuthUserInfo(prefs);
-    }
     if (!mounted) return;
     setState(() {
-      _fanEnabled = prefs.getBool(_fanEnabledKey) ?? true;
-      _fssnEnabled = prefs.getBool(FssnService.enabledPreferenceKey) ?? true;
       _whewsEnabled = prefs.getBool(_whewsEnabledKey) ?? false;
       _jianEnabled = prefs.getBool(JianService.enabledPreferenceKey) ?? false;
       _jianServerIndex =
@@ -573,18 +529,10 @@ class _SettingsPageState extends State<SettingsPage>
       _snetEnabled = prefs.getBool(_snetEnabledKey) ?? true;
       _fdsnSeedLinkEnabled =
           !kIsWeb && (prefs.getBool(_fdsnSeedLinkEnabledKey) ?? false);
-      _fanApiKeyController.text =
-          prefs.getString(FanService.apiKeyPreferenceKey) ?? '';
-      _wauthApiToken = credentials.apiToken;
-      _wauthTokenController.text = credentials.apiToken;
-      _wauthUserInfo = cachedWAuthUserInfo;
-      _hasWAuthApiToken = credentials.hasApiToken;
       _tileKey = MapConfig.normalizeBaseTileKey(
-        prefs.getString(_tileKeyKey) ?? 'petalLight',
+        prefs.getString(_tileKeyKey) ?? MapConfig.vectorBasemapKey,
       );
-      _overlayCloud = prefs.getBool(_overlayCloudKey) ?? false;
       _overlayWind = prefs.getBool(_overlayWindKey) ?? false;
-      _overlayRain = prefs.getBool(_overlayRainKey) ?? false;
       _overlayRadarChina = prefs.getBool(_overlayRadarChinaKey) ?? false;
       _overlayPrecipitationChina =
           prefs.getBool(_overlayPrecipitationChinaKey) ?? false;
@@ -595,7 +543,6 @@ class _SettingsPageState extends State<SettingsPage>
           prefs.getBool(_overlayNsmcSatelliteCloudKey) ?? false;
       _overlaySatelliteCloud =
           prefs.getBool(_overlaySatelliteCloudKey) ?? false;
-      _overlayCnContour = prefs.getBool(_overlayCnContourKey) ?? false;
       _overlayCnFault = prefs.getBool(_overlayCnFaultKey) ?? false;
       _overlayJpFault = prefs.getBool(_overlayJpFaultKey) ?? false;
       _overlayJmaVolcano = prefs.getBool(_overlayJmaVolcanoKey) ?? false;
@@ -621,7 +568,6 @@ class _SettingsPageState extends State<SettingsPage>
       final savedKmaDataSource = prefs.getString(_kmaDataSourceKey);
       _kmaDataSource = switch (savedKmaDataSource) {
         'pews_local' => 'pews_local',
-        'fan' => 'fan',
         'whews' => 'whews',
         'jian' => 'jian',
         _ => 'pews',
@@ -701,26 +647,11 @@ class _SettingsPageState extends State<SettingsPage>
     QuakeMapView.kmaIntensityHoldNotifier.value = _kmaIntensityHoldFrames;
     QuakeMapView.snetEnabledNotifier.value = _snetEnabled;
     QuakeMapView.fdsnSeedLinkEnabledNotifier.value = _fdsnSeedLinkEnabled;
-    QuakeMapView.whewsApiTokenNotifier.value = credentials.apiToken;
-    QuakeMapView.whewsNiedEnabledNotifier.value =
-        credentials.hasApiToken && _whewsNiedEnabled;
-    QuakeMapView.whewsSnetEnabledNotifier.value =
-        credentials.hasApiToken && _whewsSnetEnabled;
-    QuakeMapView.whewsKmaEnabledNotifier.value =
-        credentials.hasApiToken && _whewsKmaEnabled;
+    QuakeMapView.whewsNiedEnabledNotifier.value = _whewsNiedEnabled;
+    QuakeMapView.whewsSnetEnabledNotifier.value = _whewsSnetEnabled;
+    QuakeMapView.whewsKmaEnabledNotifier.value = _whewsKmaEnabled;
     QuakeMapView.fdsnStationLimitNotifier.value = _fdsnStationLimit;
-    SourceManager().setSourceEnabled('FAN', _fanEnabled);
-    SourceManager().getSource<FanService>()?.setFssnDeliveryEnabled(
-      !_fssnEnabled,
-    );
-    SourceManager().setSourceEnabled(FssnService.sourceName, _fssnEnabled);
-    SourceManager().getSource<WhewsService>()?.setApiToken(
-      credentials.apiToken,
-    );
-    SourceManager().setSourceEnabled(
-      'WHEWS',
-      credentials.hasApiToken && _whewsEnabled,
-    );
+    SourceManager().setSourceEnabled('WHEWS', _whewsEnabled);
     SourceManager().setSourceEnabled('NowQuake', _nowQuakeCencIrEnabled);
     SourceManager().setSourceEnabled(JianService.sourceName, _jianEnabled);
     if (!_cencCmtEnabled) EqlistManager().cencCmt.stop();
@@ -748,9 +679,7 @@ class _SettingsPageState extends State<SettingsPage>
     _syncNiedReplayConfig();
     final mapState = context.read<MapStateProvider>();
     mapState.setTileKey(_tileKey);
-    mapState.setOverlayEnabled('cloudLayer', _overlayCloud);
     mapState.setOverlayEnabled('windLayer', _overlayWind);
-    mapState.setOverlayEnabled('rainLayer', _overlayRain);
     mapState.setOverlayEnabled('radarChinaLayer', _overlayRadarChina);
     mapState.setOverlayEnabled(
       'precipitationChinaLayer',
@@ -766,7 +695,6 @@ class _SettingsPageState extends State<SettingsPage>
       _overlayNsmcSatelliteCloud,
     );
     mapState.setOverlayEnabled('satelliteCloudLayer', _overlaySatelliteCloud);
-    mapState.setOverlayEnabled('cnContour', _overlayCnContour);
     mapState.setOverlayEnabled('cnFault', _overlayCnFault);
     mapState.setOverlayEnabled('jpFault', _overlayJpFault);
     mapState.setOverlayEnabled('volcanoLayer', _overlayJmaVolcano);
@@ -796,12 +724,9 @@ class _SettingsPageState extends State<SettingsPage>
     WidgetsBinding.instance.removeObserver(this);
     _niedReplayStartController.dispose();
     _settingsSearchController.dispose();
-    _fanApiKeyController.dispose();
-    _wauthTokenController.dispose();
     _gptSovitsUrlController.dispose();
     _gptSovitsRefAudioController.dispose();
     _gptSovitsPromptTextController.dispose();
-    _wauthService.close();
     super.dispose();
   }
 
@@ -883,6 +808,7 @@ class _SettingsPageState extends State<SettingsPage>
       // 先让 Android 前台服务实际启动；启动失败时保留主 isolate 连接，避免出现数据空档。
       await settings.setEnabled(true);
       await BackgroundService().startForegroundService();
+      await BackgroundService().setExcludeFromRecents(settings.hideFromRecents);
       if (BackgroundService().isAndroidConnectionHostedByForegroundService) {
         SourceManager().stopAll();
         EqlistManager().stopOfficialServices();
@@ -896,6 +822,7 @@ class _SettingsPageState extends State<SettingsPage>
         await settings.setAutoStartOnBoot(false);
         await BackgroundService().setAutoStartOnBoot(false);
       }
+      await BackgroundService().setExcludeFromRecents(false);
       // 关闭前台连接后恢复桌面/前台的主 isolate 连接路径。
       SourceManager().startAll();
       EqlistManager().startOfficialServices();
@@ -907,184 +834,6 @@ class _SettingsPageState extends State<SettingsPage>
         hinetAquaCmtEnabled: _hinetAquaCmtEnabled,
       );
     }
-  }
-
-  Future<void> _saveFanServer(int index) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setInt(_fanServerKey, index);
-  }
-
-  Future<void> _saveFanApiKey() async {
-    final apiKey = _fanApiKeyController.text.trim();
-    final prefs = await SharedPreferences.getInstance();
-    if (apiKey.isEmpty) {
-      await prefs.remove(FanService.apiKeyPreferenceKey);
-    } else {
-      await prefs.setString(FanService.apiKeyPreferenceKey, apiKey);
-    }
-    SourceManager().getSource<FanService>()?.setApiKey(apiKey);
-    if (!mounted) return;
-    setState(() => _fanApiKeyController.text = apiKey);
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          apiKey.isEmpty ? 'FAN Studio API Key 已清除' : 'FAN Studio API Key 已保存',
-        ),
-      ),
-    );
-  }
-
-  String _wauthUserLabel(Map<String, dynamic> userInfo) {
-    for (final key in const [
-      'name',
-      'preferred_username',
-      'username',
-      'email',
-      'sub',
-    ]) {
-      final value = userInfo[key]?.toString().trim();
-      if (value != null && value.isNotEmpty) return value;
-    }
-    return '已授权用户';
-  }
-
-  Map<String, dynamic>? _readCachedWAuthUserInfo(SharedPreferences prefs) {
-    final raw = prefs.getString(WAuthService.userInfoPreferenceKey);
-    if (raw == null || raw.trim().isEmpty) return null;
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is Map<String, dynamic>) return decoded;
-      if (decoded is Map) return Map<String, dynamic>.from(decoded);
-    } catch (_) {}
-    return null;
-  }
-
-  String _wauthErrorText(Object error) {
-    if (error is WAuthApiException) {
-      if (error.statusCode == 408) return '连接 WAuth 服务超时，请检查网络后重试。';
-      if (error.statusCode == 0) return '无法连接 WAuth 服务，请检查网络后重试。';
-      return error.message;
-    }
-    if (error is FormatException) return error.message;
-    return '授权失败，请稍后重试。';
-  }
-
-  void _showWAuthMessage(String message) {
-    if (!mounted) return;
-    final messenger = ScaffoldMessenger.of(context);
-    messenger.hideCurrentSnackBar();
-    messenger.showSnackBar(SnackBar(content: Text(message)));
-  }
-
-  Future<void> _removeSavedWAuthLogin() async {
-    final prefs = await SharedPreferences.getInstance();
-    await _wauthService.credentialStore.clear(preferences: prefs);
-    await prefs.remove(WAuthService.legacySessionTokenPreferenceKey);
-    await prefs.remove(WAuthService.userInfoPreferenceKey);
-  }
-
-  Future<void> _saveWAuthApiToken() async {
-    if (_wauthBusy || _wauthSaving) return;
-    final token = _wauthTokenController.text.trim();
-    if (token.isEmpty) {
-      await _clearWAuthAuthorization();
-      return;
-    }
-    setState(() => _wauthSaving = true);
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      final changed = token != _wauthApiToken;
-      await _wauthService.credentialStore.writeApiToken(
-        apiToken: token,
-        preferences: prefs,
-      );
-      if (changed) {
-        await prefs.remove(WAuthService.userInfoPreferenceKey);
-        await prefs.remove(WAuthService.legacySessionTokenPreferenceKey);
-      }
-      await _enableWhewsSources(apiToken: token, preferences: prefs);
-      if (!mounted) return;
-      setState(() {
-        _wauthApiToken = token;
-        _wauthTokenController.text = token;
-        _hasWAuthApiToken = true;
-        if (changed) _wauthUserInfo = null;
-        _wauthError = null;
-      });
-      _showWAuthMessage('WAuth API Token 已保存。');
-    } catch (_) {
-      if (!mounted) return;
-      setState(() => _wauthError = '无法保存 WAuth API Token，请重试。');
-    } finally {
-      if (mounted) setState(() => _wauthSaving = false);
-    }
-  }
-
-  Future<void> _enableWhewsSources({
-    required String apiToken,
-    required SharedPreferences preferences,
-  }) async {
-    // This method is called only by an explicit Save or successful OAuth login.
-    await WhewsAuthorizationPolicy().resumeToken(apiToken);
-    final sameToken = QuakeMapView.whewsApiTokenNotifier.value == apiToken;
-    QuakeMapView.whewsApiTokenNotifier.value = apiToken;
-    SourceManager().getSource<WhewsService>()?.setApiToken(
-      apiToken,
-      retryRejected: sameToken,
-    );
-    SourceManager().setSourceEnabled(
-      'WHEWS',
-      preferences.getBool(_whewsEnabledKey) ?? _whewsEnabled,
-    );
-    // Secure-storage changes are not part of the preference diff.
-    _requestForegroundConnectionReload(force: true);
-    QuakeMapView.whewsNiedEnabledNotifier.value =
-        preferences.getBool(_whewsNiedEnabledKey) ?? _whewsNiedEnabled;
-    QuakeMapView.whewsSnetEnabledNotifier.value =
-        preferences.getBool(_whewsSnetEnabledKey) ?? _whewsSnetEnabled;
-    QuakeMapView.whewsKmaEnabledNotifier.value =
-        preferences.getBool(_whewsKmaEnabledKey) ?? _whewsKmaEnabled;
-    if (sameToken) QuakeMapView.whewsAuthorizationSavedNotifier.value++;
-  }
-
-  Future<void> _disableWhewsSources() async {
-    final prefs = await SharedPreferences.getInstance();
-    final fallbackNied = _niedDataSource == 'whews';
-    const niedFallback = 'lmoni';
-    final fallbackSnet = _snetDataSource == 'whews';
-    final fallbackKma = _kmaDataSource == 'whews';
-    if (fallbackNied) await prefs.setString(_niedDataSourceKey, niedFallback);
-    if (fallbackSnet) await prefs.setString(_snetDataSourceKey, 'msil');
-    if (fallbackKma) await prefs.setString(_kmaDataSourceKey, 'pews');
-    await prefs.setBool(_whewsEnabledKey, false);
-    await prefs.setBool(WhewsService.apiAuthorizedPreferenceKey, false);
-    await prefs.setBool(_whewsNiedEnabledKey, false);
-    await prefs.setBool(_whewsSnetEnabledKey, false);
-    await prefs.setBool(_whewsKmaEnabledKey, false);
-    SourceManager().setSourceEnabled('WHEWS', false);
-    _requestForegroundConnectionReload();
-    if (fallbackNied) QuakeMapView.niedSourceNotifier.value = niedFallback;
-    if (fallbackSnet) QuakeMapView.snetSourceNotifier.value = 'msil';
-    if (fallbackKma) QuakeMapView.kmaSourceNotifier.value = 'pews';
-    QuakeMapView.whewsNiedEnabledNotifier.value = false;
-    QuakeMapView.whewsSnetEnabledNotifier.value = false;
-    QuakeMapView.whewsKmaEnabledNotifier.value = false;
-    if (!mounted) return;
-    setState(() {
-      _whewsEnabled = false;
-      _whewsNiedEnabled = false;
-      _whewsSnetEnabled = false;
-      _whewsKmaEnabled = false;
-      if (fallbackNied) _niedDataSource = niedFallback;
-      if (fallbackSnet) _snetDataSource = 'msil';
-      if (fallbackKma) _kmaDataSource = 'pews';
-    });
-  }
-
-  bool _canEnableWhews() {
-    if (_hasWAuthApiToken) return true;
-    _showWAuthMessage('WHEWS API 需要先登录获取或填写 API Token。');
-    return false;
   }
 
   Future<void> _setNiedDataSource(String source) async {
@@ -1106,114 +855,6 @@ class _SettingsPageState extends State<SettingsPage>
     await _saveSnetDataSource(source);
     if (!mounted || _snetDataSource != source) return;
     QuakeMapView.snetSourceNotifier.value = source;
-  }
-
-  Future<void> _startWAuthAuthorization() async {
-    if (_wauthBusy || _wauthSaving) return;
-    // This must happen synchronously in the button handler on Web.
-    final loginWindow = kIsWeb ? WAuthBrowserWindow.openPending() : null;
-    var browserOpened = false;
-    setState(() {
-      _wauthBusy = true;
-      _wauthBrowserOpened = false;
-      _wauthError = null;
-    });
-    _showWAuthMessage('正在打开 WAuth 登录页面…');
-    try {
-      final session = await _wauthService.createGatewaySession();
-      if (kIsWeb) {
-        if (loginWindow == null) {
-          throw const WAuthApiException(
-            statusCode: 0,
-            message: '浏览器阻止了登录窗口，请允许此站点打开弹出窗口。',
-          );
-        }
-        loginWindow.navigate(session.authorizationUri);
-      } else {
-        final launched = await launchUrl(
-          session.authorizationUri,
-          mode: LaunchMode.externalApplication,
-        );
-        if (!launched) {
-          throw const WAuthApiException(statusCode: 0, message: '无法打开系统浏览器。');
-        }
-      }
-      browserOpened = true;
-      if (!mounted) return;
-      setState(() => _wauthBrowserOpened = true);
-      _showWAuthMessage('请在浏览器中完成 WAuth 登录。');
-      final result = await _wauthService.waitForGatewayResult(
-        state: session.state,
-        timeout: Duration(seconds: session.expiresIn ?? 600),
-      );
-      final prefs = await SharedPreferences.getInstance();
-      final apiToken = result.token.apiToken;
-      if (apiToken == null || apiToken.isEmpty) {
-        throw const WAuthApiException(
-          statusCode: 401,
-          message: '未取得 WAuth API Token。请重新登录并在授权页确认有效期与备注，现有 Token 不会被覆盖。',
-        );
-      }
-      await _wauthService.credentialStore.write(
-        accessToken: result.token.accessToken,
-        apiToken: apiToken,
-        preferences: prefs,
-      );
-      await prefs.remove(WAuthService.legacySessionTokenPreferenceKey);
-      await prefs.setString(
-        WAuthService.userInfoPreferenceKey,
-        jsonEncode(result.userInfo),
-      );
-      await _enableWhewsSources(apiToken: apiToken, preferences: prefs);
-      if (!mounted) return;
-      setState(() {
-        _wauthApiToken = apiToken;
-        _wauthTokenController.text = apiToken;
-        _hasWAuthApiToken = true;
-        _wauthUserInfo = result.userInfo;
-        _wauthError = null;
-      });
-      _showWAuthMessage('WAuth 授权成功。');
-      loginWindow?.close();
-    } catch (error) {
-      if (!browserOpened) loginWindow?.close();
-      if (!mounted) return;
-      final message = _wauthErrorText(error);
-      setState(() => _wauthError = message);
-      _showWAuthMessage(message);
-    } finally {
-      if (mounted) {
-        setState(() {
-          _wauthBusy = false;
-          _wauthBrowserOpened = false;
-        });
-      }
-    }
-  }
-
-  Future<void> _clearWAuthAuthorization() async {
-    if (_wauthBusy || _wauthSaving) return;
-    setState(() => _wauthSaving = true);
-    try {
-      await _removeSavedWAuthLogin();
-      QuakeMapView.whewsApiTokenNotifier.value = '';
-      SourceManager().getSource<WhewsService>()?.setApiToken('');
-      await _disableWhewsSources();
-      if (!mounted) return;
-      setState(() {
-        _wauthApiToken = '';
-        _wauthTokenController.clear();
-        _wauthUserInfo = null;
-        _hasWAuthApiToken = false;
-        _wauthError = null;
-      });
-    } catch (_) {
-      if (mounted) {
-        setState(() => _wauthError = '无法清除 WAuth API Token，请重试。');
-      }
-    } finally {
-      if (mounted) setState(() => _wauthSaving = false);
-    }
   }
 
   Future<void> _saveTileKey(String key) async {
@@ -1580,9 +1221,7 @@ class _SettingsPageState extends State<SettingsPage>
 
   void _readLiveWeatherSettings() {
     final map = context.read<MapStateProvider>();
-    _overlayCloud = map.isOverlayEnabled('cloudLayer');
     _overlayWind = map.isOverlayEnabled('windLayer');
-    _overlayRain = map.isOverlayEnabled('rainLayer');
     _overlayRadarChina = map.isOverlayEnabled('radarChinaLayer');
     _overlayPrecipitationChina = map.isOverlayEnabled(
       'precipitationChinaLayer',
@@ -2201,29 +1840,6 @@ class _SettingsPageState extends State<SettingsPage>
             title: '信息情报接收过滤设置',
             children: [_buildMagFilterList()],
           ),
-          if (ExternalSubtitleSettings.supported) ...[
-            const _MinorSectionDivider(),
-            _buildSectionPanel(
-              icon: Icons.subtitles_outlined,
-              title: '应用外显示',
-              children: [
-                Consumer<ExternalSubtitleSettings?>(
-                  builder: (_, settings, _) {
-                    if (settings == null) return const SizedBox.shrink();
-                    return _buildInfoLayerSwitch(
-                      title: '应用外地震字幕',
-                      subtitle: _isAndroidNotificationPlatform
-                          ? '需要允许在其他应用上层显示'
-                          : 'OBS 窗口采集选择「RhythmQuake 地震字幕」，采集方式用 Windows 10（1903 及以上）',
-                      leading: Icons.subtitles_outlined,
-                      value: settings.enabled,
-                      onChanged: (value) => unawaited(settings.setEnabled(value)),
-                    );
-                  },
-                ),
-              ],
-            ),
-          ],
         ];
       case _SettingsCategory.map:
         return [
@@ -2283,6 +1899,10 @@ class _SettingsPageState extends State<SettingsPage>
             title: '轻通知',
             children: [_buildNotificationSettings()],
           ),
+          if (ExternalSubtitleSettings.supported) ...[
+            const _MinorSectionDivider(),
+            _buildExternalSubtitleSettingsPanel(),
+          ],
         ];
       case _SettingsCategory.alert:
         return [
@@ -2485,28 +2105,6 @@ class _SettingsPageState extends State<SettingsPage>
       subtitle: '聚合服务、鉴权与主备服务器',
     ),
     _buildSectionPanel(
-      key: const ValueKey('settings-api-fan'),
-      icon: Icons.hub_outlined,
-      title: 'FAN Studio',
-      children: [
-        _buildApiSwitch(
-          title: '启用 FAN Studio API',
-          value: _fanEnabled,
-          onChanged: (val) {
-            setState(() => _fanEnabled = val);
-            _saveApiSourceEnabled(_fanEnabledKey, val);
-            SourceManager().setSourceEnabled('FAN', val);
-            _requestForegroundConnectionReload();
-          },
-        ),
-        const _SettingsDivider(),
-        _buildFanApiKeySetting(),
-        const _SettingsDivider(),
-        _buildFanServerSelector(),
-      ],
-    ),
-    const _MinorSectionDivider(),
-    _buildSectionPanel(
       key: const ValueKey('settings-api-wolfx'),
       icon: Icons.hub_outlined,
       title: 'Wolfx',
@@ -2543,7 +2141,6 @@ class _SettingsPageState extends State<SettingsPage>
           title: '启用 WHEWS API',
           value: _whewsEnabled,
           onChanged: (val) async {
-            if (val && !_canEnableWhews()) return;
             setState(() => _whewsEnabled = val);
             await _saveApiSourceEnabled(_whewsEnabledKey, val);
             SourceManager().setSourceEnabled('WHEWS', val);
@@ -2552,15 +2149,12 @@ class _SettingsPageState extends State<SettingsPage>
           },
         ),
         const _SettingsDivider(),
-        _buildWAuthSetting(),
-        const _SettingsDivider(),
         _buildAggregateServerSelector(jian: false),
         const _SettingsDivider(),
         _buildApiSwitch(
           title: 'WHEWS NIED 实时测站',
           value: _whewsNiedEnabled,
           onChanged: (val) async {
-            if (val && !_canEnableWhews()) return;
             if (!val && _niedDataSource == 'whews') {
               _setNiedDataSource('lmoni');
             }
@@ -2575,7 +2169,6 @@ class _SettingsPageState extends State<SettingsPage>
           title: 'WHEWS S-Net 实时测站',
           value: _whewsSnetEnabled,
           onChanged: (val) async {
-            if (val && !_canEnableWhews()) return;
             if (!val && _snetDataSource == 'whews') {
               _setSnetDataSource('msil');
             }
@@ -2590,7 +2183,6 @@ class _SettingsPageState extends State<SettingsPage>
           title: 'WHEWS KMA 实时测站',
           value: _whewsKmaEnabled,
           onChanged: (val) async {
-            if (val && !_canEnableWhews()) return;
             if (!val && _kmaDataSource == 'whews') {
               _setKmaDataSource('pews');
             }
@@ -2647,7 +2239,15 @@ class _SettingsPageState extends State<SettingsPage>
             final manager = SourceManager();
             manager.setSourceEnabled(SasmexService.sourceName, val);
             manager.setSourceEnabled(RhythmKmaEewService.sourceName, val);
-            await _saveApiSourceEnabled(SasmexService.enabledPreferenceKey, val);
+            manager.setSourceEnabled(RhythmJmaService.eewSourceName, val);
+            manager.setSourceEnabled(
+              RhythmJmaService.informationSourceName,
+              val,
+            );
+            await _saveApiSourceEnabled(
+              SasmexService.enabledPreferenceKey,
+              val,
+            );
             _requestForegroundConnectionReload();
           },
         ),
@@ -2665,8 +2265,14 @@ class _SettingsPageState extends State<SettingsPage>
             value: _kmaLocalEewEnabled,
             onChanged: (val) {
               setState(() => _kmaLocalEewEnabled = val);
-              _saveApiSourceEnabled(KmaPewsEewService.enabledPreferenceKey, val);
-              SourceManager().setSourceEnabled(KmaPewsEewService.sourceName, val);
+              _saveApiSourceEnabled(
+                KmaPewsEewService.enabledPreferenceKey,
+                val,
+              );
+              SourceManager().setSourceEnabled(
+                KmaPewsEewService.sourceName,
+                val,
+              );
               _requestForegroundConnectionReload();
             },
           ),
@@ -2697,27 +2303,6 @@ class _SettingsPageState extends State<SettingsPage>
       title: '情报扩展 API',
       subtitle: '独立情报与仪器烈度接口',
     ),
-    _buildSectionPanel(
-      key: const ValueKey('settings-api-fssn'),
-      icon: Icons.hub_outlined,
-      title: 'FSSN',
-      children: [
-        _buildApiSwitch(
-          title: 'FSSN 地震情报/震源机制解',
-          value: _fssnEnabled,
-          onChanged: (val) async {
-            setState(() => _fssnEnabled = val);
-            await _saveApiSourceEnabled(FssnService.enabledPreferenceKey, val);
-            SourceManager().getSource<FanService>()?.setFssnDeliveryEnabled(
-              !val,
-            );
-            SourceManager().setSourceEnabled(FssnService.sourceName, val);
-            _requestForegroundConnectionReload();
-          },
-        ),
-      ],
-    ),
-    const _MinorSectionDivider(),
     _buildSectionPanel(
       key: const ValueKey('settings-api-nowquake'),
       icon: Icons.hub_outlined,
@@ -3098,168 +2683,6 @@ class _SettingsPageState extends State<SettingsPage>
     );
   }
 
-  Widget _buildFanServerSelector() {
-    return _buildSettingRow(
-      title: 'FAN Studio 默认服务器',
-      subtitle: '选择 FAN Studio 数据源优先连接的服务器',
-      leading: Icons.dns_outlined,
-      control: _buildDropdown<int>(
-        value: _fanServerIndex,
-        options: List.generate(
-          FanService.serverOptions.length,
-          (i) => _SelectOption(i, FanService.serverOptions[i]),
-        ),
-        onChanged: (val) {
-          if (val == null) return;
-          setState(() => _fanServerIndex = val);
-          _saveFanServer(val);
-          SourceManager().getSource<FanService>()?.setDefaultServerIndex(val);
-        },
-      ),
-    );
-  }
-
-  Widget _buildFanApiKeySetting() {
-    return _buildSettingRow(
-      title: 'FAN Studio API Key',
-      subtitle: '用于 FAN Studio 鉴权；留空时按未认证模式连接',
-      leading: Icons.key_outlined,
-      control: Row(
-        children: [
-          Expanded(
-            child: TextField(
-              controller: _fanApiKeyController,
-              obscureText: true,
-              autocorrect: false,
-              enableSuggestions: false,
-              style: const TextStyle(color: Colors.white, fontSize: 14),
-              onSubmitted: (_) => _saveFanApiKey(),
-              decoration: InputDecoration(
-                hintText: '未设置',
-                hintStyle: const TextStyle(color: Colors.white38),
-                filled: true,
-                fillColor: _fieldColor,
-                isDense: true,
-                contentPadding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 12,
-                ),
-                enabledBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(8),
-                  borderSide: const BorderSide(color: _dividerColor),
-                ),
-                focusedBorder: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(8),
-                  borderSide: const BorderSide(color: _accentColor),
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(width: 6),
-          IconButton(
-            tooltip: '保存 FAN Studio API Key',
-            onPressed: _saveFanApiKey,
-            icon: const Icon(Icons.save_outlined),
-            color: _accentColor,
-            visualDensity: VisualDensity.compact,
-          ),
-        ],
-      ),
-    );
-  }
-
-  String _wauthSettingSubtitle() {
-    if (_wauthBusy) {
-      return _wauthBrowserOpened ? '等待在浏览器中完成 WAuth 登录' : '正在连接 WAuth 登录服务';
-    }
-    final hasSavedLogin = _hasWAuthApiToken;
-    if (hasSavedLogin) {
-      final userInfo = _wauthUserInfo;
-      final loginLabel = userInfo != null
-          ? '已登录：${_wauthUserLabel(userInfo)}'
-          : 'API Token 已保存';
-      if (_wauthError != null && _wauthError!.isNotEmpty) {
-        return '$loginLabel。$_wauthError';
-      }
-      return loginLabel;
-    }
-    return _wauthError ?? '未设置 API Token';
-  }
-
-  Widget _buildWAuthSetting() {
-    final hasSavedLogin = _hasWAuthApiToken;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        _buildSettingRow(
-          title: 'WAuth API Token',
-          subtitle: _wauthSettingSubtitle(),
-          leading: Icons.key_outlined,
-          control: WAuthTokenField(
-            controller: _wauthTokenController,
-            busy: _wauthBusy || _wauthSaving,
-            onSave: _saveWAuthApiToken,
-          ),
-        ),
-        const _SettingsDivider(),
-        _buildSettingRow(
-          title: 'WAuth 账号授权',
-          subtitle: _wauthBusy
-              ? _wauthSettingSubtitle()
-              : '通过浏览器登录获取 API Token',
-          leading: Icons.account_circle_outlined,
-          control: Align(
-            alignment: Alignment.centerRight,
-            child: SizedBox(
-              width: 160,
-              height: 40,
-              child: _buildGlassActionButton(
-                label: _wauthBusy
-                    ? _wauthBrowserOpened
-                          ? '等待登录'
-                          : '正在打开'
-                    : hasSavedLogin
-                    ? '重新登录'
-                    : '登录',
-                icon: _wauthBusy
-                    ? null
-                    : (hasSavedLogin
-                          ? Icons.refresh_outlined
-                          : Icons.login_outlined),
-                busy: _wauthBusy,
-                emphasized: true,
-                onPressed: _wauthBusy || _wauthSaving
-                    ? null
-                    : _startWAuthAuthorization,
-              ),
-            ),
-          ),
-        ),
-        if (hasSavedLogin) ...[
-          const _SettingsDivider(),
-          _buildSettingRow(
-            title: '退出 WAuth 授权',
-            subtitle: '清除已保存的 Token 并断开相关连接',
-            leading: Icons.logout_outlined,
-            control: Align(
-              alignment: Alignment.centerRight,
-              child: SizedBox(
-                width: 160,
-                child: _buildGlassActionButton(
-                  label: '退出授权',
-                  icon: Icons.logout_outlined,
-                  onPressed: _wauthBusy || _wauthSaving
-                      ? null
-                      : _clearWAuthAuthorization,
-                ),
-              ),
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
   Widget _buildTileSelector() {
     return _buildSettingRow(
       title: '地图底图',
@@ -3267,10 +2690,6 @@ class _SettingsPageState extends State<SettingsPage>
           ? null
           : MapConfig.isJianTileKey(_tileKey)
           ? '© Esri / Jian Project'
-          : _tileKey == 'arcgisSatellite' ||
-                _tileKey == 'arcgisTopo' ||
-                _tileKey == 'arcgisHillshade'
-          ? '© Esri'
           : '调整主地图底图样式',
       leading: Icons.layers_outlined,
       control: _buildDropdown<String>(
@@ -3341,16 +2760,6 @@ class _SettingsPageState extends State<SettingsPage>
   Widget _buildMapOverlaySelector({bool weatherOnly = false}) {
     final rows = [
       _buildInfoLayerSwitch(
-        title: '实况云图',
-        value: _overlayCloud,
-        leading: Icons.cloud_outlined,
-        onChanged: (val) {
-          setState(() => _overlayCloud = val);
-          _saveOverlayState(_overlayCloudKey, val);
-          context.read<MapStateProvider>().setOverlayEnabled('cloudLayer', val);
-        },
-      ),
-      _buildInfoLayerSwitch(
         title: 'GFS 风场',
         subtitle: 'NOAA GFS · Open-Meteo / Jian 备用',
         value: _overlayWind,
@@ -3359,16 +2768,6 @@ class _SettingsPageState extends State<SettingsPage>
           setState(() => _overlayWind = val);
           _saveOverlayState(_overlayWindKey, val);
           context.read<MapStateProvider>().setOverlayEnabled('windLayer', val);
-        },
-      ),
-      _buildInfoLayerSwitch(
-        title: '实况降水',
-        value: _overlayRain,
-        leading: Icons.water_drop_outlined,
-        onChanged: (val) {
-          setState(() => _overlayRain = val);
-          _saveOverlayState(_overlayRainKey, val);
-          context.read<MapStateProvider>().setOverlayEnabled('rainLayer', val);
         },
       ),
       _buildInfoLayerSwitch(
@@ -3447,20 +2846,6 @@ class _SettingsPageState extends State<SettingsPage>
           );
         },
       ),
-      if (!weatherOnly)
-        _buildInfoLayerSwitch(
-          title: '中国等高线',
-          value: _overlayCnContour,
-          leading: Icons.terrain_outlined,
-          onChanged: (val) {
-            setState(() => _overlayCnContour = val);
-            _saveOverlayState(_overlayCnContourKey, val);
-            context.read<MapStateProvider>().setOverlayEnabled(
-              'cnContour',
-              val,
-            );
-          },
-        ),
       if (!weatherOnly)
         _buildInfoLayerSwitch(
           title: 'JMA 火山',
@@ -3716,6 +3101,44 @@ class _SettingsPageState extends State<SettingsPage>
     );
   }
 
+  Widget _buildExternalSubtitleSettingsPanel() {
+    return _buildSectionPanel(
+      icon: Icons.subtitles_outlined,
+      title: '应用外显示',
+      children: [
+        Consumer2<ExternalSubtitleSettings?, MobileEewCardSettings?>(
+          builder: (_, settings, cardSettings, _) {
+            if (settings == null) return const SizedBox.shrink();
+            return Column(
+              children: [
+                _buildInfoLayerSwitch(
+                  title: '应用外地震字幕',
+                  subtitle: _isAndroidNotificationPlatform
+                      ? '需要允许在其他应用上层显示'
+                      : 'OBS 窗口采集选择「RhythmQuake 地震字幕」，采集方式用 Windows 10（1903 及以上）',
+                  leading: Icons.subtitles_outlined,
+                  value: settings.enabled,
+                  onChanged: (value) => unawaited(settings.setEnabled(value)),
+                ),
+                if (_isAndroidNotificationPlatform && cardSettings != null) ...[
+                  const _SettingsDivider(),
+                  _buildInfoLayerSwitch(
+                    title: '应用外地震预警卡片',
+                    subtitle: '使用后台 EEW 通知条件，需要允许在其他应用上层显示',
+                    leading: Icons.warning_amber_outlined,
+                    value: cardSettings.enabled,
+                    onChanged: (value) =>
+                        unawaited(cardSettings.setEnabled(value)),
+                  ),
+                ],
+              ],
+            );
+          },
+        ),
+      ],
+    );
+  }
+
   Widget _buildNotificationSettings() {
     final settings = context.watch<NotificationSettingsProvider>();
     final isMobile =
@@ -3927,6 +3350,33 @@ class _SettingsPageState extends State<SettingsPage>
                 },
               ),
               const Divider(height: 1, color: _dividerColor),
+              _buildBackgroundSwitch(
+                label: '隐藏最近任务卡片（静默驻留后台）',
+                value: bg.hideFromRecents,
+                onChanged: (value) async {
+                  final ok = await BackgroundService().setExcludeFromRecents(
+                    value,
+                  );
+                  if (!ok && mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('最近任务卡片设置失败，请重试。')),
+                    );
+                    return;
+                  }
+                  await bg.setHideFromRecents(value);
+                },
+              ),
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Text(
+                  '开启后不在多任务后台栏显示卡片，避免手滑清理导致服务被强停，可通过桌面图标或通知栏返回应用。',
+                  style: TextStyle(
+                    color: Colors.white.withValues(alpha: 0.5),
+                    fontSize: 11,
+                  ),
+                ),
+              ),
+              const Divider(height: 1, color: _dividerColor),
               _buildBackgroundApiSettings(bg),
               const Divider(height: 1, color: _dividerColor),
               ExpansionTile(
@@ -3945,8 +3395,9 @@ class _SettingsPageState extends State<SettingsPage>
                     ),
                   ),
                   for (final connection in BackgroundStationConnection.values)
-                    if (connection != BackgroundStationConnection.palert ||
-                        AppEdition.hasPAlertStations)
+                    if (connection != BackgroundStationConnection.fssn &&
+                        (connection != BackgroundStationConnection.palert ||
+                            AppEdition.hasPAlertStations))
                       _buildBackgroundSwitch(
                         label: connection.label,
                         value: bg.keepsStationConnected(connection),
@@ -4320,7 +3771,7 @@ class _SettingsPageState extends State<SettingsPage>
       ('lmoni', 'Lmoni'),
       ('kmoni', 'KMONI'),
       ('yahoo', 'Yahoo'),
-      if (_hasWAuthApiToken && _whewsNiedEnabled) ('whews', 'WHEWS'),
+      if (_whewsNiedEnabled) ('whews', 'WHEWS'),
       ('jian', 'Jian'),
     ];
     return _buildSettingRow(
@@ -4342,8 +3793,7 @@ class _SettingsPageState extends State<SettingsPage>
     final options = [
       ('pews', 'Rhythm'),
       if (KmaPewsEewService.supported) ('pews_local', 'KMA-PEWS'),
-      ('fan', 'FAN'),
-      if (_hasWAuthApiToken && _whewsKmaEnabled) ('whews', 'WHEWS'),
+      if (_whewsKmaEnabled) ('whews', 'WHEWS'),
       ('jian', 'Jian'),
     ];
     return _buildSettingRow(
@@ -4365,7 +3815,7 @@ class _SettingsPageState extends State<SettingsPage>
   Widget _buildSnetDataSourceSelector() {
     final options = [
       ('msil', 'MSIL'),
-      if (_hasWAuthApiToken && _whewsSnetEnabled) ('whews', 'WHEWS'),
+      if (_whewsSnetEnabled) ('whews', 'WHEWS'),
       ('jian', 'Jian'),
     ];
     return _buildSettingRow(

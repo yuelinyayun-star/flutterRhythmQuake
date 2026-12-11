@@ -178,7 +178,12 @@ class ShakeDetectionService {
     final wasSrev = _nativeOwner && _useSrev;
     srevSourceRows = const [];
     _nativeGeneration++;
-    _detectionOwner?.reset(clearHolds: clearStationState);
+    // A detached native owner is disposed below and can never process a
+    // second frame. Resetting it here only rebuilds the SREV layout to
+    // immediately destroy it; keep reset for owners that survive.
+    if (!detachStations) {
+      _detectionOwner?.reset(clearHolds: clearStationState);
+    }
     _stationExpiryRefreshTimer?.cancel();
     _stationExpiryRefreshTimer = null;
     final hadActive =
@@ -274,7 +279,37 @@ class ShakeDetectionService {
             (identical(stations.first, _configuredFirstStation) &&
                 identical(middleStation, _configuredMiddleStation) &&
                 identical(stations.last, _configuredLastStation)));
+    final sameLayoutAsPrevious =
+        !configUnchanged &&
+        _configuredForBackground == _useBackgroundWorker &&
+        _configuredDynamicNative == _dynamicNativeOwner &&
+        _sameStationLayout(previousStations, stations);
     if (!configUnchanged) {
+      if (sameLayoutAsPrevious && previousStations != null) {
+        _configuredStationCount = stations.length;
+        _configuredFirstStation = stations.isEmpty ? null : stations.first;
+        _configuredMiddleStation = middleStation;
+        _configuredLastStation = stations.isEmpty ? null : stations.last;
+        _configuredForBackground = _useBackgroundWorker;
+        _configuredDynamicNative = _dynamicNativeOwner;
+        if (_nativeOwner) {
+          _detectionOwner!.rebind(stations);
+        }
+        for (var i = 0; i < stations.length; i++) {
+          if (identical(stations[i], previousStations[i])) continue;
+          if (!_nativeOwner) {
+            stations[i].adoptDetectionHold(
+              previousStations[i],
+              _handleStationExpired,
+            );
+          }
+          stations[i].defaultExpireSeconds =
+              previousStations[i].defaultExpireSeconds;
+          stations[i].expireSeconds = previousStations[i].expireSeconds;
+        }
+        _startExpireCheck();
+        return;
+      }
       final signature = stations
           .map(
             (s) =>
@@ -374,6 +409,27 @@ class ShakeDetectionService {
       _legacyEventDetector.reset();
     }
     _startExpireCheck();
+  }
+
+  static bool _sameStationLayout(
+    List<NiedStation>? previous,
+    List<NiedStation> next,
+  ) {
+    if (previous == null || previous.length != next.length) return false;
+    for (var i = 0; i < next.length; i++) {
+      final a = previous[i];
+      final b = next[i];
+      if (identical(a, b)) continue;
+      if (a.id != b.id ||
+          a.code != b.code ||
+          a.coordinate.latitude != b.coordinate.latitude ||
+          a.coordinate.longitude != b.coordinate.longitude ||
+          a.pixelClusterId != b.pixelClusterId ||
+          a.name != b.name) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /// Releases a previously configured native owner before a mode switch

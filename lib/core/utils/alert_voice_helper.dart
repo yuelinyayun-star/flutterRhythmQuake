@@ -114,7 +114,7 @@ class AlertVoiceHelper {
       _ when event.source == 'sasmex' => event.isWarn ? '地震警报' : '地震检出',
       _ => '地震预警',
     };
-    final location = _voiceLocation(event.hypocenter, isJma: isJmaEew);
+    final location = _voiceLocation(event.displayHypocenter, isJma: isJmaEew);
     final mag = _magText(event.magnitude);
     final maxIntensity = _unifiedIntensityText(event);
     final report = _reportText(event.reportNumText);
@@ -164,7 +164,7 @@ class AlertVoiceHelper {
         : (text: '', includesMaximum: false);
     final location = hasObservationLocation
         ? observations.text
-        : _voiceLocation(event.hypocenter, isJma: event.source == 'jmaEqlist');
+        : _voiceLocation(event.displayHypocenter, isJma: event.source == 'jmaEqlist');
     final mag = _magText(event.magnitude);
     final depth = isObservationBulletin && event.depth == 0
         ? ''

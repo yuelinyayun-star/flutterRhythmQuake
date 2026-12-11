@@ -227,18 +227,15 @@ class MapStateProvider with ChangeNotifier {
 
   QuakeMessage? _selectedHistoryEvent;
   HistoryMapProduct _selectedHistoryProduct = HistoryMapProduct.earthquake;
-  String _tileKey = 'petalLight';
+  String _tileKey = MapConfig.vectorBasemapKey;
   final Map<String, bool> _overlayEnabled = {
-    'cloudLayer': false,
     'windLayer': false,
-    'rainLayer': false,
     'radarChinaLayer': false,
     'precipitationChinaLayer': false,
     'jmaRadarLayer': false,
     'jmaSatelliteCloudLayer': false,
     'nsmcSatelliteCloudLayer': false,
     'satelliteCloudLayer': false,
-    'cnContour': false,
     'cnFault': false,
     'jpFault': false,
     'volcanoLayer': false,
@@ -260,6 +257,9 @@ class MapStateProvider with ChangeNotifier {
   bool _mobileWeatherPrecipitationStations = false;
   bool get mobileWeatherPrecipitationStations =>
       _mobileWeatherPrecipitationStations;
+  bool _mobileWeatherTemperatureStations = false;
+  bool get mobileWeatherTemperatureStations =>
+      _mobileWeatherTemperatureStations;
   int? _mobileWeatherSourceMask;
   bool get _usesMobileWeatherLayers => _mobileViewportIsolation && _viewport == MapViewport.weather;
   bool get hasMobileWeatherLayerProfile => _mobileWeatherLayers != null;
@@ -292,6 +292,12 @@ class MapStateProvider with ChangeNotifier {
   void setMobileWeatherPrecipitationStations(bool enabled) {
     if (_mobileWeatherPrecipitationStations == enabled) return;
     _mobileWeatherPrecipitationStations = enabled;
+    notifyListeners();
+  }
+
+  void setMobileWeatherTemperatureStations(bool enabled) {
+    if (_mobileWeatherTemperatureStations == enabled) return;
+    _mobileWeatherTemperatureStations = enabled;
     notifyListeners();
   }
 

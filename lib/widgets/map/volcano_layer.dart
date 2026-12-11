@@ -4,11 +4,13 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:maplibre/maplibre.dart' as ml;
 
 import '../../models/jma_volcano_site.dart';
 import '../../core/utils/volcano_icon_assets.dart';
+import 'vector_basemap_gpu_overlays.dart';
 
-class VolcanoLayer extends StatelessWidget {
+class VolcanoLayer extends StatefulWidget {
   final List<JmaVolcanoSite> sites;
   final bool showMarkers;
   final bool showHoverTargets;
@@ -21,14 +23,199 @@ class VolcanoLayer extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
-    if (sites.isEmpty) return const SizedBox.shrink();
-    final zoom = MapCamera.maybeOf(context)?.zoom ?? 4.0;
-    return MarkerLayer(markers: _buildMarkers(_markerScaleForZoom(zoom)));
+  State<VolcanoLayer> createState() => _VolcanoLayerState();
+}
+
+class _VolcanoLayerState extends State<VolcanoLayer> {
+  static int _nextGpuGroupSeq = 0;
+
+  // All volcano PNG assets share 779x652 dimensions with transparent padding;
+  // _VolcanoIcon renders normal sites at 15*3=45px wide and emphasized at 19*3=57px.
+  static const double _assetBasePixelRatio = 779.0 / 45.0;
+
+  late final String _gpuGroupId = 'volcano_${++_nextGpuGroupSeq}';
+  VectorBasemapGpuOverlayController? _activeGpuController;
+  List<JmaVolcanoSite>? _uploadedSites;
+  bool _gpuCommitted = false;
+  int _syncGeneration = 0;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncGpuOverlay();
   }
 
-  List<Marker> _buildMarkers(double markerScale) {
-    final orderedSites = [...sites]
+  @override
+  void didUpdateWidget(covariant VolcanoLayer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncGpuOverlay();
+  }
+
+  @override
+  void dispose() {
+    _syncGeneration++;
+    final controller = _activeGpuController;
+    _activeGpuController = null;
+    if (controller != null && !controller.isDisposed) {
+      unawaited(controller.removeGroup(_gpuGroupId));
+    }
+    super.dispose();
+  }
+
+  void _syncGpuOverlay() {
+    final gpuScope = VectorBasemapGpuOverlayScope.maybeOf(context);
+    final controller =
+        gpuScope != null &&
+            widget.showMarkers &&
+            !gpuScope.controller.isDisposed
+        ? gpuScope.controller
+        : null;
+
+    if (!identical(controller, _activeGpuController)) {
+      final previous = _activeGpuController;
+      _activeGpuController = controller;
+      _uploadedSites = null;
+      _syncGeneration++;
+      _gpuCommitted = false;
+      if (previous != null && !previous.isDisposed) {
+        unawaited(previous.removeGroup(_gpuGroupId));
+      }
+    }
+
+    if (controller == null) return;
+
+    if (widget.sites.isEmpty) {
+      if (_gpuCommitted || _uploadedSites != null) {
+        _uploadedSites = null;
+        _syncGeneration++;
+        _gpuCommitted = false;
+        unawaited(controller.removeGroup(_gpuGroupId));
+      }
+      return;
+    }
+
+    if (identical(_uploadedSites, widget.sites) && _gpuCommitted) return;
+
+    final uploadSites = [...widget.sites]
+      ..sort((a, b) {
+        final levelComparison = a.alertLevel.compareTo(b.alertLevel);
+        if (levelComparison != 0) return levelComparison;
+        return a.code.compareTo(b.code);
+      });
+    _uploadedSites = widget.sites;
+    final generation = ++_syncGeneration;
+
+    final assets = <String, ({String asset, double pixelRatio})>{};
+    final features = <Map<String, Object?>>[];
+    for (final site in uploadSites) {
+      if (!site.latitude.isFinite || !site.longitude.isFinite) continue;
+      final asset = VolcanoIconAssets.forSite(site);
+      final imgId = 'rq_vol_${asset.split('/').last}';
+      if (!controller.hasRegisteredImage(imgId)) {
+        assets[imgId] = (asset: asset, pixelRatio: _assetBasePixelRatio);
+      }
+      final isEmphasized =
+          site.alertLevel >= 2 ||
+          site.hasFreshInfoOverlay ||
+          site.hasRecentEruption;
+      features.add({
+        'type': 'Feature',
+        'geometry': {
+          'type': 'Point',
+          'coordinates': [site.longitude, site.latitude],
+        },
+        'properties': {
+          'img': imgId,
+          's': isEmphasized ? 19.0 / 15.0 : 1.0,
+          'sk': site.alertLevel.toDouble(),
+        },
+      });
+    }
+
+    final geoJson = {'type': 'FeatureCollection', 'features': features};
+    unawaited(
+      Future<bool>(() async {
+        if (assets.isNotEmpty) {
+          final ok = await controller.ensureAssetImages(assets);
+          if (!ok) return false;
+        }
+        return controller.upsertGeoJsonGroup(
+          groupId: _gpuGroupId,
+          slot: VectorBasemapGpuLayerSlot.volcanoIcons,
+          data: ml.GeoJsonData.json(geoJson),
+          buildLayers: (sourceId) => [
+            ml.SymbolStyleLayer(
+              id: 'rq_lyr_$_gpuGroupId',
+              sourceId: sourceId,
+              iconImage: const ml.Expression<String>.raw(['get', 'img']),
+              // Matches _markerScaleForZoom(fmZoom) = (1 + (fmZoom - 4) * 0.35).clamp(0.6, 1.25).
+              iconSize: const ml.Expression<num>.raw([
+                'interpolate',
+                ['linear'],
+                ['zoom'],
+                1.8571428571428572,
+                [
+                  '*',
+                  ['get', 's'],
+                  0.6,
+                ],
+                3.7142857142857144,
+                [
+                  '*',
+                  ['get', 's'],
+                  1.25,
+                ],
+              ]),
+              sortKey: const ml.Expression<num>.raw(['get', 'sk']),
+              zOrder: const ml.Literal(ml.SymbolZOrder.source),
+              iconAllowOverlap: const ml.Literal(true),
+              iconIgnorePlacement: const ml.Literal(true),
+              iconAnchor: const ml.Literal(ml.IconAnchor.center),
+              iconPitchAlignment: const ml.Literal(
+                ml.IconPitchAlignment.viewport,
+              ),
+              iconRotationAlignment: const ml.Literal(
+                ml.IconRotationAlignment.viewport,
+              ),
+            ),
+          ],
+        );
+      }).then((ok) {
+        if (!mounted ||
+            generation != _syncGeneration ||
+            !identical(controller, _activeGpuController)) {
+          return;
+        }
+        if (ok != _gpuCommitted) {
+          setState(() => _gpuCommitted = ok);
+        }
+      }),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.sites.isEmpty) return const SizedBox.shrink();
+    final gpuDrawing =
+        (widget.showMarkers &&
+            VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) ||
+        (_gpuCommitted &&
+            _activeGpuController != null &&
+            !_activeGpuController!.isDisposed);
+    if (gpuDrawing && !widget.showHoverTargets) {
+      return const SizedBox.shrink();
+    }
+    final zoom = MapInheritedModel.maybeZoomOf(context) ?? 4.0;
+    return MarkerLayer(
+      markers: _buildMarkers(
+        _markerScaleForZoom(zoom),
+        renderIcon: widget.showMarkers && !gpuDrawing,
+      ),
+    );
+  }
+
+  List<Marker> _buildMarkers(double markerScale, {required bool renderIcon}) {
+    final orderedSites = [...widget.sites]
       ..sort((a, b) {
         final levelComparison = a.alertLevel.compareTo(b.alertLevel);
         if (levelComparison != 0) return levelComparison;
@@ -42,8 +229,8 @@ class VolcanoLayer extends StatelessWidget {
         height: size,
         child: _VolcanoMarkerTile(
           site: site,
-          showMarker: showMarkers,
-          enableHover: showHoverTargets,
+          showMarker: renderIcon,
+          enableHover: widget.showHoverTargets,
           markerScale: markerScale,
         ),
       );

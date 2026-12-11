@@ -23,6 +23,22 @@ void main() {
   final report = Map<String, dynamic>.from((data['data'] as List).last);
   final event = QuakeEventAdapter.convertChinaEewIcl(report)!;
 
+  testWidgets('KMA local panel uses the shared Chinese place', (tester) async {
+    final kma = UnifiedQuakeData.fromMap({
+      'source': 'kmaEew',
+      'eventId': 'legacy-kma',
+      'isEew': true,
+      'hypocenter': '경상북도',
+    });
+    await tester.pumpWidget(MaterialApp(home: Scaffold(
+      body: SizedBox(width: 320, height: 440,
+        child: LocalEewSidebarPanel(event: kma, scale: (v) => v)),
+    )));
+    expect(find.text('庆尚北道'), findsOneWidget);
+    expect(find.text('경상북도'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   test('SASMEX original event countdown matches its S wave without depth', () {
     final frame =
         jsonDecode(

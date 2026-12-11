@@ -2,14 +2,20 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
+
 import 'package:flutter/foundation.dart' show kIsWeb, defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart' show LatLng;
+import 'package:maplibre/maplibre.dart' as ml;
 
 import '../../core/seedlink_station_style.dart';
 import '../../core/fdsn_intensity.dart';
 import '../../core/intensity_calculator.dart';
 import '../../services/sources/fdsn_station_service.dart';
+import 'vector_basemap_gpu_overlays.dart';
+import 'fdsn_display_encoder.dart';
+import '../../services/debug/map_drag_trace.dart';
 
 class FdsnStationLayer extends StatefulWidget {
   final List<FdsnStation> stations;
@@ -35,9 +41,46 @@ class FdsnLayerDiagnostics {
   int bufferAllocations = 0;
   int atlasSlots = 0;
   int eventPaints = 0;
+  int Function()? displayNowMicros;
+  Future<FdsnEncodedFrame> Function(FdsnDisplayRows, List<String>)?
+  displayEncoder;
+  int sampledDisplayFrames = 0;
 }
 
 class _FdsnStationLayerState extends State<FdsnStationLayer> {
+  static int _nextGpuGroupSeq = 0;
+  static const int _maxGpuLabelSprites = 512;
+
+  late final String _gpuGroupId = 'fdsn_${++_nextGpuGroupSeq}';
+  VectorBasemapGpuOverlayController? _activeGpuController;
+  List<_StationGlyph>? _gpuUploadedGlyphs;
+  bool _gpuCommitted = false;
+  bool _gpuHasEvents = false;
+  bool _gpuEventBlinkOn = true;
+  int _gpuSyncGeneration = 0;
+  int _gpuLabelSpriteCount = 0;
+  Timer? _gpuEventTimer;
+  // Rate limit only what the Android native map samples; never upstream.
+  static const _intervalUs = 250000;
+  final _displayClock = Stopwatch()..start();
+  int get _displayUs =>
+      widget.diagnostics?.displayNowMicros?.call() ??
+      _displayClock.elapsedMicroseconds;
+  int _lastSampleUs = -_intervalUs, _lastPrepUs = -_intervalUs;
+  Timer? _displayWake;
+  bool _packedBusy = false;
+  final _encoder = FdsnDisplayEncoder();
+
+  bool _sampleDue([int? after]) {
+    final wait = _intervalUs - (_displayUs - (after ?? _lastSampleUs));
+    if (wait <= 0) return true;
+    _displayWake ??= Timer(Duration(microseconds: wait), () {
+      _displayWake = null;
+      if (mounted) setState(() {});
+    });
+    return false;
+  }
+
   List<_StationGlyph> _glyphs = const [];
   List<_StationGlyph> _inputGlyphs = const [];
   List<FdsnStation> _preparedStations = const [];
@@ -81,11 +124,11 @@ class _FdsnStationLayerState extends State<FdsnStationLayer> {
     if (!identical(oldWidget.stations, widget.stations)) _dirty = true;
   }
 
-  void _prepare(MapCamera camera) {
+  void _prepare(Crs crs) {
     final watch = widget.diagnostics == null ? null : (Stopwatch()..start());
     _dirty = false;
-    final sameCrs = _crs == camera.crs;
-    _crs = camera.crs;
+    final sameCrs = _crs == crs;
+    _crs = crs;
     final now = DateTime.now().microsecondsSinceEpoch;
     int? expires;
     final mode = SeedLinkStationStyle.shape.value;
@@ -164,6 +207,7 @@ class _FdsnStationLayerState extends State<FdsnStationLayer> {
       if (oldGlyph != null &&
           oldGlyph.shape == shape &&
           sameCoordinate &&
+          oldGlyph.level == level &&
           oldGlyph.color == color &&
           oldGlyph.label == label &&
           oldGlyph.eventColor == eventColor) {
@@ -176,9 +220,10 @@ class _FdsnStationLayerState extends State<FdsnStationLayer> {
         point = oldGlyph.point;
       } else {
         widget.diagnostics?.projections++;
-        point = camera.projectAtZoom(station.coordinate, 0);
+        point = crs.latLngToOffset(station.coordinate, 0);
       }
       final glyph = _StationGlyph(
+        station.coordinate,
         point,
         color,
         label,
@@ -199,7 +244,9 @@ class _FdsnStationLayerState extends State<FdsnStationLayer> {
       for (var i = 0; i < glyphs.length; i++) {
         final a = glyphs[i], b = _inputGlyphs[i];
         if (!identical(a, b) &&
-            (a.point != b.point ||
+            (a.coordinate != b.coordinate ||
+                a.level != b.level ||
+                a.point != b.point ||
                 a.color != b.color ||
                 a.label != b.label ||
                 a.shape != b.shape ||
@@ -222,10 +269,536 @@ class _FdsnStationLayerState extends State<FdsnStationLayer> {
     widget.diagnostics?.preparationMicros += watch!.elapsedMicroseconds;
   }
 
+  void _syncGpuEventBlinkTimer() {
+    if (!_gpuHasEvents || !_gpuCommitted || _activeGpuController == null) {
+      _gpuEventTimer?.cancel();
+      _gpuEventTimer = null;
+      return;
+    }
+    if (_gpuEventTimer != null) return;
+    void tick() {
+      if (!mounted || !_gpuHasEvents || _activeGpuController == null) {
+        _gpuEventTimer?.cancel();
+        _gpuEventTimer = null;
+        return;
+      }
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final on = (now ~/ 500).isEven;
+      if (on != _gpuEventBlinkOn) {
+        _gpuEventBlinkOn = on;
+        final controller = _activeGpuController;
+        if (controller != null && !controller.isDisposed) {
+          unawaited(
+            controller.updateExistingLayersOnly(_gpuGroupId, (layers) {
+              for (final layer in layers) {
+                if (layer is ml.SymbolStyleLayer &&
+                    layer.id == 'rq_lyr_${_gpuGroupId}_events') {
+                  layer.iconOpacity = ml.Literal(on ? 1.0 : 0.0);
+                }
+              }
+            }),
+          );
+        }
+      }
+      _gpuEventTimer = Timer(Duration(milliseconds: 500 - now % 500), tick);
+    }
+
+    tick();
+  }
+
+  static Future<ui.Image> _buildAnalyticalSdfImage({
+    required double cell,
+    required double ratio,
+    required double spread,
+    required double Function(double dx, double dy) signedDistance,
+  }) {
+    final px = (cell * ratio).ceil();
+    final half = cell / 2.0;
+    final bytes = Uint8List(px * px * 4);
+    for (var y = 0; y < px; y++) {
+      final dy = (y + 0.5) / ratio - half;
+      for (var x = 0; x < px; x++) {
+        final dx = (x + 0.5) / ratio - half;
+        final d = signedDistance(dx, dy);
+        // MapLibre SDF convention: alpha 192 (0.75) is the exact contour (d=0),
+        // >192 is inside (d<0), <192 is outside (d>0).
+        final alpha = (255.0 * (0.75 - d / spread)).round().clamp(0, 255);
+        final o = (y * px + x) * 4;
+        bytes[o] = alpha;
+        bytes[o + 1] = alpha;
+        bytes[o + 2] = alpha;
+        bytes[o + 3] = alpha;
+      }
+    }
+    final completer = Completer<ui.Image>();
+    ui.decodeImageFromPixels(
+      bytes,
+      px,
+      px,
+      ui.PixelFormat.rgba8888,
+      completer.complete,
+    );
+    return completer.future;
+  }
+
+  static double _sdSegment(
+    double px,
+    double py,
+    double ax,
+    double ay,
+    double bx,
+    double by,
+  ) {
+    final pax = px - ax;
+    final pay = py - ay;
+    final bax = bx - ax;
+    final bay = by - ay;
+    final denom = bax * bax + bay * bay;
+    final h = denom <= 0
+        ? 0.0
+        : ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0);
+    final dx = pax - bax * h;
+    final dy = pay - bay * h;
+    return math.sqrt(dx * dx + dy * dy);
+  }
+
+  static double _sdTriangle(
+    double px,
+    double py,
+    double ax,
+    double ay,
+    double bx,
+    double by,
+    double cx,
+    double cy,
+  ) {
+    final d0 = _sdSegment(px, py, ax, ay, bx, by);
+    final d1 = _sdSegment(px, py, bx, by, cx, cy);
+    final d2 = _sdSegment(px, py, cx, cy, ax, ay);
+    final dist = math.min(d0, math.min(d1, d2));
+    final c0 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+    final c1 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
+    final c2 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
+    final inside =
+        (c0 >= 0 && c1 >= 0 && c2 >= 0) || (c0 <= 0 && c1 <= 0 && c2 <= 0);
+    return inside ? -dist : dist;
+  }
+
+  static Future<({ui.Image image, double pixelRatio, bool sdf})>
+  _buildShapeSprite(SeedLinkMarkerShape shape) async {
+    const ratio = 3.0;
+    const cell = 28.0;
+    const spread = 4.0;
+    const radius = 7.0;
+    final image = await _buildAnalyticalSdfImage(
+      cell: cell,
+      ratio: ratio,
+      spread: spread,
+      signedDistance: (dx, dy) {
+        switch (shape) {
+          case SeedLinkMarkerShape.circle:
+            return math.sqrt(dx * dx + dy * dy) - radius;
+          case SeedLinkMarkerShape.square:
+            final halfSide = radius * 1.41 * math.sqrt2 / 2.0;
+            final qx = dx.abs() - halfSide;
+            final qy = dy.abs() - halfSide;
+            final outside = math.sqrt(
+              math.max(qx, 0.0) * math.max(qx, 0.0) +
+                  math.max(qy, 0.0) * math.max(qy, 0.0),
+            );
+            final inside = math.min(math.max(qx, qy), 0.0);
+            return outside + inside;
+          case SeedLinkMarkerShape.triangle:
+          case SeedLinkMarkerShape.invertedTriangle:
+            final dir = shape == SeedLinkMarkerShape.triangle ? 1.0 : -1.0;
+            const extent = radius * 1.41;
+            final x = extent * math.sqrt(3) / 2.0;
+            return _sdTriangle(
+              dx,
+              dy,
+              0.0,
+              -extent * dir,
+              x,
+              extent * 0.5 * dir,
+              -x,
+              extent * 0.5 * dir,
+            );
+        }
+      },
+    );
+    return (image: image, pixelRatio: ratio, sdf: true);
+  }
+
+  static Future<({ui.Image image, double pixelRatio, bool sdf})>
+  _buildEventFrameSprite() async {
+    const ratio = 3.0;
+    const cell = 28.0;
+    const spread = 4.0;
+    final halfSide = 14.0 * math.sqrt2 / 2.0;
+    const halfStroke = 0.65;
+    final image = await _buildAnalyticalSdfImage(
+      cell: cell,
+      ratio: ratio,
+      spread: spread,
+      signedDistance: (dx, dy) {
+        final qx = dx.abs() - halfSide;
+        final qy = dy.abs() - halfSide;
+        final boxDist =
+            math.sqrt(
+              math.max(qx, 0.0) * math.max(qx, 0.0) +
+                  math.max(qy, 0.0) * math.max(qy, 0.0),
+            ) +
+            math.min(math.max(qx, qy), 0.0);
+        return boxDist.abs() - halfStroke;
+      },
+    );
+    return (image: image, pixelRatio: ratio, sdf: true);
+  }
+
+  static ({ui.Image image, double pixelRatio, bool sdf}) _buildLabelSprite(
+    String label,
+    bool isEvent,
+    double dpr,
+  ) {
+    final tp = TextPainter(
+      text: TextSpan(
+        text: label,
+        style: TextStyle(
+          color: isEvent ? const Color(0xFF00FF00) : const Color(0xFFC0C0C0),
+          fontSize: 13,
+          fontFamily: 'Calibri',
+          fontFamilyFallback: const ['MPLUSRounded1c'],
+          height: 1.0,
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout();
+    final w = tp.width + 4.0;
+    final h = tp.height + 4.0;
+    final pxW = math.max(1, (w * dpr).ceil());
+    final pxH = math.max(1, (h * dpr).ceil());
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder)..scale(dpr, dpr);
+    tp.paint(canvas, const Offset(2.0, 2.0));
+    tp.dispose();
+    final picture = recorder.endRecording();
+    final image = picture.toImageSync(pxW, pxH);
+    picture.dispose();
+    return (image: image, pixelRatio: dpr, sdf: false);
+  }
+
+  void _syncGpuOverlay(BuildContext context) {
+    final gpuScope = VectorBasemapGpuOverlayScope.maybeOf(context);
+    final controller =
+        gpuScope != null &&
+            gpuScope.allowStationDots &&
+            !gpuScope.controller.isDisposed
+        ? gpuScope.controller
+        : null;
+
+    if (!identical(controller, _activeGpuController)) {
+      final previous = _activeGpuController;
+      _activeGpuController = controller;
+      _gpuUploadedGlyphs = null;
+      _gpuLabelSpriteCount = 0;
+      _lastSampleUs = -_intervalUs;
+      _gpuHasEvents = false;
+      _gpuSyncGeneration++;
+      _gpuCommitted = false;
+      _gpuEventTimer?.cancel();
+      _gpuEventTimer = null;
+      if (previous != null && !previous.isDisposed) {
+        unawaited(previous.removeGroup(_gpuGroupId));
+      }
+    }
+
+    if (controller == null) return;
+
+    if (_glyphs.isEmpty) {
+      if (_gpuCommitted || _gpuUploadedGlyphs != null) {
+        _gpuUploadedGlyphs = null;
+        _gpuHasEvents = false;
+        _gpuSyncGeneration++;
+        _gpuCommitted = false;
+        _gpuEventTimer?.cancel();
+        _gpuEventTimer = null;
+        unawaited(controller.removeGroup(_gpuGroupId));
+      }
+      return;
+    }
+
+    if (identical(_gpuUploadedGlyphs, _glyphs)) {
+      _syncGpuEventBlinkTimer();
+      return;
+    }
+
+    final useWorker = controller.usesFdsnWorkerBytes;
+    if (useWorker && (_packedBusy || !_sampleDue())) return;
+    if (useWorker) {
+      _packedBusy = true;
+      _lastSampleUs = _displayUs;
+    }
+    final uploadGlyphs = _glyphs;
+    _gpuUploadedGlyphs = uploadGlyphs;
+    final generation = ++_gpuSyncGeneration;
+    final dpr = ((MediaQuery.devicePixelRatioOf(context) * 2).round() / 2)
+        .clamp(1.0, 3.0);
+    final dprTag = dpr.toStringAsFixed(1);
+
+    final imageBuilders =
+        <
+          String,
+          FutureOr<({ui.Image image, double pixelRatio, bool sdf})> Function()
+        >{};
+
+    for (final shape in SeedLinkMarkerShape.values) {
+      final id = 'rq_fdsn_shape_${shape.index}';
+      if (!controller.hasRegisteredImage(id)) {
+        imageBuilders[id] = () => _buildShapeSprite(shape);
+      }
+    }
+    const eventFrameId = 'rq_fdsn_evframe';
+    if (!controller.hasRegisteredImage(eventFrameId)) {
+      imageBuilders[eventFrameId] = _buildEventFrameSprite;
+    }
+
+    final rows = useWorker ? FdsnDisplayRows(uploadGlyphs.length) : null;
+    final features = useWorker ? null : <Map<String, Object?>>[];
+    final labelIds = <String>[];
+    final labelCache = <(bool, String), int>{};
+    final packSection = MapDragTrace.begin('RQ/fdsn.display.pack');
+    try {
+      var hasEvents = false;
+      for (final glyph in uploadGlyphs) {
+        final lat = glyph.coordinate.latitude;
+        final lon = glyph.coordinate.longitude;
+        if (!lat.isFinite || !lon.isFinite) continue;
+        final event = glyph.eventColor;
+        if (event != null) hasEvents = true;
+        var labelIndex = -1;
+        if (glyph.label.isNotEmpty) {
+          final isEv = event != null;
+          labelIndex = labelCache.putIfAbsent((isEv, glyph.label), () {
+            final id = 'rq_fdsn_lbl_${dprTag}_${isEv ? 1 : 0}_${glyph.label}';
+            final already = controller.hasRegisteredImage(id);
+            if (!already && _gpuLabelSpriteCount >= _maxGpuLabelSprites)
+              return -1;
+            if (!already) {
+              _gpuLabelSpriteCount++;
+              final text = glyph.label;
+              imageBuilders[id] = () => _buildLabelSprite(text, isEv, dpr);
+            }
+            labelIds.add(id);
+            return labelIds.length - 1;
+          });
+        }
+        if (rows != null) {
+          rows.add(
+            lon,
+            lat,
+            glyph.shape.index,
+            glyph.color,
+            glyph.level,
+            event,
+            labelIndex,
+          );
+        } else {
+          features!.add({
+            'type': 'Feature',
+            'geometry': {
+              'type': 'Point',
+              'coordinates': [lon, lat],
+            },
+            'properties': {
+              'img': 'rq_fdsn_shape_${glyph.shape.index}',
+              'c': VectorBasemapGpuOverlayController.rgbHex(Color(glyph.color)),
+              'sk': glyph.level,
+              if (event != null)
+                'ec': VectorBasemapGpuOverlayController.rgbHex(Color(event)),
+              if (labelIndex >= 0) 'lbl': labelIds[labelIndex],
+            },
+          });
+        }
+      }
+      _gpuHasEvents = hasEvents;
+    } finally {
+      MapDragTrace.end(packSection);
+    }
+    // Matches SeedLinkStationStyle.markerScale(fmZoom) for overview zooms
+    // (0.5..1.0 across mlZoom 4..6) and scales gently up to 1.45 when zoomed
+    // in closely (mlZoom 11.5) so FDSN shapes stay legible on mobile screens.
+    const scaleExpr = ml.Expression<num>.raw([
+      'interpolate',
+      ['linear'],
+      ['zoom'],
+      4.0,
+      0.5,
+      6.0,
+      1.0,
+      11.5,
+      1.45,
+    ]);
+    final blinkOpacity = _gpuEventBlinkOn ? 1.0 : 0.0;
+
+    List<ml.StyleLayer> buildLayers(String sourceId) => [
+      ml.SymbolStyleLayer(
+        id: 'rq_lyr_${_gpuGroupId}_shapes',
+        sourceId: sourceId,
+        iconImage: const ml.Expression<String>.raw(['get', 'img']),
+        iconColor: const ml.Expression<Color>.raw(['get', 'c']),
+        iconSize: scaleExpr,
+        sortKey: const ml.Expression<num>.raw(['get', 'sk']),
+        zOrder: const ml.Literal(ml.SymbolZOrder.source),
+        iconAllowOverlap: const ml.Literal(true),
+        iconIgnorePlacement: const ml.Literal(true),
+        iconAnchor: const ml.Literal(ml.IconAnchor.center),
+        iconPitchAlignment: const ml.Literal(ml.IconPitchAlignment.viewport),
+        iconRotationAlignment: const ml.Literal(
+          ml.IconRotationAlignment.viewport,
+        ),
+      ),
+      ml.SymbolStyleLayer(
+        id: 'rq_lyr_${_gpuGroupId}_events',
+        sourceId: sourceId,
+        filter: const ml.Expression<bool>.raw(['has', 'ec']),
+        iconImage: const ml.Literal(eventFrameId),
+        iconColor: const ml.Expression<Color>.raw(['get', 'ec']),
+        iconSize: scaleExpr,
+        iconOpacity: ml.Literal(blinkOpacity),
+        iconOpacityTransition: const ml.StyleTransition(
+          duration: Duration.zero,
+        ),
+        iconAllowOverlap: const ml.Literal(true),
+        iconIgnorePlacement: const ml.Literal(true),
+        iconAnchor: const ml.Literal(ml.IconAnchor.center),
+        iconPitchAlignment: const ml.Literal(ml.IconPitchAlignment.viewport),
+        iconRotationAlignment: const ml.Literal(
+          ml.IconRotationAlignment.viewport,
+        ),
+      ),
+      ml.SymbolStyleLayer(
+        id: 'rq_lyr_${_gpuGroupId}_labels',
+        sourceId: sourceId,
+        minZoom: SeedLinkStationStyle.labelMinZoom - 1.0,
+        filter: const ml.Expression<bool>.raw(['has', 'lbl']),
+        iconImage: const ml.Expression<String>.raw(['get', 'lbl']),
+        iconOffset: const ml.Literal(Offset(0, 14)),
+        sortKey: const ml.Expression<num>.raw(['get', 'sk']),
+        zOrder: const ml.Literal(ml.SymbolZOrder.source),
+        iconAllowOverlap: const ml.Literal(true),
+        iconIgnorePlacement: const ml.Literal(true),
+        iconAnchor: const ml.Literal(ml.IconAnchor.center),
+        iconPitchAlignment: const ml.Literal(ml.IconPitchAlignment.viewport),
+        iconRotationAlignment: const ml.Literal(
+          ml.IconRotationAlignment.viewport,
+        ),
+      ),
+    ];
+    bool current() =>
+        mounted &&
+        generation == _gpuSyncGeneration &&
+        identical(controller, _activeGpuController) &&
+        !controller.isDisposed;
+    unawaited(
+      Future<bool>(() async {
+            if (!current()) return false;
+            if (imageBuilders.isNotEmpty &&
+                !await controller.ensureImages(imageBuilders)) {
+              return false;
+            }
+            if (!current()) return false;
+            if (rows != null) {
+              final frame =
+                  await (widget.diagnostics?.displayEncoder ?? _encoder.encode)(
+                    rows,
+                    labelIds,
+                  );
+              if (!current()) return false;
+              _lastSampleUs = _displayUs;
+              return controller.upsertFdsnWorkerBytes(
+                groupId: _gpuGroupId,
+                text: frame.text,
+                bytes: frame.bytes,
+                buildLayers: buildLayers,
+                isCurrent: current,
+              );
+            }
+            return controller.upsertGeoJsonGroup(
+              groupId: _gpuGroupId,
+              slot: VectorBasemapGpuLayerSlot.stationIcons,
+              data: ml.GeoJsonData.json({
+                'type': 'FeatureCollection',
+                'features': features!,
+              }),
+              buildLayers: buildLayers,
+            );
+          })
+          .then(
+            (ok) {
+              if (!current()) return;
+              if (!ok) {
+                _gpuUploadedGlyphs = null;
+                if (useWorker)
+                  FlutterError.reportError(
+                    FlutterErrorDetails(
+                      exception: StateError(
+                        'FDSN native display commit rejected',
+                      ),
+                      library: 'FDSN map',
+                    ),
+                  );
+              }
+              _gpuCommitted = ok;
+              _syncGpuEventBlinkTimer();
+            },
+            onError: (Object error, StackTrace stack) {
+              if (!current()) return;
+              _gpuCommitted = false;
+              FlutterError.reportError(
+                FlutterErrorDetails(
+                  exception: error,
+                  stack: stack,
+                  library: 'FDSN map',
+                ),
+              );
+            },
+          )
+          .whenComplete(() {
+            if (useWorker) _packedBusy = false;
+            if (mounted) setState(() {});
+          }),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    final crs = MapOptions.of(context).crs;
+    final gpu = VectorBasemapGpuOverlayScope.maybeOf(context);
+    final batch =
+        gpu != null &&
+        gpu.allowStationDots &&
+        gpu.controller.usesFdsnWorkerBytes;
+    if (_dirty || _crs != crs) {
+      // Empty/withdrawn data clears immediately, even while a prior job is in flight.
+      final immediate =
+          !batch ||
+          widget.stations.isEmpty ||
+          _crs != crs ||
+          !identical(gpu?.controller, _activeGpuController);
+      if (immediate || (!_packedBusy && _sampleDue(_lastPrepUs))) {
+        if (batch) {
+          _lastPrepUs = _displayUs;
+          widget.diagnostics?.sampledDisplayFrames++;
+        }
+        MapDragTrace.measure('RQ/fdsn.display.prepare', () => _prepare(crs));
+      }
+    }
+    _syncGpuOverlay(context);
+    if (VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) {
+      return const SizedBox.shrink();
+    }
     final camera = MapCamera.of(context);
-    if (_dirty || _crs != camera.crs) _prepare(camera);
     if (_glyphs.isEmpty) return const SizedBox.shrink();
     _scene.prepare(
       camera,
@@ -272,6 +845,16 @@ class _FdsnStationLayerState extends State<FdsnStationLayer> {
 
   @override
   void dispose() {
+    _gpuSyncGeneration++;
+    _displayWake?.cancel();
+    _encoder.dispose();
+    _gpuEventTimer?.cancel();
+    _gpuEventTimer = null;
+    final gpuController = _activeGpuController;
+    _activeGpuController = null;
+    if (gpuController != null && !gpuController.isDisposed) {
+      unawaited(gpuController.removeGroup(_gpuGroupId));
+    }
     _lifecycle?.dispose();
     _expiry?.cancel();
     SeedLinkStationStyle.shape.removeListener(_scaleChanged);
@@ -296,6 +879,7 @@ const _mmiColors = [
 
 class _StationGlyph {
   const _StationGlyph(
+    this.coordinate,
     this.point,
     this.color,
     this.label,
@@ -303,6 +887,7 @@ class _StationGlyph {
     this.shape,
     this.eventColor,
   );
+  final LatLng coordinate;
   final Offset point;
   final int color;
   final String label;
@@ -444,9 +1029,8 @@ class _FdsnScene {
       // Color/number changes leave the zoom-zero spatial index intact.
       if (previous == null ||
           previous.length != glyphs.length ||
-          Iterable<int>.generate(
-            glyphs.length,
-          ).any((i) => previous[i].point != glyphs[i].point)) {
+          Iterable<int>.generate(glyphs.length)
+              .any((i) => previous[i].point != glyphs[i].point)) {
         _index.prepare(glyphs, diagnostics);
       }
     }
@@ -690,7 +1274,7 @@ class _StationAtlas {
         (shape.index % columns + .5) * cell,
         (shape.index ~/ columns + .5) * cell,
       );
-      canvas.drawPath(_markerPath(point, shape), paint);
+      canvas.drawPath(markerPath(point, shape), paint);
     }
     for (var i = 0; i < characters.length; i++) {
       final code = characters.codeUnitAt(i);
@@ -737,7 +1321,7 @@ class _StationAtlas {
     advance.clear();
   }
 
-  Path _markerPath(Offset point, SeedLinkMarkerShape shape) {
+  static Path markerPath(Offset point, SeedLinkMarkerShape shape) {
     final path = Path();
     const radius = 7.0;
     switch (shape) {

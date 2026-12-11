@@ -219,6 +219,9 @@ class LpgmMonitorService {
     }
   }
 
+  final _receipts = Expando<DateTime>();
+  DateTime? receiptFor(LpgmSnapshot snapshot) => _receipts[snapshot];
+
   Future<void> _tick() async {
     if (!_running) return;
     final generation = _runGeneration;
@@ -233,6 +236,7 @@ class LpgmMonitorService {
       final frame = await _fetchGif(_buildRtImageUrl(stamp));
       if (!_isCurrentRun(generation)) return;
       if (frame == null) return;
+      final receivedAt = DateTime.now().toUtc();
       _lastStamp = stamp;
       if (_frameController.hasListener) {
         _latestInputFrame = LpgmInputFrame(
@@ -252,6 +256,7 @@ class LpgmMonitorService {
         );
         if (!_isCurrentRun(generation)) return;
         if (snapshot != null) {
+          _receipts[snapshot] = receivedAt;
           _snapshotController.add(_latestSnapshot = snapshot);
         }
       }

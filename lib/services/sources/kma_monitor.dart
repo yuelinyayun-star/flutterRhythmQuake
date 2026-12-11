@@ -1,15 +1,20 @@
 import 'dart:async';
+
 import 'api_json_decoder.dart';
+
 import 'dart:math';
+
 import 'package:flutter/foundation.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
+
 import 'source_socket.dart';
 import 'shake_alert_gate.dart';
 import 'native_station_runtime.dart';
 import 'kma_pews_feed.dart';
 import 'native_station_display.dart';
 import '../foreground_station_payload.dart';
+import '../../models/station_history_frame.dart';
 import '../station_history_capture.dart';
 import '../obs_automation_input_service.dart';
 
@@ -121,6 +126,9 @@ class KmaMonitorService {
   factory KmaMonitorService() => _instance;
   KmaMonitorService._internal() : this.detached();
 
+  /// Projection for hosted external-array archives, with no network owner.
+  KmaMonitorService.externalArchive() : this.detached();
+
   @visibleForTesting
   KmaMonitorService.detached({WebSocketChannel Function(Uri)? socketFactory})
     : _socketFactory = socketFactory ?? ((uri) => connectSourceSocket(uri));
@@ -208,14 +216,8 @@ class KmaMonitorService {
     'wss://ws.yuelinrhythm.top/kma-station',
   ];
 
-  static const List<String> _fanWsUrls = [
-    'wss://ws.fanstudio.tech/kma-station',
-    'wss://ws.fanstudio.hk/kma-station',
-  ];
-
   String _connectionSource = 'pews';
-  List<String> get _wsUrls =>
-      _connectionSource == 'fan' ? _fanWsUrls : _pewsWsUrls;
+  List<String> get _wsUrls => _pewsWsUrls;
 
   List<KmaStation> _stations = [];
   List<KmaStation> get stations => _stations;
@@ -255,6 +257,12 @@ class KmaMonitorService {
     _native?.settings({'hold': _intensityHoldFrames});
   }
 
+  /// Set only by the managed Android host; ordinary KMA callers never build it.
+  bool Function()? managedRelayRecording;
+  final _relayArchiveByEmission = Expando<StationHistoryFrame>();
+  StationHistoryFrame? relayArchiveFor(List<KmaStation> emission) =>
+      _relayArchiveByEmission[emission];
+
   final _stationController = StreamController<List<KmaStation>>.broadcast();
   Stream<List<KmaStation>> get stationStream => _stationController.stream;
 
@@ -267,7 +275,6 @@ class KmaMonitorService {
   void setConnectionSource(String source) {
     final normalized = switch (source) {
       'pews_local' => 'pews_local',
-      'fan' => 'fan',
       _ => 'pews',
     };
     if (_connectionSource == normalized) return;
@@ -342,6 +349,9 @@ class KmaMonitorService {
 
   void _handleMessage(dynamic data, int urlIndex) {
     try {
+      final archiveReceipt = managedRelayRecording?.call() == true
+          ? DateTime.now()
+          : null;
       final message = data is List<int>
           ? decodeApiJsonBytes(data)
           : decodeApiJson(data as String);
@@ -355,7 +365,13 @@ class KmaMonitorService {
           break;
         case 'initial':
         case 'update':
-          _handleData(message['Data']);
+          _handleData(
+            message['Data'],
+            archiveReceipt: archiveReceipt,
+            original: archiveReceipt == null
+                ? null
+                : Map<String, dynamic>.from(message),
+          );
           break;
         case 'heartbeat':
           _channel?.sink.add('ping');
@@ -396,7 +412,11 @@ class KmaMonitorService {
     }
   }
 
-  void _handleData(dynamic data) {
+  void _handleData(
+    dynamic data, {
+    DateTime? archiveReceipt,
+    Map<String, dynamic>? original,
+  }) {
     if (_externalInputEnabled) return;
     if (data is! Map) return;
 
@@ -426,7 +446,12 @@ class KmaMonitorService {
       parsed.add(val);
     }
 
-    _applyRealtimeFrame(timestamp, parsed);
+    _applyRealtimeFrame(
+      timestamp,
+      parsed,
+      archiveReceipt: archiveReceipt,
+      original: original,
+    );
   }
 
   /// Feeds an authenticated external KMA frame through the same history,
@@ -465,7 +490,12 @@ class KmaMonitorService {
     _applyRealtimeFrame(timestamp, parsed);
   }
 
-  void _applyRealtimeFrame(DateTime timestamp, List<int> parsed) {
+  void _applyRealtimeFrame(
+    DateTime timestamp,
+    List<int> parsed, {
+    DateTime? archiveReceipt,
+    Map<String, dynamic>? original,
+  }) {
     final previousTimestamp = _lastDataTimestamp;
     if (previousTimestamp != null && !timestamp.isAfter(previousTimestamp)) {
       _logRejectedFrame('stale timestamp $timestamp');
@@ -490,7 +520,27 @@ class KmaMonitorService {
     }
 
     _processShakeDetection();
-    _stationController.add(List.unmodifiable(_stations));
+    _emitRelayStations(receivedAt: archiveReceipt, original: original);
+  }
+
+  void _emitRelayStations({
+    DateTime? receivedAt,
+    Map<String, dynamic>? original,
+  }) {
+    final stations = List<KmaStation>.unmodifiable(_stations);
+    final dataTime = dataTimeNotifier.value;
+    if (receivedAt != null && dataTime != null) {
+      try {
+        _relayArchiveByEmission[stations] = StationHistoryFrame(
+          receivedAt: receivedAt,
+          snapshot: ForegroundStationPayload.kma(stations, dataTime: dataTime),
+          originalJson: original,
+        );
+      } on Object catch (error) {
+        debugPrint('[KMA relay archive unavailable] $error');
+      }
+    }
+    _stationController.add(stations);
   }
 
   bool _matchesCoordinates(List<LatLng> coordinates) {
@@ -747,7 +797,14 @@ class KmaMonitorService {
   void _handleStationActiveExpired() {
     _checkShakeState();
     if (!_stationController.isClosed) {
-      _stationController.add(List.unmodifiable(_stations));
+      _emitRelayStations(
+        receivedAt:
+            !_externalInputEnabled &&
+                _connectionSource == 'pews' &&
+                managedRelayRecording?.call() == true
+            ? DateTime.now()
+            : null,
+      );
     }
   }
 

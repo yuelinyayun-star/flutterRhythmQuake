@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutterrhythmquake/core/utils/quake_time.dart';
 import 'package:flutterrhythmquake/models/unified_quake_data.dart';
+import 'package:flutterrhythmquake/services/android_eew_notification.dart';
+import 'package:flutterrhythmquake/widgets/ui/mobile_eew_card_presentation.dart';
 import 'package:flutterrhythmquake/providers/quake_provider.dart';
 import 'package:flutterrhythmquake/services/sources/native_station_runtime.dart';
 import 'package:flutterrhythmquake/services/sources/kma_monitor.dart';
@@ -166,7 +168,26 @@ void main() {
         DateTime.parse('2026-11-17T14:10:17Z'),
       );
       expect(local.hypocenter, relay.hypocenter);
-      expect(local.depth, -1);
+      expect(local.hypocenter, contains('尚州市'));
+      expect(local.displayHypocenter, '韩国 庆尚北道 尚州市 北西 22km (地区)');
+      expect(local.sourcePayload?['detailOriginalBase64'], base64Encode(earlyDetail));
+      for (final event in [local, relay]) {
+        expect(event.sourcePayload?['rawDepth'], 0);
+        expect(event.reportedMaxIntensityAreas, ['경북']);
+        expect(event.warnArea, isEmpty);
+        expect(event.depth, 0);
+        final card = MobileEewCardPresentation(event).frame(
+          local: (label: 'local', value: '-', accent: 0),
+          sCountdown: null,
+        );
+        expect(card['depth'], '0km');
+        expect(card['place'], event.displayHypocenter);
+        expect(
+          AndroidEewNotification.frame(event, latitude: null, longitude: null)
+              ['parameters'],
+          endsWith('  ·  0km'),
+        );
+      }
       expect(local.sourcePayload?['originalBase64'], base64Encode(official));
       expect(relay.sourcePayload?['originalBase64'], base64Encode(official));
       await provider.eewHistoryReadyForTest;
@@ -174,6 +195,7 @@ void main() {
       provider.handleUnifiedEventForTest(relay, suppressEffects: true);
       expect(provider.unifiedEvents, hasLength(1));
       expect(provider.unifiedEvents.single.eventId, local.eventId);
+      expect(provider.unifiedEvents.single.reportedMaxIntensityAreas, ['경북']);
       expect(provider.eewHistory.single.reports, hasLength(1));
       expect(tableRequests, 0);
 
@@ -183,10 +205,13 @@ void main() {
       final decodedFinal = Completer<UnifiedQuakeData>();
       stations.onFrame = (value) {
         for (final raw in value['eewEvents'] as List) {
-          if (!decodedFinal.isCompleted) {
-            decodedFinal.complete(
-              UnifiedQuakeData.fromMap(Map<String, dynamic>.from(raw as Map)),
-            );
+          final event = UnifiedQuakeData.fromMap(
+            Map<String, dynamic>.from(raw as Map),
+          );
+          // The real service can emit the binary report before .li details.
+          if (!decodedFinal.isCompleted &&
+              event.sourcePayload?['detailOriginalBase64'] != null) {
+            decodedFinal.complete(event);
           }
         }
         if ((value['stations'] as List).isNotEmpty &&
@@ -216,6 +241,9 @@ void main() {
       );
       expect(finalReport.isFinal, isTrue);
       expect(finalReport.depth, 20);
+      expect(finalReport.depthText, '20.0 km');
+      expect(finalReport.displayHypocenter, '韩国 庆尚北道 尚州市 北西 22km (地区)');
+      expect(finalReport.reportedMaxIntensityAreas, ['충북', '경북']);
       sourceNow = lateStamp;
       provider.handleUnifiedEventForTest(finalReport, suppressEffects: true);
       expect(provider.eewHistory.single.reports, hasLength(1));

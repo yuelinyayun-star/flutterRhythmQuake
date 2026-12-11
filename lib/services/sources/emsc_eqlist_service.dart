@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../hosted_catalogue_trace.dart';
 import 'api_json_decoder.dart';
 import 'dart:math' as math;
 
@@ -20,6 +21,8 @@ class EmscEqlistService {
   static const double _minimumMagnitude = 3.0;
   static final EmscEqlistService _instance = EmscEqlistService.detached();
   factory EmscEqlistService() => _instance;
+
+  EmscEqlistService.hosted() : this.detached();
 
   @visibleForTesting
   EmscEqlistService.detached({
@@ -51,7 +54,10 @@ class EmscEqlistService {
     if (response.statusCode != 200) {
       throw StateError('EMSC history HTTP ${response.statusCode}');
     }
-    final body = decodeApiJsonBytes(response.bodyBytes);
+    final body = measureCatalogueParse(
+      'emsc.decode',
+      () => decodeApiJsonBytes(response.bodyBytes),
+    );
     if (body is! Map || body['features'] is! List) {
       throw const FormatException('EMSC history has no features');
     }
@@ -128,10 +134,12 @@ class EmscEqlistService {
       try {
         final features = await _snapshotLoader();
         if (!_active(generation)) return;
-        for (final feature in features) {
-          _acceptFeature(feature, publishCurrent: false);
-        }
-        _publishList();
+        measureCatalogueParse('emsc.models', () {
+          for (final feature in features) {
+            _acceptFeature(feature, publishCurrent: false);
+          }
+          _publishList();
+        });
       } catch (error) {
         // History failure does not turn a working WS connection offline.
         debugPrint('EMSC: history sync failed: $error');
@@ -172,9 +180,12 @@ class EmscEqlistService {
 
   void _onFrame(dynamic frame) {
     try {
-      final message = frame is List<int>
-          ? decodeApiJsonBytes(frame)
-          : decodeApiJson(frame as String);
+      final message = measureCatalogueParse(
+        'emsc.wsDecode',
+        () => frame is List<int>
+            ? decodeApiJsonBytes(frame)
+            : decodeApiJson(frame as String),
+      );
       if (message is! Map || message['data'] is! Map) return;
       // The official protocol supplies {action, data: GeoJSON Feature}.
       final action = message['action']?.toString().toLowerCase();

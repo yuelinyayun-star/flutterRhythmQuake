@@ -2,6 +2,7 @@ import '../core/intensity_calculator.dart';
 import '../core/cwa_intensity_prediction.dart';
 import '../core/cwa_report_intensities.dart';
 import '../core/utils/quake_time.dart';
+import '../utils/kma_location.dart';
 import 'jma_lpgm_bulletin.dart' show jmaLpgmObservationTitle;
 import 'unified_quake_data.dart';
 
@@ -185,7 +186,16 @@ String? forcedInfoIntensityValue(UnifiedQuakeData event) {
   ).toString();
 }
 
+/// An explicit KMA warning magnitude-independent intensity of 0 is a real
+/// report value; it must not be clamped to Roman I by the general formatter.
+bool isKmaEewReportedZeroIntensity(UnifiedQuakeData event) =>
+    event.source == 'kmaEew' &&
+    event.isEew &&
+    !event.useShindo &&
+    double.tryParse(event.maxIntensity.trim()) == 0;
+
 String infoIntensityDisplayValue(UnifiedQuakeData event) {
+  if (isKmaEewReportedZeroIntensity(event)) return '0';
   final estimated = forcedInfoIntensityValue(event);
   if (estimated == null) {
     return event.useShindo
@@ -207,6 +217,7 @@ class UnifiedEventPresentation {
     required this.intensityValue,
     required this.apiTypeLabel,
     this.detailText = '',
+    this.sasmexStatus,
   });
 
   final String title;
@@ -218,6 +229,7 @@ class UnifiedEventPresentation {
   final String intensityValue;
   final String apiTypeLabel;
   final String detailText;
+  final ({String type, String severity})? sasmexStatus;
 
   factory UnifiedEventPresentation.fromEvent(
     UnifiedQuakeData event, {
@@ -256,8 +268,11 @@ class UnifiedEventPresentation {
       final messageType = _sasmexText(
         raw?['msgType'] ?? sourceSummary?['msgType'],
       );
-      final statusText =
-          '类型：${messageType ?? '未知'} · 严重性：${rawSeverity ?? '未知'}';
+      final status = (
+        type: messageType ?? '未知',
+        severity: rawSeverity ?? '未知',
+      );
+      final statusText = '类型：${status.type} · 严重性：${status.severity}';
       final details = <String>[
         for (final field in const {
           'region': '原始地点',
@@ -287,6 +302,7 @@ class UnifiedEventPresentation {
         intensityValue: severityLabel,
         apiTypeLabel: event.apiTypeLabel,
         detailText: details.join('\n'),
+        sasmexStatus: status,
       );
     }
     if (event.isJmaLpgm) {
@@ -340,7 +356,9 @@ class UnifiedEventPresentation {
     final isFullInvestigation =
         hypocenterInvestigating && magnitudeInvestigating;
     final title = _displayTitle(event);
-    final primaryText = hypocenterInvestigating ? '震源 調査中' : event.hypocenter;
+    final primaryText = !event.hasKmaDisplayLocation && hypocenterInvestigating
+        ? '震源 調査中'
+        : event.displayHypocenter;
     final magnitudeText = magnitudeInvestigating
         ? '規模 調査中'
         : event.isAssumption
@@ -382,6 +400,9 @@ class UnifiedEventPresentation {
         ? '噴火'
         : intensityValue;
 
+    final displayAreas = event.source == 'kmaEew' && !event.isCanceled
+        ? kmaChineseDisplayAreas(event.reportedMaxIntensityAreas)
+        : const <String>[];
     return UnifiedEventPresentation(
       title: title,
       primaryText: primaryText,
@@ -391,6 +412,9 @@ class UnifiedEventPresentation {
       intensityLabel: intensityLabel,
       intensityValue: displayIntensityValue,
       apiTypeLabel: event.apiTypeLabel,
+      detailText: displayAreas.isEmpty
+          ? ''
+          : '最大烈度相关地区：${displayAreas.join('、')}',
     );
   }
 
@@ -410,8 +434,16 @@ String? _sasmexText(Object? value) {
 }
 
 String _displayTitle(UnifiedQuakeData event) {
-  final titleText = event.displayTitleText;
-  final rawReport = event.reportNumText.trim();
+  var titleText = event.displayTitleText;
+  if (event.isEew && event.source == 'jmaEew' && !event.isCanceled) {
+    // The telegram product title can say 地震動予報 even for a warning.
+    // Use the same warning/forecast wording as the normalized JMA adapters.
+    titleText = titleText.replaceFirstMapped(
+      _jmaEewProductTitle,
+      (match) => '${match[1]}（${event.isWarn ? '警報' : '予報'}）',
+    );
+  }
+  final rawReport = event.displayReportNumText.trim();
   final report = !event.isEew && rawReport.toLowerCase() == 'reviewed'
       ? ''
       : rawReport;
@@ -438,6 +470,8 @@ String _displayTitle(UnifiedQuakeData event) {
 
   return '$titleText $report';
 }
+
+final _jmaEewProductTitle = RegExp(r'(緊急地震速報)\s*[（(]地震動予報[）)]');
 
 bool _isInvestigatingHypocenter(String value) {
   final text = value.trim();

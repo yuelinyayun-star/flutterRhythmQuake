@@ -4,46 +4,55 @@ import 'package:latlong2/latlong.dart';
 
 import '../../core/utils/world_wrap.dart';
 import '../../services/location_service.dart';
+import 'station_gpu_overlay_layers.dart';
+import 'vector_basemap_gpu_overlays.dart';
 
 class UserLocationLayer extends StatelessWidget {
   const UserLocationLayer({super.key});
 
   @override
-  Widget build(BuildContext context) {
-    return ValueListenableBuilder(
-      valueListenable: LocationService().positionListenable,
-      builder: (context, pos, _) {
-        if (pos == null) return const SizedBox.shrink();
-
-        return Builder(
-          builder: (innerContext) {
-            final camera = MapCamera.of(innerContext);
-            final latLng = WorldWrap.latLngClosestToCamera(
-              LatLng(pos.latitude, pos.longitude),
-              camera,
-            );
-            final centerPos = camera.getOffsetFromOrigin(latLng);
-
-            final size = MediaQuery.of(innerContext).size;
-            if (centerPos.dx < -50 ||
-                centerPos.dx > size.width + 50 ||
-                centerPos.dy < -50 ||
-                centerPos.dy > size.height + 50) {
-              return const SizedBox.shrink();
-            }
-
-            return CustomPaint(
-              painter: UserLocationPainter(
-                center: centerPos,
-                zoom: camera.zoom,
-              ),
-              size: Size.infinite,
-            );
-          },
-        );
-      },
-    );
-  }
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: LocationService().positionListenable,
+    builder: (context, pos, _) {
+      if (pos == null || !pos.latitude.isFinite || !pos.longitude.isFinite) {
+        return const SizedBox.shrink();
+      }
+      final coordinate = LatLng(pos.latitude, pos.longitude);
+      return GpuBadgeMarkerLayer(
+        slot: VectorBasemapGpuLayerSlot.userLocation,
+        traceLabel: 'userLocation',
+        markers: [
+          GpuBadgeMarker(
+            coordinate: coordinate,
+            spriteKey: 'user_location_original_v1',
+            logicalSize: const Size.square(36),
+            // Bake exactly the original four draw operations once into an atlas.
+            // The 2dp pad retains the outer edge antialiasing.
+            paintSprite: (canvas, size) => UserLocationPainter(
+              center: size.center(Offset.zero),
+              zoom: 0,
+            ).paint(canvas, size),
+          ),
+        ],
+        fallbackBuilder: (context) {
+          final camera = MapCamera.of(context);
+          final latLng = WorldWrap.latLngClosestToCamera(coordinate, camera);
+          final center = camera.getOffsetFromOrigin(latLng);
+          final size = MediaQuery.of(context).size;
+          if (center.dx < -50 ||
+              center.dx > size.width + 50 ||
+              center.dy < -50 ||
+              center.dy > size.height + 50) {
+            return const SizedBox.shrink();
+          }
+          return CustomPaint(
+            painter: UserLocationPainter(center: center, zoom: camera.zoom),
+            size: Size.infinite,
+          );
+        },
+      );
+    },
+  );
 }
 
 class UserLocationPainter extends CustomPainter {

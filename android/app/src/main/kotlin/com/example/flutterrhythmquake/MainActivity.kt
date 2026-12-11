@@ -14,6 +14,7 @@ import kotlin.math.abs
 
 class MainActivity : FlutterActivity() {
     private var externalSubtitles: ExternalSubtitleWindow? = null
+    private var mobileEewCard: MobileEewCardWindow? = null
 
     private companion object {
         const val TARGET_REFRESH_RATE = 60f
@@ -23,11 +24,17 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         externalSubtitles = ExternalSubtitleWindow(this, flutterEngine.dartExecutor.binaryMessenger)
+        mobileEewCard = MobileEewCardWindow(this, flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             SYSTEM_SETTINGS_CHANNEL,
         ).setMethodCallHandler { call, result ->
             try {
+                if (call.method == "setExcludeFromRecents") {
+                    val exclude = call.argument<Boolean>("exclude") ?: false
+                    result.success(applyExcludeFromRecents(exclude))
+                    return@setMethodCallHandler
+                }
                 if (call.method == "getBackgroundPowerStatus") {
                     val power = getSystemService(POWER_SERVICE) as PowerManager
                     val activity = getSystemService(ACTIVITY_SERVICE) as ActivityManager
@@ -70,6 +77,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        mobileEewCard?.dispose()
+        mobileEewCard = null
         externalSubtitles?.dispose()
         externalSubtitles = null
         super.cleanUpFlutterEngine(flutterEngine)
@@ -83,11 +92,45 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyDisplayFrameRateLimit()
+        applySavedExcludeFromRecents()
     }
 
     override fun onResume() {
         super.onResume()
         applyDisplayFrameRateLimit()
+        applySavedExcludeFromRecents()
+    }
+
+    override fun onPostResume() {
+        super.onPostResume()
+        mobileEewCard?.setActivityResumed(true)
+    }
+
+    override fun onPause() {
+        mobileEewCard?.setActivityResumed(false)
+        super.onPause()
+    }
+
+    private fun applySavedExcludeFromRecents() {
+        try {
+            val prefs = getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
+            val enabled = prefs.getBoolean("flutter.background_enabled", false)
+            val hide = prefs.getBoolean("flutter.background_hide_from_recents", false)
+            applyExcludeFromRecents(enabled && hide)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun applyExcludeFromRecents(exclude: Boolean): Boolean {
+        return try {
+            val activityManager = getSystemService(ACTIVITY_SERVICE) as ActivityManager
+            for (task in activityManager.appTasks) {
+                task.setExcludeFromRecents(exclude)
+            }
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun applyDisplayFrameRateLimit() {

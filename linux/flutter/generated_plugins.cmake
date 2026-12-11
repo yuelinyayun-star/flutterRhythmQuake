@@ -6,6 +6,7 @@ list(APPEND FLUTTER_PLUGIN_LIST
   audioplayers_linux
   flutter_secure_storage_linux
   local_notifier
+  maplibre_native
   screen_retriever
   sqlite3_flutter_libs
   tray_manager

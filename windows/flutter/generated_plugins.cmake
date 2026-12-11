@@ -8,6 +8,7 @@ list(APPEND FLUTTER_PLUGIN_LIST
   flutter_tts
   geolocator_windows
   local_notifier
+  maplibre_native
   screen_retriever
   sqlite3_flutter_libs
   tray_manager

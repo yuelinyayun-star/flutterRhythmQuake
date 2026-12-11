@@ -4,9 +4,11 @@ import 'package:flutter/foundation.dart' show kIsWeb, defaultTargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:maplibre/maplibre.dart' as ml;
 
 import '../../models/unified_quake_data.dart';
 import '../../models/volcano_event_data.dart';
+import 'vector_basemap_gpu_overlays.dart';
 
 /// Displays the official JMA AshInfo geometry for the currently applicable
 /// ashfall forecast window. It has no data fetching or camera behavior.
@@ -43,9 +45,17 @@ class VolcanoAshfallLayer extends StatefulWidget {
 }
 
 class _VolcanoAshfallLayerState extends State<VolcanoAshfallLayer> {
+  static int _nextGpuGroupSeq = 0;
+
   Timer? _windowTimer;
   AppLifecycleListener? _lifecycle;
   DateTime _now = DateTime.now();
+
+  late final String _gpuGroupId = 'ashfall_${++_nextGpuGroupSeq}';
+  VectorBasemapGpuOverlayController? _activeGpuController;
+  String? _gpuUploadedSignature;
+  bool _gpuCommitted = false;
+  int _gpuSyncGeneration = 0;
 
   @override
   void initState() {
@@ -57,13 +67,26 @@ class _VolcanoAshfallLayerState extends State<VolcanoAshfallLayer> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncGpuOverlay();
+  }
+
+  @override
   void didUpdateWidget(covariant VolcanoAshfallLayer oldWidget) {
     super.didUpdateWidget(oldWidget);
     _syncTimer();
+    _syncGpuOverlay();
   }
 
   @override
   void dispose() {
+    _gpuSyncGeneration++;
+    final controller = _activeGpuController;
+    _activeGpuController = null;
+    if (controller != null && !controller.isDisposed) {
+      unawaited(controller.removeGroup(_gpuGroupId));
+    }
     _lifecycle?.dispose();
     _windowTimer?.cancel();
     super.dispose();
@@ -85,17 +108,142 @@ class _VolcanoAshfallLayerState extends State<VolcanoAshfallLayer> {
   }
 
   void _refreshWindow() {
-    if (mounted && _windowTimer != null) setState(() => _now = DateTime.now());
+    if (mounted && _windowTimer != null) {
+      setState(() => _now = DateTime.now());
+      _syncGpuOverlay();
+    }
   }
 
-  @override
-  Widget build(BuildContext context) {
+  List<Polygon> _collectPolygons() {
     final polygons = <Polygon>[];
     for (final event in widget.events) {
       final window = event.volcanoEvent?.mapAshfallWindow(now: _now);
       if (window == null) continue;
       polygons.addAll(VolcanoAshfallLayer.polygonsForWindow(window));
     }
+    return polygons;
+  }
+
+  void _syncGpuOverlay() {
+    final gpuScope = VectorBasemapGpuOverlayScope.maybeOf(context);
+    final controller = gpuScope != null && !gpuScope.controller.isDisposed
+        ? gpuScope.controller
+        : null;
+
+    if (!identical(controller, _activeGpuController)) {
+      final previous = _activeGpuController;
+      _activeGpuController = controller;
+      _gpuUploadedSignature = null;
+      _gpuCommitted = false;
+      _gpuSyncGeneration++;
+      if (previous != null && !previous.isDisposed) {
+        unawaited(previous.removeGroup(_gpuGroupId));
+      }
+    }
+
+    if (controller == null) return;
+
+    final polygons = _collectPolygons();
+    if (polygons.isEmpty) {
+      if (_gpuCommitted || _gpuUploadedSignature != null) {
+        _gpuUploadedSignature = null;
+        _gpuCommitted = false;
+        _gpuSyncGeneration++;
+        unawaited(controller.removeGroup(_gpuGroupId));
+      }
+      return;
+    }
+
+    final sigBuf = StringBuffer()..write(polygons.length);
+    for (final p in polygons) {
+      sigBuf
+        ..write('|')
+        ..write(p.color?.toARGB32() ?? 0)
+        ..write(':')
+        ..write(p.points.length)
+        ..write(':')
+        ..write(p.points.first.latitude.toStringAsFixed(3));
+    }
+    final sig = sigBuf.toString();
+    if (_gpuUploadedSignature == sig) return;
+    _gpuUploadedSignature = sig;
+    final generation = ++_gpuSyncGeneration;
+
+    final features = <Map<String, Object?>>[];
+    for (final p in polygons) {
+      if (p.points.length < 3 || p.color == null) continue;
+      final ring = <List<double>>[
+        for (final pt in p.points)
+          if (pt.latitude.isFinite && pt.longitude.isFinite)
+            [pt.longitude, pt.latitude],
+      ];
+      if (ring.length < 3) continue;
+      if (ring.first[0] != ring.last[0] || ring.first[1] != ring.last[1]) {
+        ring.add([ring.first[0], ring.first[1]]);
+      }
+      features.add({
+        'type': 'Feature',
+        'geometry': {
+          'type': 'Polygon',
+          'coordinates': [ring],
+        },
+        'properties': {
+          'fc': VectorBasemapGpuOverlayController.rgbHex(p.color!),
+          'fo': p.color!.a.clamp(0.0, 1.0),
+          'bc': VectorBasemapGpuOverlayController.rgbHex(p.borderColor),
+          'bo': p.borderColor.a.clamp(0.0, 1.0),
+          'bw': p.borderStrokeWidth,
+        },
+      });
+    }
+
+    unawaited(
+      controller
+          .upsertGeoJsonGroup(
+            groupId: _gpuGroupId,
+            slot: VectorBasemapGpuLayerSlot.intensityFill,
+            data: ml.GeoJsonData.json({
+              'type': 'FeatureCollection',
+              'features': features,
+            }),
+            buildLayers: (sourceId) => [
+              ml.FillStyleLayer(
+                id: 'rq_lyr_${_gpuGroupId}_fill',
+                sourceId: sourceId,
+                color: const ml.Expression<Color>.raw(['get', 'fc']),
+                opacity: const ml.Expression<num>.raw(['get', 'fo']),
+              ),
+              ml.LineStyleLayer(
+                id: 'rq_lyr_${_gpuGroupId}_line',
+                sourceId: sourceId,
+                color: const ml.Expression<Color>.raw(['get', 'bc']),
+                opacity: const ml.Expression<num>.raw(['get', 'bo']),
+                width: const ml.Expression<num>.raw(['get', 'bw']),
+              ),
+            ],
+          )
+          .then((ok) {
+            if (!mounted ||
+                generation != _gpuSyncGeneration ||
+                !identical(controller, _activeGpuController)) {
+              return;
+            }
+            if (ok != _gpuCommitted) {
+              setState(() => _gpuCommitted = ok);
+            }
+          }),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if ((VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) ||
+        (_gpuCommitted &&
+            _activeGpuController != null &&
+            !_activeGpuController!.isDisposed)) {
+      return const SizedBox.shrink();
+    }
+    final polygons = _collectPolygons();
     if (polygons.isEmpty) return const SizedBox.shrink();
     return RepaintBoundary(child: PolygonLayer(polygons: polygons));
   }

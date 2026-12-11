@@ -1,3 +1,5 @@
+import 'hosted_cmt_http.dart';
+import 'hosted_aux_parse.dart';
 import 'dart:async';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
@@ -58,16 +60,17 @@ class JmaCmtService {
   Future<void> fetch() async {
     final generation = _generation;
     try {
-      final resp = await http
-          .get(Uri.parse(_url))
-          .timeout(const Duration(seconds: 15));
+      final (status, result) = await fetchCmtHttp('jmaCmt', Uri.parse(_url),
+          null, _listHttp, timeout: const Duration(seconds: 15),
+          stillCurrent: () => generation == _generation);
       if (generation != _generation) return;
-      if (resp.statusCode != 200) {
+      if (status != 200) {
         onStatusChanged?.call(false);
-        print('JMA CMT HTTP ${resp.statusCode}');
+        print('JMA CMT HTTP $status');
         return;
       }
-      final list = _parseHtml(resp.body);
+      final list = result!;
+      if (generation != _generation) return;
       final currentDetailPaths = <String>{};
       for (final item in list) {
         if (generation != _generation) return;
@@ -98,6 +101,17 @@ class JmaCmtService {
       onStatusChanged?.call(false);
     }
   }
+
+  static List<Map<String, dynamic>> _listHttp(http.Response r, Null _) => _parseResponse(auxHttpBody(r));
+  static Map<String, dynamic>? _detailHttp(http.Response r, Null _) => _parseDetailResponse(auxHttpBody(r));
+
+  static List<Map<String, dynamic>> _parseResponse(AuxHttpBody raw) =>
+      JmaCmtService()._parseHtml(auxResponse(raw).body);
+
+  @visibleForTesting
+  Future<List<Map<String, dynamic>>> parseListResponseForTest(
+    http.Response r,
+  ) => HostedAuxParse.run('jmaCmt', auxHttpBody(r), _parseResponse);
 
   /// Exposes the unchanged HTML parser for captured-official-response tests.
   /// It performs no request and shares the production field mapping.
@@ -181,75 +195,78 @@ class JmaCmtService {
   Future<Map<String, dynamic>?> _fetchDetail(String detailPath) async {
     try {
       final uri = Uri.parse(_url).resolve(detailPath);
-      final resp = await http.get(uri).timeout(const Duration(seconds: 15));
-      if (resp.statusCode != 200) return null;
-
-      final tables = RegExp(
-        r'<table\s+class="mech mtx data">(.*?)</table>',
-        dotAll: true,
-      ).allMatches(resp.body).toList();
-      // The third data table is JMA's moment-tensor table.
-      if (tables.length < 3) return null;
-      List<String> tableCells(int index) =>
-          RegExp(
-            r'<t[hd][^>]*>(.*?)</t[hd]>',
-            dotAll: true,
-          ).allMatches(tables[index].group(1) ?? '').map((match) {
-            return _stripTags(match.group(1) ?? '').trim();
-          }).toList();
-
-      final centroidCells = tableCells(1);
-      final tensorCells = tableCells(2);
-      final qualityCells = tables.length > 4 ? tableCells(4) : const <String>[];
-      if (tensorCells.length < 20 || centroidCells.length < 10) return null;
-
-      final values = <String, dynamic>{
-        'mrr': tensorCells[11],
-        'mtt': tensorCells[12],
-        'mff': tensorCells[13],
-        'mrt': tensorCells[14],
-        'mrf': tensorCells[15],
-        'mtf': tensorCells[16],
-      };
-      if (values.values.any(
-        (value) => double.tryParse(value.toString()) == null,
-      )) {
-        return null;
-      }
-      final centroidLatitude = _parseDms(centroidCells[6]);
-      final centroidLongitude = _parseDms(centroidCells[7]);
-      final centroidDepth = _parseDepth(centroidCells[8]);
-      final stationCount = qualityCells.length >= 2
-          ? int.tryParse(
-              RegExp(r'\d+').firstMatch(qualityCells[1])?.group(0) ?? '',
-            )
-          : null;
-      final varianceReduction = qualityCells.length >= 4
-          ? double.tryParse(
-              RegExp(r'\d+(?:\.\d+)?').firstMatch(qualityCells[3])?.group(0) ??
-                  '',
-            )
-          : null;
-      return {
-        'centroidDepth': centroidDepth,
-        'momentTensor': values,
-        'momentTensorConvention': 'rtp',
-        'cmtMetadata': {
-          'centroidTime': centroidCells[5],
-          'centroidLatitude': centroidLatitude,
-          'centroidLongitude': centroidLongitude,
-          'scalarMoment': tensorCells[10],
-          'scalarMomentExponent': int.tryParse(tensorCells[17]),
-          'scalarMomentUnit': tensorCells[18],
-          'nonDoubleCoupleRatio': double.tryParse(tensorCells[19]),
-          'stationCount': stationCount,
-          'varianceReduction': varianceReduction,
-        },
-      };
+      final (_, result) = await fetchCmtHttp('jmaCmtDetail', uri,
+          null, _detailHttp, timeout: const Duration(seconds: 15));
+      return result;
     } catch (e) {
       print('JMA CMT detail fetch error: $e');
       return null;
     }
+  }
+
+  static Map<String, dynamic>? _parseDetailResponse(AuxHttpBody raw) {
+    final tables = RegExp(
+      r'<table\s+class="mech mtx data">(.*?)</table>',
+      dotAll: true,
+    ).allMatches(auxResponse(raw).body).toList();
+    // The third data table is JMA's moment-tensor table.
+    if (tables.length < 3) return null;
+    List<String> tableCells(int index) =>
+        RegExp(
+          r'<t[hd][^>]*>(.*?)</t[hd]>',
+          dotAll: true,
+        ).allMatches(tables[index].group(1) ?? '').map((match) {
+          return JmaCmtService()._stripTags(match.group(1) ?? '').trim();
+        }).toList();
+
+    final centroidCells = tableCells(1);
+    final tensorCells = tableCells(2);
+    final qualityCells = tables.length > 4 ? tableCells(4) : const <String>[];
+    if (tensorCells.length < 20 || centroidCells.length < 10) return null;
+
+    final values = <String, dynamic>{
+      'mrr': tensorCells[11],
+      'mtt': tensorCells[12],
+      'mff': tensorCells[13],
+      'mrt': tensorCells[14],
+      'mrf': tensorCells[15],
+      'mtf': tensorCells[16],
+    };
+    if (values.values.any(
+      (value) => double.tryParse(value.toString()) == null,
+    )) {
+      return null;
+    }
+    final centroidLatitude = JmaCmtService()._parseDms(centroidCells[6]);
+    final centroidLongitude = JmaCmtService()._parseDms(centroidCells[7]);
+    final centroidDepth = JmaCmtService()._parseDepth(centroidCells[8]);
+    final stationCount = qualityCells.length >= 2
+        ? int.tryParse(
+            RegExp(r'\d+').firstMatch(qualityCells[1])?.group(0) ?? '',
+          )
+        : null;
+    final varianceReduction = qualityCells.length >= 4
+        ? double.tryParse(
+            RegExp(r'\d+(?:\.\d+)?').firstMatch(qualityCells[3])?.group(0) ??
+                '',
+          )
+        : null;
+    return {
+      'centroidDepth': centroidDepth,
+      'momentTensor': values,
+      'momentTensorConvention': 'rtp',
+      'cmtMetadata': {
+        'centroidTime': centroidCells[5],
+        'centroidLatitude': centroidLatitude,
+        'centroidLongitude': centroidLongitude,
+        'scalarMoment': tensorCells[10],
+        'scalarMomentExponent': int.tryParse(tensorCells[17]),
+        'scalarMomentUnit': tensorCells[18],
+        'nonDoubleCoupleRatio': double.tryParse(tensorCells[19]),
+        'stationCount': stationCount,
+        'varianceReduction': varianceReduction,
+      },
+    };
   }
 
   /// 解析日本时间字符串（如 "2026-07-28 23:01:57.2"）为 UTC DateTime

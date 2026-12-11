@@ -1,4 +1,11 @@
+import 'dart:ui' as ui;
+
+import 'package:maplibre/maplibre.dart' as ml;
 import 'package:flutter/material.dart';
+
+import 'cut17_product_geojson_group.dart';
+import 'vector_basemap_gpu_overlays.dart';
+
 import 'package:flutter_map/flutter_map.dart';
 import 'package:intl/intl.dart' show DateFormat;
 import 'package:latlong2/latlong.dart' show LatLng;
@@ -27,7 +34,11 @@ class UsgsShakeMapLayer extends StatelessWidget {
     final camera = MapCamera.of(context);
     return Stack(
       children: [
-        if (data != null && product != null)
+        if (data != null &&
+            product != null &&
+            VectorBasemapGpuOverlayScope.useNativeLayersOf(context))
+          _NativeShakeMap(key: ObjectKey(data), frame: data)
+        else if (data != null && product != null)
           Positioned.fill(
             child: IgnorePointer(
               child: RepaintBoundary(
@@ -329,4 +340,229 @@ class UsgsMmiContourPainter extends CustomPainter {
       camera.zoom != oldDelegate.camera.zoom ||
       camera.rotation != oldDelegate.camera.rotation ||
       camera.nonRotatedSize != oldDelegate.camera.nonRotatedSize;
+}
+
+class _Anchor {
+  const _Anchor(this.id, this.ll, this.length);
+  final int id;
+  final LatLng ll;
+  final double length;
+}
+
+class _CandidateLine {
+  _CandidateLine(this.length, this.anchors, this.order);
+  final double length;
+  final List<_Anchor> anchors;
+  final int order;
+}
+
+class _ContourNative {
+  _ContourNative(this.source, this.lines, this.label, this.size);
+  final UsgsMmiContour source;
+  final List<_CandidateLine> lines;
+  final String label;
+  final Size size;
+}
+
+TextPainter _mmiText(String label, Color color) => TextPainter(
+  text: TextSpan(
+    text: label,
+    style: TextStyle(color: color, fontSize: 11, fontWeight: FontWeight.w600),
+  ),
+  textDirection: TextDirection.ltr,
+)..layout();
+
+class _NativeShakeMap extends StatefulWidget {
+  const _NativeShakeMap({super.key, required this.frame});
+  final UsgsShakeMapFrame frame;
+  @override
+  State<_NativeShakeMap> createState() => _NativeShakeMapState();
+}
+
+class _NativeShakeMapState extends State<_NativeShakeMap> {
+  List<_ContourNative>? _contours;
+  Crs? _crs;
+  List<_ContourNative> _precompute(MapCamera camera) {
+    var nextAnchor = 0;
+    final all = <_ContourNative>[];
+    for (final contour in widget.frame.contours) {
+      final lines = <_CandidateLine>[];
+      for (final line in contour.lines) {
+        final xy = productLine(line);
+        final points = [
+          for (final p in xy) camera.projectAtZoom(LatLng(p[1], p[0]), 0),
+        ];
+        final anchors = <_Anchor>[];
+        var sum = 0.0;
+        for (var i = 1; i < points.length; i++) {
+          final a = points[i - 1], b = points[i], len = (b - a).distance;
+          sum += len;
+          if (len > 0) {
+            anchors.add(
+              _Anchor(
+                ++nextAnchor,
+                camera.unprojectAtZoom((a + b) / 2, 0),
+                len,
+              ),
+            );
+          }
+        }
+        anchors.sort((a, b) {
+          final cmp = b.length.compareTo(a.length);
+          return cmp == 0 ? a.id.compareTo(b.id) : cmp;
+        });
+        lines.add(_CandidateLine(sum, anchors, lines.length));
+      }
+      lines.sort((a, b) {
+        final cmp = b.length.compareTo(a.length);
+        return cmp == 0 ? a.order.compareTo(b.order) : cmp;
+      });
+      final label =
+          'MMI ${contour.value.toStringAsFixed(contour.value == contour.value.roundToDouble() ? 0 : 1)}';
+      final t = _mmiText(label, Color(contour.colorArgb));
+      all.add(
+        _ContourNative(contour, lines, label, Size(t.width + 8, t.height + 4)),
+      );
+      t.dispose();
+    }
+    return all;
+  }
+
+  // Same length threshold, longest visible segment, margin and prior-label
+  // collision rule as the canvas painter. Candidate lengths are Mercator z0
+  // lengths: pan and rotation preserve ordering; zoom is a uniform scale.
+  List<int> _select(MapCamera cam, List<_ContourNative> contours) {
+    final visible = (Offset.zero & cam.nonRotatedSize).deflate(25);
+    final occupied = <Rect>[];
+    final scale = cam.crs.scale(cam.zoom) / cam.crs.scale(0);
+    return [
+      for (final c in contours)
+        (() {
+          for (final l in c.lines) {
+            if (l.length * scale <= 70) break;
+            for (final a in l.anchors) {
+              final pos = cam.latLngToScreenOffset(
+                WorldWrap.latLngClosestToCamera(a.ll, cam),
+              );
+              if (!visible.contains(pos)) continue;
+              final rect = Rect.fromCenter(
+                center: pos,
+                width: c.size.width,
+                height: c.size.height,
+              );
+              if (occupied.any((r) => r.overlaps(rect.inflate(5)))) return -1;
+              occupied.add(rect);
+              return a.id;
+            }
+          }
+          return -1;
+        })(),
+    ];
+  }
+
+  String _sprite(_ContourNative c, double dpr) =>
+      'rq_mmi_${c.label}_${c.source.colorArgb}_$dpr';
+  ProductSprite _bake(_ContourNative c, double dpr) {
+    final recorder = ui.PictureRecorder(),
+        t = _mmiText(c.label, Color(c.source.colorArgb));
+    final w = (c.size.width * dpr).ceil(), h = (c.size.height * dpr).ceil();
+    final canvas = Canvas(recorder)..scale(dpr);
+    final origin = Offset(
+      (w / dpr - c.size.width) / 2,
+      (h / dpr - c.size.height) / 2,
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(origin & c.size, const Radius.circular(3)),
+      Paint()..color = const Color(0xCC171717),
+    );
+    t.paint(canvas, origin + const Offset(4, 2));
+    t.dispose();
+    final picture = recorder.endRecording(), img = picture.toImageSync(w, h);
+    picture.dispose();
+    return (image: img, pixelRatio: dpr, sdf: false);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cam = MapCamera.of(context);
+    if (_contours == null || _crs != cam.crs) {
+      _contours = _precompute(cam);
+      _crs = cam.crs;
+    }
+    final contours = _contours!,
+        selected = _select(cam, contours),
+        dpr = MediaQuery.devicePixelRatioOf(context);
+    ml.Expression<bool> mask(int id) => ml.Expression<bool>.raw([
+      '==',
+      ['get', 'a'],
+      id,
+    ]);
+    return ProductGeoJsonGroup(
+      group: 'usgsShakeMap',
+      slot: VectorBasemapGpuLayerSlot.usgsShakeMap,
+      revision: (widget.frame, _crs, dpr),
+      propertiesRevision: selected.join(','),
+      sprites: () => {
+        for (final c in contours) _sprite(c, dpr): () => _bake(c, dpr),
+      },
+      features: () => [
+        for (var i = 0; i < contours.length; i++) ...[
+          for (final l in contours[i].source.lines)
+            productFeature('LineString', productLine(l), {'cidx': i}),
+          for (final l in contours[i].lines)
+            for (final a in l.anchors)
+              productFeature(
+                'Point',
+                [a.ll.longitude, a.ll.latitude],
+                {'a': a.id},
+              ),
+        ],
+      ],
+      layers: (source, id) => [
+        for (var i = 0; i < contours.length; i++) ...[
+          for (final outer in [true, false])
+            ml.LineStyleLayer(
+              id: '${id}_${i}_$outer',
+              sourceId: source,
+              filter: ml.Expression<bool>.raw([
+                '==',
+                ['get', 'cidx'],
+                i,
+              ]),
+              color: ml.Literal(
+                outer
+                    ? const Color(0xff000000)
+                    : Color(contours[i].source.colorArgb).withAlpha(255),
+              ),
+              opacity: ml.Literal(
+                outer ? 136 / 255 : Color(contours[i].source.colorArgb).a,
+              ),
+              cap: const ml.Literal(ml.LineCap.round),
+              join: const ml.Literal(ml.LineJoin.round),
+              width: ml.Literal(contours[i].source.weight + (outer ? 1 : 0)),
+            ),
+          ml.SymbolStyleLayer(
+            id: '${id}_label_$i',
+            sourceId: source,
+            filter: mask(selected[i]),
+            iconImage: ml.Literal(_sprite(contours[i], dpr)),
+            iconAllowOverlap: const ml.Literal(true),
+            iconIgnorePlacement: const ml.Literal(true),
+            iconRotationAlignment: const ml.Literal(
+              ml.IconRotationAlignment.viewport,
+            ),
+            iconPitchAlignment: const ml.Literal(
+              ml.IconPitchAlignment.viewport,
+            ),
+          ),
+        ],
+      ],
+      updateProperties: (layers) {
+        var i = 0;
+        for (final layer in layers.whereType<ml.SymbolStyleLayer>()) {
+          layer.filter = mask(selected[i++]);
+        }
+      },
+    );
+  }
 }

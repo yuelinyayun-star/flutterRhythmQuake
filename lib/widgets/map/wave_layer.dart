@@ -1,9 +1,12 @@
 import 'dart:async';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
+import 'package:maplibre/maplibre.dart' as ml;
+
 import '../../models/quake_message.dart';
 import '../../models/sasmex_map_geometry.dart';
 import '../../core/calculator.dart';
@@ -12,6 +15,15 @@ import '../../core/utils/world_wrap.dart';
 import '../../services/ntp_service.dart';
 import '../../core/utils/quake_time.dart';
 import '../../core/event_animation_clock.dart';
+import 'station_gpu_overlay_layers.dart';
+import 'vector_basemap_gpu_overlays.dart';
+
+@visibleForTesting
+({double pRadiusKm, double sRadiusKm}) debugWaveDisplayRadii(
+  QuakeMessage event,
+  double elapsed, {
+  bool loadFailed = false,
+}) => _QuakeWaveLayerState._computeWaveRadiiKm(event, elapsed, loadFailed);
 
 enum SWaveColorMode { alert, magnitude, intensity }
 
@@ -22,6 +34,7 @@ class QuakeWaveLayer extends StatefulWidget {
   final SWaveColorMode colorMode;
   final double frameRate;
   final bool blinkOn;
+  final ValueListenable<bool>? blinkListenable;
   final Color? pWaveColor;
   final Color? sWaveColor;
   final bool showCrosshair;
@@ -38,6 +51,7 @@ class QuakeWaveLayer extends StatefulWidget {
     this.colorMode = SWaveColorMode.alert,
     this.frameRate = 4,
     this.blinkOn = true,
+    this.blinkListenable,
     this.pWaveColor,
     this.sWaveColor,
     this.showCrosshair = true,
@@ -50,13 +64,40 @@ class QuakeWaveLayer extends StatefulWidget {
 }
 
 class _QuakeWaveLayerState extends State<QuakeWaveLayer> {
+  static int _nextGpuWaveSeq = 0;
+
   EventAnimationLease? _clockLease;
+  Listenable? _gpuWaveClock;
+  late final String _gpuWaveGroupId = 'qwave_${++_nextGpuWaveSeq}';
+  VectorBasemapGpuOverlayController? _activeGpuController;
+  bool _gpuWavesCommitted = false;
+  bool _tableLoadFailed = false;
+  bool _gpuWaveDirty = false;
+  bool _gpuWaveUploadPending = false;
+  ({
+    double latitude,
+    double longitude,
+    double pRadius,
+    double sRadius,
+    double maxRadius,
+    Color pColor,
+    Color sColor,
+    LatLng? user,
+  })?
+  _uploadedWaveFrame;
+  int _gpuWaveGeneration = 0;
 
   @override
   void initState() {
     super.initState();
     _syncClock();
     _ensureTravelTimes();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncGpuWaves();
   }
 
   @override
@@ -70,10 +111,27 @@ class _QuakeWaveLayerState extends State<QuakeWaveLayer> {
         oldWidget.showWaves != widget.showWaves) {
       _ensureTravelTimes();
     }
+    if (oldWidget.event != widget.event ||
+        oldWidget.showWaves != widget.showWaves ||
+        oldWidget.userPosition != widget.userPosition ||
+        oldWidget.colorMode != widget.colorMode ||
+        oldWidget.pWaveColor != widget.pWaveColor ||
+        oldWidget.sWaveColor != widget.sWaveColor ||
+        oldWidget.displayClock != widget.displayClock) {
+      _syncGpuWaves();
+    }
   }
 
   @override
   void dispose() {
+    _gpuWaveClock?.removeListener(_onGpuWaveTick);
+    _gpuWaveClock = null;
+    _gpuWaveGeneration++;
+    final controller = _activeGpuController;
+    _activeGpuController = null;
+    if (controller != null && !controller.isDisposed) {
+      unawaited(controller.removeGroup(_gpuWaveGroupId));
+    }
     TravelTimeService().loadedListenable.removeListener(_onTravelTimesLoaded);
     _clockLease?.dispose();
     super.dispose();
@@ -86,34 +144,512 @@ class _QuakeWaveLayerState extends State<QuakeWaveLayer> {
       return;
     }
     if (travelTimes.isLoaded) return;
+    _tableLoadFailed = false;
     travelTimes.loadedListenable.addListener(_onTravelTimesLoaded);
-    unawaited(travelTimes.ensureLoaded());
+    unawaited(
+      travelTimes.ensureLoaded().catchError((Object error, StackTrace stack) {
+        if (!mounted) return;
+        setState(() => _tableLoadFailed = true);
+        _syncGpuWaves();
+      }),
+    );
   }
 
   void _onTravelTimesLoaded() {
     if (!mounted || !TravelTimeService().isLoaded) return;
     TravelTimeService().loadedListenable.removeListener(_onTravelTimesLoaded);
+    _syncGpuWaves();
     setState(() {});
   }
 
   void _syncClock() {
+    _gpuWaveClock?.removeListener(_onGpuWaveTick);
+    _gpuWaveClock = null;
     if (widget.showWaves) {
       _clockLease ??= EventAnimationClock.instance.acquire();
+      final listenable = EventAnimationClock.instance.listenableForFrameRate(
+        widget.frameRate,
+      );
+      _gpuWaveClock = listenable;
+      listenable.addListener(_onGpuWaveTick);
     } else {
       _clockLease?.dispose();
       _clockLease = null;
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
-    // Must follow MapCamera every frame during pan/zoom — sampling camera only
-    // on the wave clock (4fps) makes epicenter/waves drift against tiles.
-    // Station layers stay on mapStyleZoomOf to avoid that cost.
+  void _onGpuWaveTick() {
+    if (!mounted || !widget.showWaves) return;
+    final controller = _activeGpuController;
+    if (controller == null || controller.isDisposed) return;
+    _pushGpuWaveFrame(controller);
+  }
+
+  void _syncGpuWaves() {
+    final gpuScope = VectorBasemapGpuOverlayScope.maybeOf(context);
+    final controller = VectorBasemapGpuOverlayScope.useNativeLayersOf(context)
+        ? gpuScope?.controller
+        : null;
+
+    if (!identical(controller, _activeGpuController)) {
+      final previous = _activeGpuController;
+      _activeGpuController = controller;
+      _gpuWaveGeneration++;
+      _gpuWavesCommitted = false;
+      _gpuWaveUploadPending = false;
+      _gpuWaveDirty = false;
+      _uploadedWaveFrame = null;
+      if (previous != null && !previous.isDisposed) {
+        unawaited(previous.removeGroup(_gpuWaveGroupId));
+      }
+    }
+
+    if (controller == null || controller.isDisposed) return;
+
+    if (!widget.showWaves ||
+        !QuakeCalculator.isUsableMapCoordinate(
+          widget.event.latitude,
+          widget.event.longitude,
+        )) {
+      if (_gpuWavesCommitted || _gpuWaveUploadPending) {
+        _gpuWaveGeneration++;
+        _gpuWavesCommitted = false;
+        _gpuWaveUploadPending = false;
+        _gpuWaveDirty = false;
+        _uploadedWaveFrame = null;
+        unawaited(controller.removeGroup(_gpuWaveGroupId));
+      }
+      return;
+    }
+
+    _pushGpuWaveFrame(controller);
+  }
+
+  void _pushGpuWaveFrame(VectorBasemapGpuOverlayController controller) {
+    if (_gpuWaveUploadPending) {
+      _gpuWaveDirty = true;
+      return;
+    }
+    final event = widget.event;
+    final normalizedOrigin = QuakeTime.normalizedOriginLocal(event);
+    final currentTime = widget.displayClock?.call() ?? NtpService().now;
+    final elapsed = QuakeCalculator.getElapsedSeconds(
+      normalizedOrigin,
+      currentTime,
+    );
+
+    final radii = elapsed >= 0
+        ? _computeWaveRadiiKm(event, elapsed, _tableLoadFailed)
+        : (pRadiusKm: 0.0, sRadiusKm: 0.0);
+    double renderableRadius(double km) =>
+        km > 0 && km <= WavePainter._maxRadius2 ? km : 0;
+    final frame = (
+      latitude: event.latitude,
+      longitude: event.longitude,
+      pRadius: renderableRadius(radii.pRadiusKm),
+      sRadius: renderableRadius(radii.sRadiusKm),
+      maxRadius: _calcMaxWaveRadiusForEvent(event),
+      pColor: widget.pWaveColor ?? Colors.white,
+      sColor: widget.sWaveColor ?? _sWaveColorForEvent(event, widget.colorMode),
+      user: elapsed >= 0 ? widget.userPosition : null,
+    );
+    if (frame == _uploadedWaveFrame) return;
+
+    final features = <Map<String, Object?>>[];
+    final pRadiusKm = frame.pRadius;
+    final sRadiusKm = frame.sRadius;
+    final maxWaveRadius = frame.maxRadius;
+
+    if (sRadiusKm > 0) {
+      final sColorHex = VectorBasemapGpuOverlayController.rgbHex(frame.sColor);
+      final sOpacity =
+          (sRadiusKm <= maxWaveRadius
+                  ? _calcWaveOpacity(sRadiusKm, 0, maxWaveRadius, 0.25, 1.0)
+                  : _calcWaveOpacity(
+                      sRadiusKm,
+                      maxWaveRadius,
+                      WavePainter._maxRadius2,
+                      0,
+                      0.25,
+                    ))
+              .clamp(0.0, 1.0);
+      final ring = _geodesicCircleRing(
+        event.latitude,
+        event.longitude,
+        sRadiusKm,
+        segments: 48,
+      );
+      if (sRadiusKm <= maxWaveRadius) {
+        final fillOpacity =
+            (_calcWaveOpacity(sRadiusKm, 0, maxWaveRadius) * 0.14).clamp(
+              0.0,
+              1.0,
+            );
+        features.add({
+          'type': 'Feature',
+          'geometry': {
+            'type': 'Polygon',
+            'coordinates': [ring],
+          },
+          'properties': {'k': 'sfill', 'c': sColorHex, 'o': fillOpacity},
+        });
+      }
+      features.add({
+        'type': 'Feature',
+        'geometry': {'type': 'LineString', 'coordinates': ring},
+        'properties': {'k': 'line', 'c': sColorHex, 'o': sOpacity, 'w': 2.0},
+      });
+    }
+
+    if (pRadiusKm > 0) {
+      final pColorHex = VectorBasemapGpuOverlayController.rgbHex(frame.pColor);
+      final pOpacity =
+          (pRadiusKm <= maxWaveRadius
+                  ? _calcWaveOpacity(pRadiusKm, 0, maxWaveRadius, 0.25, 1.0)
+                  : _calcWaveOpacity(
+                      pRadiusKm,
+                      maxWaveRadius,
+                      WavePainter._maxRadius2,
+                      0,
+                      0.25,
+                    ))
+              .clamp(0.0, 1.0);
+      final ring = _geodesicCircleRing(
+        event.latitude,
+        event.longitude,
+        pRadiusKm,
+        segments: 48,
+      );
+      features.add({
+        'type': 'Feature',
+        'geometry': {'type': 'LineString', 'coordinates': ring},
+        'properties': {'k': 'line', 'c': pColorHex, 'o': pOpacity, 'w': 2.0},
+      });
+    }
+
+    final userPos = frame.user;
+    if (userPos != null &&
+        userPos.latitude.isFinite &&
+        userPos.longitude.isFinite) {
+      features.add({
+        'type': 'Feature',
+        'geometry': {
+          'type': 'LineString',
+          'coordinates': [
+            [event.longitude, event.latitude],
+            [userPos.longitude, userPos.latitude],
+          ],
+        },
+        'properties': {'k': 'line', 'c': '#ffffff', 'o': 0.12, 'w': 0.6},
+      });
+    }
+    _gpuWaveUploadPending = true;
+    final generation = ++_gpuWaveGeneration;
+    unawaited(
+      controller
+          .upsertGeoJsonGroup(
+            groupId: _gpuWaveGroupId,
+            slot: VectorBasemapGpuLayerSlot.eventWaves,
+            data: ml.GeoJsonData.json({
+              'type': 'FeatureCollection',
+              'features': features,
+            }),
+            buildLayers: (sourceId) => [
+              ml.FillStyleLayer(
+                id: 'rq_lyr_${_gpuWaveGroupId}_fill',
+                sourceId: sourceId,
+                filter: const ml.Expression<bool>.raw([
+                  '==',
+                  ['get', 'k'],
+                  'sfill',
+                ]),
+                color: const ml.Expression<Color>.raw(['get', 'c']),
+                opacity: const ml.Expression<num>.raw(['get', 'o']),
+                opacityTransition: const ml.StyleTransition(
+                  duration: Duration.zero,
+                ),
+              ),
+              ml.LineStyleLayer(
+                id: 'rq_lyr_${_gpuWaveGroupId}_line',
+                sourceId: sourceId,
+                filter: const ml.Expression<bool>.raw([
+                  '==',
+                  ['get', 'k'],
+                  'line',
+                ]),
+                color: const ml.Expression<Color>.raw(['get', 'c']),
+                opacity: const ml.Expression<num>.raw(['get', 'o']),
+                width: const ml.Expression<num>.raw(['get', 'w']),
+                opacityTransition: const ml.StyleTransition(
+                  duration: Duration.zero,
+                ),
+              ),
+            ],
+          )
+          .then((ok) {
+            if (!mounted ||
+                generation != _gpuWaveGeneration ||
+                !identical(controller, _activeGpuController)) {
+              return;
+            }
+            _gpuWaveUploadPending = false;
+            if (ok) _uploadedWaveFrame = frame;
+            _gpuWavesCommitted = ok;
+            if (_gpuWaveDirty) {
+              _gpuWaveDirty = false;
+              if (!controller.isDisposed && widget.showWaves)
+                _pushGpuWaveFrame(controller);
+            }
+          }),
+    );
+  }
+
+  static ({double pRadiusKm, double sRadiusKm}) _computeWaveRadiiKm(
+    QuakeMessage event,
+    double elapsed,
+    bool allowEstimate,
+  ) {
+    final tts = TravelTimeService();
+    if (event.source == QuakeSourceType.sasmex) {
+      if (event.isCanceled ||
+          SasmexMapAnimation.cameraRadiusKm(elapsed, severe: event.isWarn) <=
+              0) {
+        return (pRadiusKm: 0, sRadiusKm: 0);
+      }
+      final animation = SasmexMapAnimation(
+        LatLng(event.latitude, event.longitude),
+        elapsed,
+        event.isWarn,
+      );
+      return (
+        pRadiusKm: animation.pRadiusMeters / 1000.0,
+        sRadiusKm: animation.sRadiusMeters / 1000.0,
+      );
+    }
+    if (tts.isLoaded) {
+      var pInfo = tts.calcWaveDistance('jma2001', true, event.depth, elapsed);
+      if (pInfo.radius > WavePainter._maxRadius1) {
+        pInfo = tts.calcWaveDistance('jb', true, event.depth, elapsed);
+      }
+      var sInfo = tts.calcWaveDistance('jma2001', false, event.depth, elapsed);
+      if (sInfo.radius > WavePainter._maxRadius1) {
+        sInfo = tts.calcWaveDistance('jb', false, event.depth, elapsed);
+      }
+      return (pRadiusKm: pInfo.radius, sRadiusKm: sInfo.radius);
+    }
+    if (!allowEstimate) return (pRadiusKm: 0, sRadiusKm: 0);
+    final depthFactor = event.depth > 0
+        ? (1.0 - (event.depth / 700) * 0.15).clamp(0.85, 1.0)
+        : 1.0;
+    return (
+      pRadiusKm: elapsed * QuakeCalculator.pWaveSpeed * depthFactor,
+      sRadiusKm: elapsed * QuakeCalculator.sWaveSpeed * depthFactor,
+    );
+  }
+
+  static double _calcMaxWaveRadiusForEvent(QuakeMessage event) {
+    if (event.source == QuakeSourceType.sasmex) return 2000;
+    final m = event.magnitude;
+    return min(max(50 * m * m, 200), 2000);
+  }
+
+  static double _calcWaveOpacity(
+    double radius,
+    double minRadius,
+    double maxRadius, [
+    double minOpacity = 0,
+    double maxOpacity = 1,
+  ]) {
+    if (radius <= minRadius * 0.2 + maxRadius * 0.8) return maxOpacity;
+    if (radius >= maxRadius) return minOpacity;
+    final k = 5 * (minOpacity - maxOpacity) / (maxRadius - minRadius);
+    final b =
+        (5 * maxOpacity * maxRadius -
+            4 * minOpacity * maxRadius -
+            minOpacity * minRadius) /
+        (maxRadius - minRadius);
+    return (k * radius + b).clamp(minOpacity, maxOpacity);
+  }
+
+  static Color _sWaveColorForEvent(QuakeMessage event, SWaveColorMode mode) {
+    switch (mode) {
+      case SWaveColorMode.alert:
+        if (event.isWarn) return Colors.red;
+        if (event.isCanceled) return Colors.grey;
+        return const Color(0xFFFF9800);
+      case SWaveColorMode.magnitude:
+        final mag = event.magnitude;
+        if (mag >= 7) return const Color(0xFF9C27B0);
+        if (mag >= 6) return Colors.red;
+        if (mag >= 5) return Colors.orange;
+        if (mag >= 4) return Colors.yellow;
+        if (mag >= 3) return Colors.green;
+        if (mag >= 2) return Colors.blue;
+        return Colors.grey;
+      case SWaveColorMode.intensity:
+        final intensity = event.maxIntensity;
+        if (intensity == null) return Colors.orange;
+        if (intensity <= 0) return Colors.grey;
+        if (intensity <= 2) return const Color(0xFF5FCFFF);
+        if (intensity <= 4) return const Color(0xFF3FAFFF);
+        if (intensity <= 5) return const Color(0xFF5FDF8F);
+        if (intensity <= 6) return const Color(0xFFF7E757);
+        if (intensity <= 7) return const Color(0xFFFF8F00);
+        if (intensity <= 8) return const Color(0xFFFF4F00);
+        if (intensity <= 9) return const Color(0xFFDF0F0F);
+        return const Color(0xFF7F007F);
+    }
+  }
+
+  static List<List<double>> _geodesicCircleRing(
+    double latDeg,
+    double lonDeg,
+    double radiusKm, {
+    int segments = 72,
+  }) {
+    const earthRadiusKm = 6371.0088;
+    final lat1 = latDeg * pi / 180.0;
+    final lon1 = lonDeg * pi / 180.0;
+    final ang = (radiusKm / earthRadiusKm).clamp(0.0, pi * 0.99);
+    final sinLat1 = sin(lat1);
+    final cosLat1 = cos(lat1);
+    final sinAng = sin(ang);
+    final cosAng = cos(ang);
+    final ring = <List<double>>[];
+    for (var i = 0; i <= segments; i++) {
+      final brng = (i % segments) * (2.0 * pi / segments);
+      final sinLat2 = (sinLat1 * cosAng + cosLat1 * sinAng * cos(brng)).clamp(
+        -1.0,
+        1.0,
+      );
+      final lat2 = asin(sinLat2);
+      final lon2 =
+          lon1 +
+          atan2(sin(brng) * sinAng * cosLat1, cosAng - sinLat1 * sinLat2);
+      ring.add([lon2 * 180.0 / pi, (lat2 * 180.0 / pi).clamp(-85.0, 85.0)]);
+    }
+    return ring;
+  }
+
+  static String _resolveEpicenterLabel(QuakeMessage event) {
+    final title = event.infoTypeName?.trim() ?? '';
+    final isForeignVolcano = title.contains('遠地噴火');
+    final isForeign = title.contains('遠地地震') || title.contains('海外');
+    if (event.isCanceled) return '已取消';
+    if (event.isAssumption) {
+      return !event.isInfoEvent &&
+              const {
+                QuakeSourceType.wolfx,
+                QuakeSourceType.jma_fan,
+              }.contains(event.source)
+          ? 'PLUM所得假定震源'
+          : '假定震源';
+    }
+    if (isForeignVolcano) return '遠地噴火に関する情報';
+    if (isForeign) return '遠地地震に関する情報';
+    if (event.magnitude < 0) return '規模 調査中';
+    return 'M${event.magnitude.toStringAsFixed(1)}';
+  }
+
+  static Size _epicenterSpriteSize(String? label) {
+    if (label == null || label.isEmpty) {
+      return const Size(44.0, 44.0);
+    }
+    final tp = TextPainter(
+      text: TextSpan(
+        text: label,
+        style: const TextStyle(
+          color: Colors.white,
+          fontSize: 11,
+          fontWeight: FontWeight.bold,
+          shadows: [Shadow(color: Colors.black87, blurRadius: 4)],
+        ),
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    final halfW = (tp.width / 2 + 8).clamp(24.0, 140.0);
+    tp.dispose();
+    return Size(halfW * 2, 76.0);
+  }
+
+  static void _paintEpicenterSprite(
+    Canvas canvas,
+    Size size, {
+    required bool showCrosshair,
+    String? label,
+  }) {
+    final center = Offset(size.width / 2, size.height / 2);
+    if (showCrosshair) {
+      const crossSize = 14.0;
+      final glowPaint = Paint()
+        ..color = Colors.red.withValues(alpha: 0.3)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 6.0
+        ..strokeCap = StrokeCap.round;
+      canvas.drawLine(
+        Offset(center.dx - crossSize, center.dy - crossSize),
+        Offset(center.dx + crossSize, center.dy + crossSize),
+        glowPaint,
+      );
+      canvas.drawLine(
+        Offset(center.dx + crossSize, center.dy - crossSize),
+        Offset(center.dx - crossSize, center.dy + crossSize),
+        glowPaint,
+      );
+      final paint = Paint()
+        ..color = Colors.red
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2.5
+        ..strokeCap = StrokeCap.round;
+      canvas.drawLine(
+        Offset(center.dx - crossSize, center.dy - crossSize),
+        Offset(center.dx + crossSize, center.dy + crossSize),
+        paint,
+      );
+      canvas.drawLine(
+        Offset(center.dx + crossSize, center.dy - crossSize),
+        Offset(center.dx - crossSize, center.dy + crossSize),
+        paint,
+      );
+    }
+    if (label != null && label.isNotEmpty) {
+      final tp = TextPainter(
+        text: TextSpan(
+          text: label,
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 11,
+            fontWeight: FontWeight.bold,
+            shadows: [Shadow(color: Colors.black87, blurRadius: 4)],
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      final labelX = center.dx - tp.width / 2;
+      final labelY = center.dy - 30;
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(
+          Rect.fromLTWH(labelX - 4, labelY - 2, tp.width + 8, tp.height + 4),
+          const Radius.circular(3),
+        ),
+        Paint()..color = Colors.black.withValues(alpha: 0.7),
+      );
+      tp.paint(canvas, Offset(labelX, labelY));
+      tp.dispose();
+    }
+  }
+
+  Widget _buildCpuFallback(BuildContext context) =>
+      _buildCpuLayer(includeWaves: widget.showWaves, includeMarker: true);
+
+  Widget _buildCpuLayer({
+    required bool includeWaves,
+    required bool includeMarker,
+  }) {
     return Builder(
       builder: (innerContext) {
         final camera = MapCamera.of(innerContext);
-        final repaint = widget.showWaves
+        final waveRepaint = includeWaves
             ? EventAnimationClock.instance.listenableForFrameRate(
                 widget.frameRate,
               )
@@ -123,24 +659,68 @@ class _QuakeWaveLayerState extends State<QuakeWaveLayer> {
             painter: WavePainter(
               event: widget.event,
               camera: camera,
-              showWaves: widget.showWaves,
+              showWaves: includeWaves,
               userPosition: widget.userPosition,
               colorMode: widget.colorMode,
               blinkOn: widget.blinkOn,
+              blinkListenable: includeMarker ? widget.blinkListenable : null,
               pWaveColor: widget.pWaveColor,
               sWaveColor: widget.sWaveColor,
-              showCrosshair: widget.showCrosshair,
-              showEpicenterLabel: widget.showEpicenterLabel,
+              showCrosshair: includeMarker && widget.showCrosshair,
+              showEpicenterLabel: includeMarker && widget.showEpicenterLabel,
               displayClock: widget.displayClock,
-              repaint: repaint,
+              allowEstimate: _tableLoadFailed,
+              repaint: waveRepaint,
             ),
             size: Size.infinite,
             isComplex: true,
-            willChange: widget.showWaves,
+            willChange: includeWaves,
           ),
         );
       },
     );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) {
+      if (!QuakeCalculator.isUsableMapCoordinate(
+        widget.event.latitude,
+        widget.event.longitude,
+      ))
+        return const SizedBox.shrink();
+      final hasMarker = widget.showCrosshair || widget.showEpicenterLabel;
+      final label = widget.showEpicenterLabel
+          ? _resolveEpicenterLabel(widget.event)
+          : null;
+      return hasMarker
+          ? GpuBadgeMarkerLayer(
+              slot: VectorBasemapGpuLayerSlot.eventMarkers,
+              visible: widget.blinkListenable != null || widget.blinkOn,
+              blinkListenable: widget.blinkListenable,
+              markers: [
+                GpuBadgeMarker(
+                  coordinate: LatLng(
+                    widget.event.latitude,
+                    widget.event.longitude,
+                  ),
+                  spriteKey:
+                      'qw_epi_${widget.showCrosshair ? 1 : 0}_${label?.hashCode ?? 0}_${label?.length ?? 0}',
+                  logicalSize: _epicenterSpriteSize(label),
+                  sortKey: widget.showWaves ? 110.0 : 100.0,
+                  paintSprite: (canvas, size) => _paintEpicenterSprite(
+                    canvas,
+                    size,
+                    showCrosshair: widget.showCrosshair,
+                    label: label,
+                  ),
+                ),
+              ],
+              fallbackBuilder: (_) => const SizedBox.shrink(),
+            )
+          : const SizedBox.shrink();
+    }
+    return _buildCpuFallback(context);
   }
 }
 
@@ -151,11 +731,14 @@ class WavePainter extends CustomPainter {
   final LatLng? userPosition;
   final SWaveColorMode colorMode;
   final bool blinkOn;
+  final ValueListenable<bool>? blinkListenable;
   final Color? pWaveColor;
   final Color? sWaveColor;
   final bool showCrosshair;
   final bool showEpicenterLabel;
   final DateTime Function()? displayClock;
+
+  final bool allowEstimate;
 
   static const double _maxRadius1 = 2000;
   static const double _maxRadius2 = 10000;
@@ -167,13 +750,19 @@ class WavePainter extends CustomPainter {
     this.userPosition,
     this.colorMode = SWaveColorMode.alert,
     this.blinkOn = true,
+    this.blinkListenable,
     this.pWaveColor,
     this.sWaveColor,
     this.showCrosshair = true,
     this.showEpicenterLabel = true,
     this.displayClock,
-    super.repaint,
-  });
+    this.allowEstimate = true,
+    Listenable? repaint,
+  }) : super(
+         repaint: blinkListenable == null
+             ? repaint
+             : Listenable.merge([repaint, blinkListenable]),
+       );
 
   double _calcMaxWaveRadius() {
     if (event.source == QuakeSourceType.sasmex) return 2000;
@@ -260,7 +849,7 @@ class WavePainter extends CustomPainter {
         sInfo = tts.calcWaveDistance('jb', false, event.depth, elapsed);
       }
       sRadiusKm = sInfo.radius;
-    } else {
+    } else if (allowEstimate) {
       final depthFactor = event.depth > 0
           ? (1.0 - (event.depth / 700) * 0.15).clamp(0.85, 1.0)
           : 1.0;
@@ -308,11 +897,12 @@ class WavePainter extends CustomPainter {
   }
 
   void _drawEpicenter(Canvas canvas, Offset center) {
-    if (blinkOn && showCrosshair) {
+    final visible = blinkListenable?.value ?? blinkOn;
+    if (visible && showCrosshair) {
       _drawCrosshair(canvas, center);
     }
 
-    if (blinkOn && showEpicenterLabel) {
+    if (visible && showEpicenterLabel) {
       _drawEpicenterLabel(canvas, center);
     }
   }
@@ -580,8 +1170,12 @@ class WavePainter extends CustomPainter {
     if (event.isCanceled) {
       label = '已取消';
     } else if (event.isAssumption) {
-      label = !event.isInfoEvent &&
-              const {QuakeSourceType.wolfx, QuakeSourceType.jma_fan}.contains(event.source)
+      label =
+          !event.isInfoEvent &&
+              const {
+                QuakeSourceType.wolfx,
+                QuakeSourceType.jma_fan,
+              }.contains(event.source)
           ? 'PLUM所得假定震源'
           : '假定震源';
     } else if (isForeignVolcano) {
@@ -627,10 +1221,12 @@ class WavePainter extends CustomPainter {
     canvas.drawRRect(bgRect, bgPaint);
 
     textPainter.paint(canvas, Offset(labelX, labelY));
+    textPainter.dispose();
   }
 
   @override
   bool shouldRepaint(covariant WavePainter oldDelegate) {
+    if (oldDelegate.blinkListenable != blinkListenable) return true;
     if (!showWaves && !oldDelegate.showWaves) {
       return oldDelegate.event != event ||
           oldDelegate.camera != camera ||

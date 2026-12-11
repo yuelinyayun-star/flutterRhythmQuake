@@ -774,9 +774,17 @@ class ForegroundStationPayload {
 
   static List<NiedStation> decodeNied(dynamic raw) {
     if (raw is! List) return const [];
+    // Hosted frames share observation timestamps across the station table.
+    // Keep the cache local to the frame so old observations can be collected.
+    final timestamps = <String, DateTime?>{};
+    DateTime? parseTimestamp(dynamic value) {
+      if (value == null) return null;
+      final text = value.toString();
+      return timestamps.putIfAbsent(text, () => DateTime.tryParse(text));
+    }
     return raw
         .whereType<Map>()
-        .map((item) => _decodeNiedStation(_readOnlyMap(item)))
+        .map((item) => _decodeNiedStation(_readOnlyMap(item), parseTimestamp))
         .whereType<NiedStation>()
         .toList(growable: false);
   }
@@ -1004,7 +1012,10 @@ class ForegroundStationPayload {
     'velocityResponse': value.velocityResponse,
   };
 
-  static NiedStation? _decodeNiedStation(Map<String, dynamic> raw) {
+  static NiedStation? _decodeNiedStation(
+    Map<String, dynamic> raw,
+    DateTime? Function(dynamic) parseTimestamp,
+  ) {
     final coordinate = _readLatLng(_nestedMap(raw['coordinate']));
     final id = _int(raw['id']);
     final expire = _int(raw['expireSeconds']);
@@ -1034,9 +1045,9 @@ class ForegroundStationPayload {
       ..detectState = _int(raw['detectState']) ?? 0
       ..detectReason = raw['detectReason']?.toString() ?? ''
       ..recentLevel = _intList(raw['recentLevel'])
-      ..lastUpdate = _date(raw['lastUpdate'])
-      ..lastDataTime = _date(raw['lastDataTime'])
-      ..lastReceivedAt = _date(raw['lastReceivedAt']);
+      ..lastUpdate = parseTimestamp(raw['lastUpdate'])
+      ..lastDataTime = parseTimestamp(raw['lastDataTime'])
+      ..lastReceivedAt = parseTimestamp(raw['lastReceivedAt']);
     final defaultExpire = _int(raw['defaultExpireSeconds']);
     if (defaultExpire != null) station.defaultExpireSeconds = defaultExpire;
     final observations = raw['gifObservations'];

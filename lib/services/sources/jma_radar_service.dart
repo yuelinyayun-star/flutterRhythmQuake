@@ -1,3 +1,4 @@
+import 'hosted_aux_parse.dart';
 import 'source_http_client.dart';
 import 'dart:async';
 import 'dart:typed_data';
@@ -197,8 +198,11 @@ class JmaRadarService {
         debugPrint('[JmaRadar] HTTP ${response.statusCode}');
         return false;
       }
-      final json = decodeApiJsonBytes(response.bodyBytes);
-      final frame = jmaRadarFrameFromTargetTimes(json);
+      final frame = await HostedAuxParse.run(
+        'jmaRadarDirectory',
+        response.bodyBytes,
+        _frameFromBytes,
+      );
       if (frame == null) {
         debugPrint('[JmaRadar] no usable target time');
         return false;
@@ -300,3 +304,6 @@ DateTime? jmaRadarTimeFromStamp(String stamp) {
   }
   return DateTime(year, month, day, hour, minute, second);
 }
+
+JmaRadarFrame? _frameFromBytes(List<int> bytes) =>
+    jmaRadarFrameFromTargetTimes(decodeApiJsonBytes(bytes));

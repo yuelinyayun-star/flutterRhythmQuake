@@ -12,19 +12,47 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../core/background_api.dart';
 import '../core/background_station_connection.dart';
 
+/// 移动端应用外浮窗的 EEW 触发条件。
+///
+/// 该条件只决定移动端后台 EEW 通知是否触发，不改变 EEW 接收、合并、
+/// 列表和地图显示逻辑。
+enum MobileEewNotificationMode { allEew, localIntensity, selectedAgencies }
+
 class BackgroundSettingsProvider with ChangeNotifier {
   static const String _prefix = 'background_';
   static const String _enabledKey = '${_prefix}enabled';
   static const String _autoStartOnBootKey = '${_prefix}auto_start_on_boot';
+  static const String _hideFromRecentsKey = '${_prefix}hide_from_recents';
   static const String _reportEnabledKey = '${_prefix}report_enabled';
   static const String _eewEnabledKey = '${_prefix}eew_enabled';
   static const String _eewMinIntensityKey = '${_prefix}eew_min_intensity';
+  static const String _eewNotificationModeKey =
+      '${_prefix}eew_notification_mode';
+  static const String _eewNotificationSourcesKey =
+      '${_prefix}eew_notification_sources';
+
+  /// 与统一 EEW 数据中的 source 字段对应，供后续通知设置 UI 使用。
+  static const Map<String, String> eewAgencyLabels = {
+    'jmaEew': '日本气象厅（JMA）',
+    'cwaEew': '台湾中央气象署（CWA）',
+    'ceaEew': '中国地震预警网（CEA）',
+    'scEew': '四川省地震局',
+    'fjEew': '福建省地震局',
+    'cqEew': '重庆市地震局',
+    'kmaEew': '韩国气象厅（KMA）',
+    'sa': 'ShakeAlert（美国）',
+    'sasmex': 'SASMEX（墨西哥）',
+  };
 
   bool _enabled = false;
   bool _autoStartOnBoot = false;
+  bool _hideFromRecents = false;
   bool _reportEnabled = true;
   bool _eewEnabled = true;
   double _eewMinIntensity = 0.0;
+  MobileEewNotificationMode _eewNotificationMode =
+      MobileEewNotificationMode.allEew;
+  Set<String> _eewNotificationSources = <String>{};
   Set<BackgroundStationConnection> _pausedStations = BackgroundStationConnection
       .values
       .toSet();
@@ -33,9 +61,13 @@ class BackgroundSettingsProvider with ChangeNotifier {
 
   bool get enabled => _enabled;
   bool get autoStartOnBoot => _autoStartOnBoot;
+  bool get hideFromRecents => _hideFromRecents;
   bool get reportEnabled => _reportEnabled;
   bool get eewEnabled => _eewEnabled;
   double get eewMinIntensity => _eewMinIntensity;
+  MobileEewNotificationMode get eewNotificationMode => _eewNotificationMode;
+  Set<String> get eewNotificationSources =>
+      Set.unmodifiable(_eewNotificationSources);
   bool get automaticApis => _automaticApis;
   bool keepsApiConnected(BackgroundApi api) => _manualApis.contains(api);
 
@@ -52,9 +84,22 @@ class BackgroundSettingsProvider with ChangeNotifier {
   Future<void> load(SharedPreferences prefs) async {
     _enabled = prefs.getBool(_enabledKey) ?? false;
     _autoStartOnBoot = prefs.getBool(_autoStartOnBootKey) ?? false;
+    _hideFromRecents = prefs.getBool(_hideFromRecentsKey) ?? false;
     _reportEnabled = prefs.getBool(_reportEnabledKey) ?? true;
     _eewEnabled = prefs.getBool(_eewEnabledKey) ?? true;
     _eewMinIntensity = prefs.getDouble(_eewMinIntensityKey) ?? 0.0;
+    final savedMode = prefs.getString(_eewNotificationModeKey);
+    if (savedMode == null) {
+      // Preserve the former threshold behavior for existing installations.
+      _eewNotificationMode = _eewMinIntensity > 0.0
+          ? MobileEewNotificationMode.localIntensity
+          : MobileEewNotificationMode.allEew;
+    } else {
+      _eewNotificationMode = _modeFromString(savedMode);
+    }
+    _eewNotificationSources = {
+      ...(prefs.getStringList(_eewNotificationSourcesKey) ?? const <String>[]),
+    }..retainWhere(eewAgencyLabels.containsKey);
     _automaticApis =
         prefs.getBool(BackgroundApi.automaticPreferenceKey) ?? true;
     _manualApis = BackgroundApi.readManualSelection(
@@ -127,6 +172,13 @@ class BackgroundSettingsProvider with ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setHideFromRecents(bool value) async {
+    if (_hideFromRecents == value) return;
+    _hideFromRecents = value;
+    await _saveBool(_hideFromRecentsKey, value);
+    notifyListeners();
+  }
+
   Future<void> setReportEnabled(bool value) async {
     if (_reportEnabled == value) return;
     _reportEnabled = value;
@@ -143,17 +195,60 @@ class BackgroundSettingsProvider with ChangeNotifier {
 
   Future<void> setEewMinIntensity(double value) async {
     final normalized = _normalizeIntensity(value);
-    if (_eewMinIntensity == normalized) return;
+    final nextMode = normalized > 0.0
+        ? MobileEewNotificationMode.localIntensity
+        : MobileEewNotificationMode.allEew;
+    if (_eewMinIntensity == normalized && _eewNotificationMode == nextMode) {
+      return;
+    }
     _eewMinIntensity = normalized;
     await _saveDouble(_eewMinIntensityKey, normalized);
+    if (_eewNotificationMode != nextMode) {
+      _eewNotificationMode = nextMode;
+      await _saveString(_eewNotificationModeKey, nextMode.name);
+    }
+    notifyListeners();
+  }
+
+  Future<void> setEewNotificationMode(MobileEewNotificationMode mode) async {
+    if (_eewNotificationMode == mode) return;
+    _eewNotificationMode = mode;
+    await _saveString(_eewNotificationModeKey, mode.name);
+    notifyListeners();
+  }
+
+  Future<void> setEewNotificationSources(Set<String> sources) async {
+    final normalized = {...sources.where(eewAgencyLabels.containsKey)};
+    if (_sameStringSet(_eewNotificationSources, normalized)) return;
+    _eewNotificationSources = normalized;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(
+      _eewNotificationSourcesKey,
+      [...normalized]..sort(),
+    );
     notifyListeners();
   }
 
   /// 判断给定本地烈度是否满足 EEW 后台通知阈值
   bool matchesEewThreshold(double localIntensity) {
     if (!_enabled || !_eewEnabled) return false;
-    if (_eewMinIntensity <= 0.0) return true;
-    return localIntensity >= _eewMinIntensity;
+    return _matchesLocalIntensity(localIntensity);
+  }
+
+  /// 判断某个统一 EEW 是否满足移动端浮窗/后台通知条件。
+  bool matchesEewNotificationPolicy({
+    required String source,
+    required double localIntensity,
+  }) {
+    if (!_enabled || !_eewEnabled) return false;
+    return switch (_eewNotificationMode) {
+      MobileEewNotificationMode.allEew => true,
+      MobileEewNotificationMode.localIntensity => _matchesLocalIntensity(
+        localIntensity,
+      ),
+      MobileEewNotificationMode.selectedAgencies =>
+        _eewNotificationSources.contains(source),
+    };
   }
 
   static double _normalizeIntensity(double value) {
@@ -170,5 +265,27 @@ class BackgroundSettingsProvider with ChangeNotifier {
   static String intensityLabel(double value) {
     if (value <= 0.0) return '全量通知';
     return '预估烈度 ≥ ${value.toStringAsFixed(0)}';
+  }
+
+  Future<void> _saveString(String key, String value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(key, value);
+  }
+
+  bool _matchesLocalIntensity(double localIntensity) {
+    if (_eewMinIntensity <= 0.0) return true;
+    return localIntensity >= _eewMinIntensity;
+  }
+
+  static MobileEewNotificationMode _modeFromString(String value) {
+    for (final mode in MobileEewNotificationMode.values) {
+      if (mode.name == value) return mode;
+    }
+    return MobileEewNotificationMode.allEew;
+  }
+
+  static bool _sameStringSet(Set<String> a, Set<String> b) {
+    if (a.length != b.length) return false;
+    return a.containsAll(b);
   }
 }

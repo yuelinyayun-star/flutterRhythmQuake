@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
+
 import '../../models/snet_station.dart';
 import '../../services/sources/jp_shindo_scale.dart';
 import 'map_style_zoom.dart';
 import 'station_dot_painter_layer.dart';
+import 'station_gpu_overlay_layers.dart';
 
 class SnetLayer extends StatelessWidget {
   final List<SnetStation>? stations;
@@ -61,6 +63,7 @@ class SnetLayer extends StatelessWidget {
 
     final dots = <StationDot>[];
     final iconMarkers = <Marker>[];
+    final gpuBadges = <GpuBadgeMarker>[];
 
     final sorted = List<SnetStation>.from(data)
       ..sort((a, b) {
@@ -102,6 +105,7 @@ class SnetLayer extends StatelessWidget {
             _shindoColors[jmaIndex.clamp(0, _shindoColors.length - 1)];
         final label =
             _shindoLabels[jmaIndex.clamp(0, _shindoLabels.length - 1)];
+        final isStrong = jmaIndex >= 7;
         iconMarkers.add(
           Marker(
             width: 14.0,
@@ -115,13 +119,44 @@ class SnetLayer extends StatelessWidget {
             ),
           ),
         );
+        gpuBadges.add(
+          GpuBadgeMarker(
+            coordinate: station.coordinate,
+            spriteKey: 'snet_jma_v2_$jmaIndex',
+            logicalSize: const Size.square(kStationBadgeMaxLogicalSize),
+            sortKey: station.shindo.isFinite
+                ? station.shindo
+                : jmaIndex.toDouble(),
+            paintSprite: (canvas, size) => paintCircularStationBadge(
+              canvas,
+              size,
+              fillColor: color,
+              borderColor: Colors.white,
+              borderWidth: (isStrong ? 1.5 : 1.0) * kStationBadgeSpriteScale,
+              label: label,
+              textColor: jmaIndex >= 4 ? Colors.black : Colors.white,
+              fontSize: (isStrong ? 8.0 : 7.0) * kStationBadgeSpriteScale,
+            ),
+          ),
+        );
       }
     }
 
     return Stack(
       children: [
-        StationDotPainterLayer(dots: dots, sizeWithCameraZoom: true),
-        if (iconMarkers.isNotEmpty) MarkerLayer(markers: iconMarkers),
+        StationDotPainterLayer(
+          traceLabel: 'snetDots',
+          dots: dots,
+          sizeWithCameraZoom: true,
+        ),
+        GpuBadgeMarkerLayer(
+          traceLabel: 'snetBadges',
+          markers: gpuBadges,
+          iconSizeExpression: kStationBadgeZoomSizeExpression,
+          fallbackBuilder: (_) => iconMarkers.isEmpty
+              ? const SizedBox.shrink()
+              : MarkerLayer(markers: iconMarkers),
+        ),
       ],
     );
   }

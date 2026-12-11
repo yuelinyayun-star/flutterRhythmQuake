@@ -13,6 +13,7 @@ typedef TileCreator = TileImage Function(TileCoordinates coordinates);
 
 /// The [TileImageManager] orchestrates the loading and pruning of tiles.
 class TileImageManager {
+  bool retainPreviousZoomOnError = false;
   final Set<TileCoordinates> _positionCoordinates = HashSet<TileCoordinates>();
 
   final Map<TileCoordinates, TileImage> _tiles =
@@ -76,6 +77,7 @@ class TileImageManager {
         visibleRange: visibleRange,
         keepRange: keepRange,
         resolver: _resolver,
+        retainPreviousZoomOnError: retainPreviousZoomOnError,
       );
 
   /// Check if all loaded tiles are within the [minZoom] and [maxZoom] level.

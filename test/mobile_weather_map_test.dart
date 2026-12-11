@@ -116,6 +116,59 @@ void main() {
     },
   );
 
+  testWidgets('temperature shortcut selects global tiles with optional stations', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({
+      mobileWeatherPrecipitationStationsKey: true,
+      mobileWeatherStationModeKey: 'wind',
+    });
+    final map = MapStateProvider();
+    final times = ValueNotifier<Map<String, DateTime?>>(const {});
+    await tester.pumpWidget(
+      ChangeNotifierProvider.value(
+        value: map,
+        child: MaterialApp(
+          theme: unifiedUiTestTheme(),
+          home: Scaffold(
+            body: MobileWeatherMap(
+              onBack: () {},
+              onLocate: () {},
+              station: const SizedBox(),
+              frameTimes: times,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(map.mobileWeatherLayerEnabled(globalTemperatureLayerKey), isFalse);
+
+    await tester.tap(
+      find.byKey(const ValueKey('weather-map-quick-globalTemperatureLayer')),
+    );
+    await tester.pumpAndSettle();
+    expect(map.mobileWeatherLayerEnabled(globalTemperatureLayerKey), isTrue);
+    expect(map.isOverlayEnabled(globalTemperatureLayerKey), isFalse);
+    expect(map.mobileWeatherLayerEnabled('weatherStationLayer'), isFalse);
+    expect(find.textContaining('WeatherAPI.com'), findsOneWidget);
+    final toggle = find.byKey(const ValueKey('temperature-station-data'));
+    expect(tester.widget<Switch>(toggle).value, isFalse);
+
+    await tester.tap(toggle);
+    await tester.pumpAndSettle();
+    expect(map.mobileWeatherTemperatureStations, isTrue);
+    expect(map.mobileWeatherPrecipitationStations, isTrue);
+    expect(map.mobileWeatherStationMode, 'wind');
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getBool(mobileWeatherTemperatureStationsKey), isTrue);
+    expect(requiredWeatherMapSources(prefs), isEmpty);
+
+    await tester.pumpWidget(const SizedBox());
+    times.dispose();
+    map.dispose();
+  });
+
   for (final (size, scale) in [
     (const Size(320, 640), 1.0),
     (const Size(390, 844), 1.0),

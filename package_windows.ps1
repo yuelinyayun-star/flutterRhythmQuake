@@ -1,4 +1,4 @@
-# ============================================================
+﻿# ============================================================
 #  FlutterRhythmQuake Windows Package Script
 #  1. 运行 build_windows.ps1 -Release 构建 Release
 #  2. 准备经过校验的安装器语言文件
@@ -71,6 +71,8 @@ $releaseDir = Join-Path $projectDir "build\windows\x64\runner\Release"
 $requiredPayloadFiles = @(
     "flutterrhythmquake.exe",
     "flutter_windows.dll",
+    "maplibre-native-c.dll",
+    "maplibre_native_plugin.dll",
     "rq_station_core.dll",
     "rq_station_core_licenses.txt",
     "native_assets.json",

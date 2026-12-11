@@ -140,6 +140,22 @@ class EewHistoryStore {
   final Set<String> _folderRecords = {};
   final Set<String> _migratedArchives = {};
   List<String>? _persistedIndex;
+  final Set<String> _unresolvedIndexedRecords = {};
+  bool get hasUnresolvedIndexedRecords => _unresolvedIndexedRecords.isNotEmpty;
+  bool isUnresolvedIndexedRecord(String key) =>
+      _unresolvedIndexedRecords.contains(key);
+
+  Future<List<String>> _preservingIndex(
+    HistoryStorage storage,
+    Iterable<String> current,
+  ) async {
+    if (_unresolvedIndexedRecords.isEmpty) return current.toList();
+    // Always re-read the index so a concurrent owner’s additional records
+    // are not replaced by a stale subset from a partial restore.
+    final latest = (await storage.read(indexKey) as List?)?.cast<String>();
+    return {...?latest, ...?_persistedIndex, ...current}.toList();
+  }
+
   HistoryStorage? _storage;
   final _liveIndices = <String, _FrameIndex>{};
   final _acceptedFrames = <String>{};
@@ -534,11 +550,13 @@ class EewHistoryStore {
     String? legacyFallbackKey,
     bool lazyReports = false,
     bool migrateLegacy = true,
+    bool preserveMissingIndexedRecords = false,
   }) async {
     final storage = _storage ??= historyStorage(prefs);
     lazyReports = lazyReports && storage is HistorySnapshotStorage;
     final index = (await storage.read(indexKey) as List?)?.cast<String>();
     _persistedIndex = index;
+    _unresolvedIndexedRecords.clear();
     if (index == null) {
       if (!migrateLegacy) return const [];
       final text =
@@ -574,6 +592,18 @@ class EewHistoryStore {
               (snapshot['presentationVersion'] == null ||
                   _needsSasmexPresentationUpgrade(snapshot));
           if (needsPresentationUpgrade &&
+              preserveMissingIndexedRecords &&
+              snapshot['folderVersion'] == 1) {
+            var group = _fromSnapshot(key, {
+              ...snapshot,
+              'presentationVersion': _snapshotPresentationVersion,
+            });
+            if (!lazyReports) group = await loadReports(group);
+            _savedGroups[group] = true;
+            groups.add(group);
+            continue;
+          }
+          if (needsPresentationUpgrade &&
               storage is HistoryFileStorage &&
               snapshot['folderVersion'] == 1) {
             // Presentation caches can be rebuilt from independent originals;
@@ -604,6 +634,10 @@ class EewHistoryStore {
       }
       final text = await storage.read(key);
       if (text is! String) {
+        if (text == null && preserveMissingIndexedRecords) {
+          _unresolvedIndexedRecords.add(key);
+          continue;
+        }
         throw FormatException('Missing history record: $key');
       }
       final map = jsonDecode(text) as Map;
@@ -849,6 +883,11 @@ class EewHistoryStore {
     List<EewEventGroup> groups, {
     Map<String, int>? receiptVersions,
   }) async {
+    if (_unresolvedIndexedRecords.isNotEmpty) {
+      groups = groups
+          .where((g) => !isUnresolvedIndexedRecord(recordKey(g)))
+          .toList();
+    }
     if (storage is HistoryFileStorage) {
       return _saveFolder(
         storage,
@@ -961,12 +1000,13 @@ class EewHistoryStore {
         _recordDigests[entry.key] = digest;
       }
     }
-    final index = next.keys.toList();
+    final index = await _preservingIndex(storage, next.keys);
     if (!listEquals(_persistedIndex, index) &&
         !await storage.write(indexKey, index)) {
       throw StateError('History index write failed');
     }
     _persistedIndex = index;
+    if (_unresolvedIndexedRecords.isNotEmpty) return;
     final retained = {
       for (final refs in nextRefs.values) ...refs.archiveKeys,
       for (final refs in nextRefs.values) ...refs.standaloneFrameKeys,
@@ -1161,11 +1201,13 @@ class EewHistoryStore {
       }
       keys.add(key);
     }
-    if (!listEquals(keys, _persistedIndex) &&
-        !await storage.write(indexKey, keys)) {
+    final index = await _preservingIndex(storage, keys);
+    if (!listEquals(index, _persistedIndex) &&
+        !await storage.write(indexKey, index)) {
       throw StateError('Directory history index write failed');
     }
-    _persistedIndex = keys;
+    _persistedIndex = index;
+    if (_unresolvedIndexedRecords.isNotEmpty) return;
     // A new event/frame can arrive during the older index commit. Its files
     // must survive until the provider's coalesced next snapshot includes it.
     final retained = {

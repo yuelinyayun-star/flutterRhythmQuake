@@ -77,6 +77,50 @@ abstract final class NativeCameraFocus {
     }
 
     switch (v['op']) {
+      case 'eewInformationFocus':
+        final sources = (v['eewSources'] as List).toSet();
+        Map? selected;
+        int? bestTime;
+        for (final report in (v['reports'] as List).cast<Map>()) {
+          if (report['canceled'] == true || report['isJmaLpgm'] == true) {
+            continue;
+          }
+          final paired = switch (report['source']) {
+            'jmaEqlist' || 'p2pJmaEqlist'
+                when !const {
+                  '遠地噴火に関する情報',
+                  'その他の情報',
+                }.contains(report['title']) =>
+              const ['jmaEew'],
+            'cwaEqlist' => const ['cwaEew'],
+            'kmaEqlist' => const ['kmaEew'],
+            'cencEqlist' => const ['ceaEew', 'scEew', 'cqEew', 'fjEew'],
+            'usgsEqlist' => const ['sa'],
+            _ => const <String>[],
+          };
+          if (!paired.any(sources.contains)) continue;
+          final time = report['time'] as int?;
+          if (selected == null ||
+              (time != null && (bestTime == null || time > bestTime))) {
+            selected = report;
+            bestTime = time;
+          }
+        }
+        if (selected == null) return null;
+        final preliminary = switch (selected['source']) {
+          'jmaEqlist' || 'p2pJmaEqlist' =>
+            const {'VXSE51', 'VXSE52'}.contains(selected['product']) ||
+                const {
+                  'ScalePrompt',
+                  'Destination',
+                }.contains(selected['issueType']) ||
+                const {'震度速報', '震源に関する情報', '震源情報'}.contains(selected['title']),
+          _ => selected['review'] == 'automatic',
+        };
+        return {
+          'index': selected['index'],
+          'holdMs': preliminary ? 3000 : 6500,
+        };
       case 'eventCameraTarget':
         final diff =
             math.max(v['latDiff'] as num, v['lngDiff'] as num) +
