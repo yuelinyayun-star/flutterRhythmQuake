@@ -150,6 +150,8 @@ class VectorBasemapLayer extends StatefulWidget {
     this.preferCpuCanvas = false,
     this.overlayChild,
     this.externalPointerGestures,
+    this.directNativeHost = false,
+    this.onDirectGpuUnavailable,
     this.allowGpuWeatherRasters = true,
     this.allowGpuIntensityFills = true,
     this.allowGpuFaults = true,
@@ -170,6 +172,12 @@ class VectorBasemapLayer extends StatefulWidget {
   /// MapLibre's presented camera instead of the requested gesture camera.
   final Widget? overlayChild;
   final ValueNotifier<bool>? externalPointerGestures;
+
+  /// The surrounding host has no FlutterMap gesture or rendering widget.
+  final bool directNativeHost;
+
+  /// An unrecoverable GPU failure switches the entire parent host to CPU.
+  final VoidCallback? onDirectGpuUnavailable;
 
   /// Whether Z-order permits rendering supported regional weather radar/cloud
   /// image overlays natively inside MapLibre GPU raster layers.
@@ -297,6 +305,7 @@ class _VectorBasemapLayerState extends State<VectorBasemapLayer> {
   );
   Timer? _initWatchdog;
   Timer? _contextLostTimer;
+  bool _directFallbackPending = false;
   void Function(FlutterErrorDetails)? _initErrorListener;
 
   // Chosen once for this map instance. Changing widget inputs or another
@@ -375,7 +384,8 @@ class _VectorBasemapLayerState extends State<VectorBasemapLayer> {
   }
 
   void _fallbackToCpuCanvas(String reason) {
-    if (!mounted || activeBackend == VectorBasemapBackend.cpuCanvas) return;
+    if (!mounted || _directFallbackPending ||
+        activeBackend == VectorBasemapBackend.cpuCanvas) return;
     _cancelMapLibreInitGuards();
     _releaseNativeCamera();
     _disposeGpuOverlayController();
@@ -386,6 +396,16 @@ class _VectorBasemapLayerState extends State<VectorBasemapLayer> {
       'switching to CPU Canvas compatibility renderer.',
     );
     if (!mounted) return;
+    final fallback = widget.onDirectGpuUnavailable;
+    if (widget.directNativeHost && fallback != null) {
+      _directFallbackPending = true;
+      // Do not paint a CPU layer inside a GPU host, even for one frame.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) fallback();
+      });
+      WidgetsBinding.instance.ensureVisualUpdate();
+      return;
+    }
     setState(() {
       _backend = VectorBasemapBackend.cpuCanvas;
       _mapStyle = null;
@@ -397,7 +417,7 @@ class _VectorBasemapLayerState extends State<VectorBasemapLayer> {
   }
 
   Future<void> _loadMapLibreStyle() async {
-    if (_mapStyle != null || _mapLibreLoading) return;
+    if (_directFallbackPending || _mapStyle != null || _mapLibreLoading) return;
     _mapLibreLoading = true;
     _armMapLibreInitGuards();
     try {
@@ -416,7 +436,7 @@ class _VectorBasemapLayerState extends State<VectorBasemapLayer> {
   }
 
   void _armMapLibreInitGuards() {
-    if (_mapLibreRenderedFrame) return;
+    if (_directFallbackPending || _mapLibreRenderedFrame) return;
     if (_initErrorListener == null) {
       void listener(FlutterErrorDetails details) {
         if (!_mapLibreRenderedFrame) {
@@ -664,7 +684,8 @@ class _VectorBasemapLayerState extends State<VectorBasemapLayer> {
         : null;
     final gpuController = _gpuOverlayController;
     final nativeGestures =
-        widget.externalPointerGestures != null && mountOverlayInsideMapLibre;
+        widget.directNativeHost ||
+        (widget.externalPointerGestures != null && mountOverlayInsideMapLibre);
     _setNativeGestures(nativeGestures);
     final initialCamera = _initialNativeCamera ??= mapLibreCameraFromFlutterMap(
       camera,
@@ -822,7 +843,10 @@ class _VectorBasemapLayerState extends State<VectorBasemapLayer> {
           ),
       ],
     );
-    return IgnorePointer(ignoring: syncedOverlay == null, child: mapWidget);
+    return IgnorePointer(
+      ignoring: !widget.directNativeHost && syncedOverlay == null,
+      child: mapWidget,
+    );
   }
 
   Widget _buildCpuCanvasChild(MapCamera camera) {
@@ -849,7 +873,13 @@ class _VectorBasemapLayerState extends State<VectorBasemapLayer> {
   @override
   Widget build(BuildContext context) {
     if (!widget.retainGraphics) {
-      return _buildKeyedOverlay() ?? const SizedBox.shrink();
+      final overlay = _buildKeyedOverlay() ?? const SizedBox.shrink();
+      return widget.directNativeHost
+          ? VectorBasemapOverlayBackendScope(
+              useNativeLayers: true,
+              child: overlay,
+            )
+          : overlay;
     }
     final camera = MapCamera.of(context);
     final controller = MapController.of(context);

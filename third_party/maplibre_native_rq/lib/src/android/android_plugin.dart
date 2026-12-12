@@ -5,7 +5,7 @@ import 'package:maplibre_native/src/android/bindings.g.dart';
 import 'package:maplibre_native/src/engine.dart';
 import 'package:maplibre_native_ffi/maplibre_native_ffi.dart';
 
-/// A SurfaceProducer texture: its Flutter texture id, and the listener that
+/// A map texture: its Flutter texture id, and the listener that
 /// the plugin calls on Surface changes, which [AndroidPlugin.disposeTexture]
 /// releases.
 final class SurfaceTexture {
@@ -28,6 +28,15 @@ final class AndroidPlugin {
   AndroidPlugin._();
 
   static var _initialized = false;
+
+  /// Read the same decision Kotlin uses, once per isolate, not per frame.
+  static final bool usesGlTexture = JClass.forName(
+    'org/maplibre/maplibre_native/MaplibreNativeApi',
+  ).use((api) => api.staticMethodId('useGlTexture', '()Z').call(
+    api,
+    jboolean.type,
+    const [],
+  ));
 
   /// Hands the C library the Java VM and the app context once, before its
   /// first use.
@@ -79,7 +88,7 @@ final class AndroidPlugin {
     return NativePointer(env.value.address);
   });
 
-  /// Creates a SurfaceProducer texture of [width] x [height] pixels.
+  /// Creates a Flutter texture of [width] x [height] pixels.
   ///
   /// [onSurfaceAvailable] runs when the Surface is back after
   /// [onSurfaceCleanup] took it away, maybe as a new one. Both run

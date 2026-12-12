@@ -1,6 +1,8 @@
 package org.maplibre.maplibre_native
 
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.view.Surface
 import io.flutter.view.TextureRegistry
 
@@ -9,8 +11,7 @@ import io.flutter.view.TextureRegistry
  * `lib/src/android/bindings.g.dart`. Regenerate them with
  * `dart run jnigen.dart` from `tool/codegen` after changing this API.
  *
- * MapLibre presents to the Surface of a Flutter
- * [TextureRegistry.SurfaceProducer], with a graphics context that the C
+ * MapLibre presents to the Surface of a Flutter texture, with a graphics context that the C
  * library creates, so the map is a Flutter texture that composes like any
  * other widget. Dart calls these on its UI thread, which is the main thread.
  *
@@ -25,8 +26,61 @@ object MaplibreNativeApi {
     private class Engine(
         val textures: TextureRegistry,
     ) {
-        val producers = mutableMapOf<Long, TextureRegistry.SurfaceProducer>()
+        val producers = mutableMapOf<Long, MapTexture>()
     }
+
+    private interface MapTexture {
+        val surface: Surface
+        fun setSize(width: Int, height: Int)
+        fun release()
+    }
+
+    // Keep Skia's GLES buffer queue on the texture path. In particular, avoid
+    // acquiring each MapLibre ImageReader buffer on the Android input thread.
+    private class GlTexture(
+        private val entry: TextureRegistry.SurfaceTextureEntry,
+        width: Int,
+        height: Int,
+    ) : MapTexture {
+        override val surface: Surface
+
+        init {
+            setSize(width, height)
+            surface = Surface(entry.surfaceTexture())
+        }
+
+        override fun setSize(width: Int, height: Int) {
+            entry.surfaceTexture().setDefaultBufferSize(width, height)
+        }
+
+        override fun release() {
+            surface.release()
+            entry.release()
+        }
+    }
+
+    private class ProducerTexture(
+        private val producer: TextureRegistry.SurfaceProducer,
+    ) : MapTexture {
+        override val surface: Surface get() = producer.surface
+        override fun setSize(width: Int, height: Int) = producer.setSize(width, height)
+
+        override fun release() {
+            producer.setCallback(null)
+            producer.release()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private val preferGlTexture by lazy {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@lazy false
+        val app = applicationContext()
+        val info = app.packageManager.getApplicationInfo(app.packageName, PackageManager.GET_META_DATA)
+        info.metaData?.getBoolean("io.flutter.embedding.android.EnableImpeller", true) == false
+    }
+
+    @JvmStatic
+    fun useGlTexture(): Boolean = preferGlTexture
 
     private var context: Context? = null
     private val engines = mutableMapOf<Long, Engine>()
@@ -42,7 +96,7 @@ object MaplibreNativeApi {
 
     internal fun detach(engineId: Long) {
         val engine = engines.remove(engineId) ?: return
-        for (producer in engine.producers.values) release(producer)
+        for (producer in engine.producers.values) producer.release()
         engine.producers.clear()
     }
 
@@ -51,14 +105,14 @@ object MaplibreNativeApi {
     private fun producer(
         engineId: Long,
         textureId: Long,
-    ): TextureRegistry.SurfaceProducer = checkNotNull(engine(engineId).producers[textureId]) { "No texture $textureId." }
+    ): MapTexture = checkNotNull(engine(engineId).producers[textureId]) { "No texture $textureId." }
 
     /** The application context, which the C library needs on Android. */
     @JvmStatic
     fun applicationContext(): Context = checkNotNull(context) { "maplibre_native is not attached to an engine." }
 
     /**
-     * Creates a SurfaceProducer texture of [width] x [height] pixels in the
+     * Creates a map texture of [width] x [height] pixels in the
      * registry of the engine [engineId] and returns its texture id.
      * [listener] hears when its Surface goes and comes back.
      */
@@ -70,10 +124,21 @@ object MaplibreNativeApi {
         listener: SurfaceListener,
     ): Long {
         val engine = engine(engineId)
+        if (useGlTexture()) {
+            val entry = engine.textures.createSurfaceTexture()
+            val id = entry.id()
+            engine.producers[id] = try {
+                GlTexture(entry, width, height)
+            } catch (error: Throwable) {
+                entry.release()
+                throw error
+            }
+            return id
+        }
         val producer = engine.textures.createSurfaceProducer()
         producer.setSize(width, height)
         val id = producer.id()
-        engine.producers[id] = producer
+        engine.producers[id] = ProducerTexture(producer)
         producer.setCallback(
             object : TextureRegistry.SurfaceProducer.Callback {
                 override fun onSurfaceAvailable() {
@@ -118,16 +183,6 @@ object MaplibreNativeApi {
         engineId: Long,
         textureId: Long,
     ) {
-        engines[engineId]?.producers?.remove(textureId)?.let(::release)
-    }
-
-    /**
-     * Releases [producer] and lets go of its callback first. A callback left
-     * on the producer keeps the proxy alive for as long as Flutter keeps the
-     * producer, and with it the Dart listener.
-     */
-    private fun release(producer: TextureRegistry.SurfaceProducer) {
-        producer.setCallback(null)
-        producer.release()
+        engines[engineId]?.producers?.remove(textureId)?.release()
     }
 }

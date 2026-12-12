@@ -1,14 +1,48 @@
+import 'package:flutter/scheduler.dart';
 import 'package:maplibre_native/src/android/android_plugin.dart';
 import 'package:maplibre_native/src/frame_target.dart';
 import 'package:maplibre_native_ffi/maplibre_native_ffi.dart';
 
 /// Creates the target of an Android map, which presents to the Surface of a
-/// Flutter SurfaceProducer texture on its session's core worker, through the
+/// Flutter texture on its session's core worker, through the
 /// graphics context that the C library creates: an EGL context of its own
 /// (OpenGL ES, the default), or a Vulkan device and swapchain.
 FrameTarget createAndroidTarget(LogicalExtent extent) {
   AndroidPlugin.initialize();
   return _SurfaceTarget(extent);
+}
+
+/// Throttle only the *next* demand. Never hold the GPU queue open waiting
+/// for a vsync: the app may go to sleep before that vsync arrives.
+final class AndroidTextureFrameGate {
+  int? _callback;
+  int? _drawing;
+
+  bool get pending => _callback != null || _drawing != null;
+
+  void defer(void Function() request) {
+    if (pending) return;
+    final scheduler = SchedulerBinding.instance;
+    _callback = scheduler.scheduleFrameCallback((_) {
+      final id = _callback;
+      _callback = null;
+      // Let Flutter submit the current scene before the
+      // worker starts the next texture. This is not a consumption fence.
+      _drawing = id;
+      scheduler.addPostFrameCallback((_) {
+        if (_drawing != id) return;
+        _drawing = null;
+        request();
+      });
+    });
+  }
+
+  void cancel() {
+    final id = _callback;
+    _callback = null;
+    _drawing = null;
+    if (id != null) SchedulerBinding.instance.cancelFrameCallbackWithId(id);
+  }
 }
 
 final class _SurfaceTarget extends FrameTarget {
@@ -23,6 +57,7 @@ final class _SurfaceTarget extends FrameTarget {
   }
 
   late final SurfaceTexture _texture;
+  final _gate = AndroidPlugin.usesGlTexture ? AndroidTextureFrameGate() : null;
 
   /// The attached session, or null while the map sleeps.
   RenderSessionHandle? _session;
@@ -35,7 +70,7 @@ final class _SurfaceTarget extends FrameTarget {
   int get textureId => _texture.textureId;
 
   @override
-  bool get acceptsFrames => _surfaceAvailable;
+  bool get acceptsFrames => _surfaceAvailable && !(_gate?.pending ?? false);
 
   @override
   RenderSessionHandle attach(
@@ -57,7 +92,7 @@ final class _SurfaceTarget extends FrameTarget {
     ),
   );
 
-  /// Sizes the SurfaceProducer's buffers and the session. Flutter may hand
+  /// Sizes the texture's buffers and the session. Flutter may hand
   /// out a new Surface for the new size, which the session then moves to.
   @override
   Future<void> resize(RenderSessionHandle session, LogicalExtent extent) async {
@@ -69,10 +104,14 @@ final class _SurfaceTarget extends FrameTarget {
     }
   }
 
-  /// The session presented the frame to the Surface, and Flutter takes the
-  /// newest image there.
+  /// This acknowledges the Surface submission, not display or consumption.
   @override
-  Future<bool> present(RenderSessionHandle session) async => true;
+  Future<bool> present(RenderSessionHandle session) async {
+    _gate?.defer(() {
+      if (identical(session, _session)) host?.demandFrame();
+    });
+    return true;
+  }
 
   /// Moves [session] to the texture's current Surface.
   Future<void> _setSurface(RenderSessionHandle session, LogicalExtent extent) =>
@@ -91,7 +130,10 @@ final class _SurfaceTarget extends FrameTarget {
   /// turn on the GPU queue comes, so none reaches a released one.
   @override
   Future<void> endSession(RenderSessionHandle session) {
-    if (identical(session, _session)) _session = null;
+    if (identical(session, _session)) {
+      _gate?.cancel();
+      _session = null;
+    }
     return super.endSession(session);
   }
 
@@ -131,6 +173,7 @@ final class _SurfaceTarget extends FrameTarget {
   /// The session closed, so nothing presents to the surface anymore.
   @override
   void dispose() {
+    _gate?.cancel();
     AndroidPlugin.disposeTexture(_texture);
   }
 }

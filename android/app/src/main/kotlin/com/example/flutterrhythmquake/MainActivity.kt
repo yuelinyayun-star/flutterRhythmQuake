@@ -10,14 +10,12 @@ import android.provider.Settings
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
-import kotlin.math.abs
 
 class MainActivity : FlutterActivity() {
     private var externalSubtitles: ExternalSubtitleWindow? = null
     private var mobileEewCard: MobileEewCardWindow? = null
 
     private companion object {
-        const val TARGET_REFRESH_RATE = 60f
         const val SYSTEM_SETTINGS_CHANNEL = "flutterrhythmquake/system_settings"
     }
 
@@ -91,13 +89,11 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        applyDisplayFrameRateLimit()
         applySavedExcludeFromRecents()
     }
 
     override fun onResume() {
         super.onResume()
-        applyDisplayFrameRateLimit()
         applySavedExcludeFromRecents()
     }
 
@@ -131,23 +127,5 @@ class MainActivity : FlutterActivity() {
         } catch (_: Exception) {
             false
         }
-    }
-
-    private fun applyDisplayFrameRateLimit() {
-        val attrs = window.attributes
-        attrs.preferredRefreshRate = TARGET_REFRESH_RATE
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val modes = window.decorView.display?.supportedModes
-            val selectedMode = modes
-                ?.filter { it.refreshRate <= TARGET_REFRESH_RATE + 0.5f }
-                ?.maxByOrNull { it.refreshRate }
-                ?: modes?.minByOrNull { abs(it.refreshRate - TARGET_REFRESH_RATE) }
-            if (selectedMode != null) {
-                attrs.preferredDisplayModeId = selectedMode.modeId
-            }
-        }
-
-        window.attributes = attrs
     }
 }

@@ -182,6 +182,7 @@ import '../../services/sources/jian_station_service.dart';
 import '../../services/sources/whews_nied_station_metadata.dart';
 import 'china_fault_layer.dart';
 import 'japan_fault_layer.dart';
+import 'direct_maplibre_host.dart';
 import 'vector_basemap_layer.dart';
 import '../../services/location_service.dart';
 import '../../core/calculator.dart';
@@ -625,9 +626,15 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   final ValueNotifier<int> _snetLayerRevision = ValueNotifier<int>(0);
   final ValueNotifier<int> _fdsnLayerRevision = ValueNotifier<int>(0);
   final ValueNotifier<bool> _blinkNotifier = ValueNotifier<bool>(true);
-  final ValueNotifier<bool> _nativeMapPointerGestures = ValueNotifier<bool>(
-    false,
-  );
+  // Once a direct GPU host fails, this map instance stays on the existing
+  // full CPU compatibility host. Never mount a FlutterMap around live GPU.
+  late final bool _directGpuSupported =
+      !VectorBasemapLayer.shouldUseCpuCanvas(
+        preferCpuCanvas: false,
+        hasInjectedService: false,
+      );
+  bool _directGpuFailed = false;
+
   bool _fdsnServicesActive = false;
   String _lastForegroundFdsnConfig = '';
   final Map<String, FdsnMotionSample> _pendingFdsnMotionSamples = {};
@@ -7919,7 +7926,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     _nsmcSatelliteCloudLayerRevision.dispose();
     _fanSatelliteCloudLayerRevision.dispose();
     _blinkNotifier.dispose();
-    _nativeMapPointerGestures.dispose();
     _cancelStaggeredStartupTimers();
     _backgroundMapGraphics.dispose();
     _tileResetController.close();
@@ -7950,12 +7956,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
               final vectorBasemap =
                   tileState.tileKey == MapConfig.vectorBasemapKey ||
                   tileState.tileUrl.isEmpty;
-              if ((!vectorBasemap || !keepBasemapGraphics) &&
-                  _nativeMapPointerGestures.value) {
-                WidgetsBinding.instance.addPostFrameCallback((_) {
-                  if (mounted) _nativeMapPointerGestures.value = false;
-                });
-              }
               final mapboxBase =
                   tileState.tileKey == MapConfig.mapboxEewceDarkKey &&
                   MapConfig.hasMapboxAccessToken;
@@ -7964,14 +7964,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                 keepBasemapGraphics: keepBasemapGraphics,
                 vectorBasemap: vectorBasemap,
               );
-              return Stack(
-                fit: StackFit.expand,
-                children: [
-                  ExcludeSemantics(
-                    child: FlutterMap(
-                      mapController: widget.mapController,
-                      externalPointerGestures: _nativeMapPointerGestures,
-                      options: MapOptions(
+               final options = MapOptions(
                         backgroundColor: const Color(0xFF152238),
                         initialCenter: context
                             .read<MapStateProvider>()
@@ -8053,14 +8046,39 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                             setState(() => _selectedWeatherAlert = null);
                           }
                         },
-                      ),
+                      );
+               if (vectorBasemap && _directGpuSupported && !_directGpuFailed) {
+                 return ExcludeSemantics(
+                   child: DirectMapLibreHost(
+                     controller: widget.mapController as MapControllerImpl,
+                     options: options,
+                     child: VectorBasemapLayer(
+                       retainGraphics: keepBasemapGraphics,
+                       overlayChild: overlayTree,
+                       directNativeHost: true,
+                       onDirectGpuUnavailable: () {
+                         if (mounted && !_directGpuFailed) {
+                           setState(() => _directGpuFailed = true);
+                         }
+                       },
+                     ),
+                   ),
+                 );
+               }
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  ExcludeSemantics(
+                    child: FlutterMap(
+                      mapController: widget.mapController,
+                      options: options,
 
                       children: [
                         if (vectorBasemap)
                           VectorBasemapLayer(
                             retainGraphics: keepBasemapGraphics,
+                            preferCpuCanvas: true,
                             overlayChild: overlayTree,
-                            externalPointerGestures: _nativeMapPointerGestures,
                           )
                         else ...[
                           if (keepBasemapGraphics)
