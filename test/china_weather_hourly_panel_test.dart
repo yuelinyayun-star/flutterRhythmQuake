@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -71,10 +72,13 @@ void main() {
       final scrollable = tester.state<ScrollableState>(
         find.descendant(of: list, matching: find.byType(Scrollable)),
       );
-      await tester.tap(find.byTooltip('后一页预报'));
+      expect(find.byTooltip('后一页预报'), findsNothing);
+      await tester.tap(list);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
       await tester.pumpAndSettle();
       expect(scrollable.position.pixels, greaterThan(0));
-      await tester.tap(find.byTooltip('前一页预报'));
+      expect(find.byTooltip('前一页预报'), findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
       await tester.pumpAndSettle();
       expect(scrollable.position.pixels, 0);
       expect(tester.takeException(), isNull);
@@ -149,15 +153,81 @@ void main() {
     await tester.drag(chart, const Offset(-180, 0));
     await tester.pumpAndSettle();
     expect(position.pixels, greaterThan(0));
-      expect(find.byTooltip('后一页预报'), findsNothing);
-      expect(find.byTooltip('前一页预报'), findsNothing);
-      final afterDrag = position.pixels;
-      await tester.drag(chart, const Offset(120, 0));
-      await tester.pumpAndSettle();
-      expect(position.pixels, lessThan(afterDrag));
+    expect(find.byTooltip('后一页预报'), findsNothing);
+    expect(find.byTooltip('前一页预报'), findsNothing);
+    final afterDrag = position.pixels;
+    await tester.drag(chart, const Offset(120, 0));
+    await tester.pumpAndSettle();
+    expect(position.pixels, lessThan(afterDrag));
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('mouse drag, wheel and vertical handoff at horizontal edge', (
+    tester,
+  ) async {
+    final outer = ScrollController();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            height: 300,
+            width: 320,
+            child: SingleChildScrollView(
+              controller: outer,
+              child: Column(
+                children: [
+                  ChinaWeatherHourlyPanel(
+                    state: ChinaWeatherHourlyState(hours: hours),
+                    now: hours.first.time,
+                    showChart: true,
+                  ),
+                  const SizedBox(height: 900),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    final view = find.byKey(
+      const PageStorageKey('weather-hourly-chart-scroll'),
+    );
+    final horizontal = tester
+        .state<ScrollableState>(
+          find.descendant(of: view, matching: find.byType(Scrollable)),
+        )
+        .position;
+    final center = tester.getCenter(view);
+    final drag = await tester.startGesture(
+      center,
+      kind: PointerDeviceKind.mouse,
+    );
+    await drag.moveBy(const Offset(-30, 0));
+    await drag.moveBy(const Offset(-80, 0));
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(horizontal.pixels, greaterThan(0));
+    horizontal.jumpTo(0);
+    Future<void> wheel() async {
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          kind: PointerDeviceKind.mouse,
+          position: center,
+          scrollDelta: const Offset(0, 60),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await wheel();
+    expect(horizontal.pixels, greaterThan(0));
+    expect(outer.offset, 0);
+    horizontal.jumpTo(horizontal.maxScrollExtent);
+    await wheel();
+    expect(outer.offset, greaterThan(0));
+    await tester.pumpWidget(const SizedBox());
+    outer.dispose();
+  });
   testWidgets('expired forecast is not shown as current and large text fits', (
     tester,
   ) async {

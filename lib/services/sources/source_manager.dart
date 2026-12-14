@@ -148,6 +148,7 @@ class SourceManager {
 
   final List<StreamSubscription<QuakeMessage>> _sourceSubscriptions = [];
   bool _started = false;
+  bool get isStarted => _started;
   int _startGeneration = 0;
   final Map<BaseSourceService, Timer> _startTimers = {};
   final Set<BaseSourceService> _startedSources = {};

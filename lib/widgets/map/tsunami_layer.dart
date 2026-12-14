@@ -323,9 +323,8 @@ class _TsunamiLayerState extends State<TsunamiLayer> {
                 !identical(controller, _activeGpuController)) {
               return;
             }
-            if (ok != _gpuCommitted) {
-              setState(() => _gpuCommitted = ok);
-            }
+            _gpuCommitted = ok;
+            if (!ok) _gpuUploadedSignature = null;
           }),
     );
   }
@@ -341,10 +340,7 @@ class _TsunamiLayerState extends State<TsunamiLayer> {
       return const SizedBox.shrink();
     }
 
-    if ((VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) ||
-        (_gpuCommitted &&
-            _activeGpuController != null &&
-            !_activeGpuController!.isDisposed)) {
+    if (VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) {
       return const SizedBox.shrink();
     }
 

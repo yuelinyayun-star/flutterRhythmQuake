@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_map/src/gestures/map_interactive_viewer.dart';
@@ -17,7 +16,6 @@ class FlutterMap extends StatefulWidget {
     super.key,
     this.mapController,
     this.options = const MapOptions(),
-    this.externalPointerGestures,
     required this.children,
   });
 
@@ -34,10 +32,6 @@ class FlutterMap extends StatefulWidget {
   ///
   /// See the online documentation for more information.
   final MapOptions options;
-
-  /// Lets an embedded renderer handle pointer gestures while retaining this
-  /// map's controller, keyboard handling and camera constraints.
-  final ValueListenable<bool>? externalPointerGestures;
 
   /// Programmatically interact with this map
   ///
@@ -102,21 +96,14 @@ class _FlutterMapStateContainer extends State<FlutterMap>
         builder: (context, constraints) {
           _updateAndEmitSizeIfConstraintsChanged(constraints);
 
-          Widget viewer(bool external) => MapInteractiveViewer(
-                controller: _mapController,
-                externalPointerGestures: external,
-                builder: (context, options, camera) => MapInheritedModel(
-                  controller: _mapController,
-                  options: options,
-                  camera: camera,
-                  child: widgets,
-                ),
-              );
-          final gestures = widget.externalPointerGestures;
-          if (gestures == null) return viewer(false);
-          return ValueListenableBuilder<bool>(
-            valueListenable: gestures,
-            builder: (_, external, __) => viewer(external),
+          return MapInteractiveViewer(
+            controller: _mapController,
+            builder: (context, options, camera) => MapInheritedModel(
+              controller: _mapController,
+              options: options,
+              camera: camera,
+              child: widgets,
+            ),
           );
         },
       ),

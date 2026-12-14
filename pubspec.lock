@@ -659,12 +659,11 @@ packages:
     source: hosted
     version: "0.4.1"
   maplibre_web:
-    dependency: transitive
+    dependency: "direct main"
     description:
-      name: maplibre_web
-      sha256: "25bb02cbcdd1f2b8927cc5fa6cf5d4907b477531e74943ee2c5c165ca05deb31"
-      url: "https://pub.flutter-io.cn"
-    source: hosted
+      path: "third_party/maplibre_web_rq"
+      relative: true
+    source: path
     version: "0.4.1"
   matcher:
     dependency: transitive

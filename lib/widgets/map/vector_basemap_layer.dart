@@ -149,7 +149,6 @@ class VectorBasemapLayer extends StatefulWidget {
     this.retainGraphics = true,
     this.preferCpuCanvas = false,
     this.overlayChild,
-    this.externalPointerGestures,
     this.directNativeHost = false,
     this.onDirectGpuUnavailable,
     this.allowGpuWeatherRasters = true,
@@ -171,7 +170,6 @@ class VectorBasemapLayer extends StatefulWidget {
   /// `MapLibreMap.children` under a frame-locked [MapInheritedModel] driven by
   /// MapLibre's presented camera instead of the requested gesture camera.
   final Widget? overlayChild;
-  final ValueNotifier<bool>? externalPointerGestures;
 
   /// The surrounding host has no FlutterMap gesture or rendering widget.
   final bool directNativeHost;
@@ -206,26 +204,6 @@ class VectorBasemapLayer extends StatefulWidget {
     'RQ_VECTOR_BASEMAP_CPU',
   );
 
-  static bool _gpuFallbackActive = false;
-  static String? _lastGpuFallbackReason;
-
-  /// Whether this session fell back to the no-GPU CPU Canvas renderer after
-  /// detecting that MapLibre GPU rendering is unavailable.
-  static bool get gpuFallbackActive => _gpuFallbackActive;
-  static String? get lastGpuFallbackReason => _lastGpuFallbackReason;
-
-  @visibleForTesting
-  static void resetGpuFallbackForTest() {
-    _gpuFallbackActive = false;
-    _lastGpuFallbackReason = null;
-  }
-
-  @visibleForTesting
-  static void markGpuUnavailableForTest(String reason) {
-    _gpuFallbackActive = true;
-    _lastGpuFallbackReason = reason;
-  }
-
   static bool shouldUseCpuCanvas({
     required bool preferCpuCanvas,
     required bool hasInjectedService,
@@ -233,7 +211,6 @@ class VectorBasemapLayer extends StatefulWidget {
     if (preferCpuCanvas ||
         forceCpuCanvasFromEnv ||
         hasInjectedService ||
-        _gpuFallbackActive ||
         _isFlutterTestBinding()) {
       return true;
     }
@@ -298,7 +275,6 @@ class _VectorBasemapLayerState extends State<VectorBasemapLayer> {
 
   bool _cameraMovePending = false;
   ml.CameraPosition? _initialNativeCamera;
-  int _gestureNotification = 0;
   VectorBasemapGpuOverlayController? _gpuOverlayController;
   final GlobalKey _overlaySlotKey = GlobalKey(
     debugLabel: 'vectorBasemapOverlaySlot',
@@ -389,8 +365,6 @@ class _VectorBasemapLayerState extends State<VectorBasemapLayer> {
     _cancelMapLibreInitGuards();
     _releaseNativeCamera();
     _disposeGpuOverlayController();
-    VectorBasemapLayer._gpuFallbackActive = true;
-    VectorBasemapLayer._lastGpuFallbackReason = reason;
     debugPrint(
       'VectorBasemapLayer: MapLibre GPU unavailable ($reason); '
       'switching to CPU Canvas compatibility renderer.',
@@ -578,16 +552,6 @@ class _VectorBasemapLayerState extends State<VectorBasemapLayer> {
     return KeyedSubtree(key: _overlaySlotKey, child: overlay);
   }
 
-  void _setNativeGestures(bool enabled) {
-    final gestures = widget.externalPointerGestures;
-    final notification = ++_gestureNotification;
-    if (gestures == null || gestures.value == enabled) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || notification != _gestureNotification) return;
-      gestures.value = enabled && _nativeMap != null && _mapLibreRenderedFrame;
-    });
-  }
-
   void _releaseNativeCamera() {
     _interactionController?.removeListener(_syncNativeCamera);
     _interactionController = null;
@@ -598,7 +562,6 @@ class _VectorBasemapLayerState extends State<VectorBasemapLayer> {
     _nativeGestureLongitude = null;
     if (_firstGestureProbeEnabled) _firstGestureFrame.end();
     _lastNativeShownCamera = null;
-    _setNativeGestures(false);
   }
 
   void _syncNativeCamera() {
@@ -683,10 +646,7 @@ class _VectorBasemapLayerState extends State<VectorBasemapLayer> {
         ? _buildKeyedOverlay()
         : null;
     final gpuController = _gpuOverlayController;
-    final nativeGestures =
-        widget.directNativeHost ||
-        (widget.externalPointerGestures != null && mountOverlayInsideMapLibre);
-    _setNativeGestures(nativeGestures);
+    final nativeGestures = widget.directNativeHost;
     final initialCamera = _initialNativeCamera ??= mapLibreCameraFromFlutterMap(
       camera,
     );

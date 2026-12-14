@@ -2773,6 +2773,7 @@ class QuakeProvider with ChangeNotifier {
                   ? _eewHistoryPreferenceKey
                   : null,
               lazyReports: true,
+              preserveMissingIndexedRecords: !kIsWeb && Platform.isAndroid,
             ))
             .where(
               (group) => group.reports.every(

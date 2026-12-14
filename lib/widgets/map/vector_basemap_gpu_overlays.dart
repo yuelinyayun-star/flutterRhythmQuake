@@ -3,7 +3,6 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
-import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/widgets.dart';
 import 'vector_platform_style_web.dart'
     if (dart.library.ffi) 'vector_platform_style_io.dart' as vectorPlatform;
@@ -102,6 +101,7 @@ class VectorBasemapGpuOverlayController {
   final ml.MapController? nativeMap;
   final Map<String, _ManagedGpuGroup> _groups = {};
   final Set<String> _registeredImages = {};
+  final _webWindRemovers = <String, VoidCallback>{};
   final Map<VectorBasemapGpuLayerSlot, List<String>> _slotLayerIds = {
     for (final slot in VectorBasemapGpuLayerSlot.values) slot: <String>[],
   };
@@ -536,6 +536,72 @@ class VectorBasemapGpuOverlayController {
     });
   }
 
+  /// Registers a Web GL wind layer in the same slot ordering as native wind.
+  /// The callbacks operate on this style's MapLibre JS instance synchronously.
+  Future<bool> mountWebWindLayer({
+    required String layerId,
+    required void Function(String? belowLayerId) addLayer,
+    required void Function() removeLayer,
+  }) {
+    final result = Completer<bool>();
+    const slot = VectorBasemapGpuLayerSlot.weatherWind;
+    _serialQueue = _serialQueue.then((_) async {
+      if (_disposed || _webWindRemovers.containsKey(layerId)) {
+        result.complete(false);
+        return;
+      }
+      final below = _anchorBelowForSlot(slot);
+      final anchorId = '${layerId}_slot_anchor';
+      try {
+        // StyleLayers validates insertion anchors against its own collection.
+        // Keep a transparent tracked anchor below the browser-only GL layer.
+        await style.layers.add(
+          ml.BackgroundStyleLayer(id: anchorId, opacity: const ml.Literal(0)),
+          belowLayerId: below,
+        );
+        if (_disposed) {
+          if (style.layers[anchorId] != null) await style.layers.remove(anchorId);
+          result.complete(false);
+          return;
+        }
+        addLayer(below);
+        _webWindRemovers[layerId] = removeLayer;
+        _slotLayerIds[slot]!.add(anchorId);
+        result.complete(true);
+      } catch (error) {
+        _releaseWebWindLayer(layerId, remove: removeLayer);
+        try {
+          if (style.layers[anchorId] != null) await style.layers.remove(anchorId);
+        } catch (_) {}
+        debugPrint('Web wind layer $layerId failed to mount: $error');
+        result.complete(false);
+      }
+    });
+    return result.future;
+  }
+
+  Future<void> removeWebWindLayer(String layerId) {
+    return _serialQueue = _serialQueue.then((_) async {
+      _releaseWebWindLayer(layerId);
+      final anchorId = '${layerId}_slot_anchor';
+      if (!_disposed && style.layers[anchorId] != null) {
+        await style.layers.remove(anchorId);
+      }
+    });
+  }
+
+  void _releaseWebWindLayer(String layerId, {VoidCallback? remove}) {
+    final registered = _webWindRemovers.remove(layerId);
+    _slotLayerIds[VectorBasemapGpuLayerSlot.weatherWind]!
+        .remove('${layerId}_slot_anchor');
+    try {
+      (registered ?? remove)?.call();
+    } catch (error) {
+      debugPrint('Web wind layer $layerId failed to detach: $error');
+    }
+  }
+
+
   /// Mount a resident native vector source for animated wind tiles. Keep it
   /// between the basemap labels and the weather imagery, its CPU slot.
   Future<bool> mountWindGroup({
@@ -755,94 +821,33 @@ class VectorBasemapGpuOverlayController {
     return completer.future;
   }
 
-  /// Creates or gaplessly swaps an encoded image overlay ([ml.ImageSource.bytes]
-  /// + [ml.RasterStyleLayer]) in [slot].
-  Future<bool> upsertImageBytesGroup({
+  /// Projects the fixed Mercator rectangle onto MapLibre XYZ tiles. No
+  /// ImageSource is created, including on unsupported or failed backends.
+  Future<bool> upsertProjectedImageFrame({
     required String groupId,
     required VectorBasemapGpuLayerSlot slot,
     required Uint8List bytes,
     required ml.LngLatQuad coordinates,
     required double opacity,
     ml.RasterResampling resampling = ml.RasterResampling.linear,
-    bool projectToTiles = false,
   }) {
-    if (projectToTiles && (kIsWeb || (native_raster.nativeRasterAccess(style) != null &&
-        VectorBasemapLocalTileBridge.supported))) {
-      final ticket = _rasterTickets[groupId] = ++_nextRasterTicket;
-      return _projectedImageFrame(
-        groupId,
-        slot,
-        bytes,
-        coordinates,
-        opacity,
-        resampling,
-        ticket,
-      );
+    if (_disposed) return Future.value(false);
+    if (!kIsWeb &&
+        (native_raster.nativeRasterAccess(style) == null ||
+            !VectorBasemapLocalTileBridge.supported)) {
+      debugPrint('Weather projected frame $groupId: unsupported map backend');
+      return Future.value(false);
     }
-    final completer = Completer<bool>();
-    _serialQueue = _serialQueue.then((_) async {
-      if (_disposed) {
-        completer.complete(false);
-        return;
-      }
-      final rev = ++_swapRevision;
-      final sourceId = 'rq_img_${groupId}_$rev';
-      final layerId = 'rq_lyr_${groupId}_$rev';
-      final previous = _groups[groupId];
-      try {
-        final source = ml.ImageSource.bytes(
-          id: sourceId,
-          bytes: bytes,
-          coordinates: coordinates,
-        );
-        await style.sources.add(source);
-        if (_disposed) {
-          completer.complete(false);
-          return;
-        }
-
-        final layer = ml.RasterStyleLayer(
-          id: layerId,
-          sourceId: sourceId,
-          opacity: ml.Literal(opacity.clamp(0.0, 1.0)),
-          rasterResampling: ml.Literal(resampling),
-          fadeDuration: const ml.Literal(0),
-        );
-        final belowLayerId = _anchorBelowForSlot(slot);
-        try {
-          await style.layers.add(layer, belowLayerId: belowLayerId);
-        } catch (_) {
-          try {
-            await style.sources.remove(sourceId);
-          } catch (_) {}
-          rethrow;
-        }
-
-        if (_disposed) {
-          completer.complete(false);
-          return;
-        }
-
-        _groups[groupId] = _ManagedGpuGroup(
-          groupId: groupId,
-          sourceId: sourceId,
-          slot: slot,
-          layers: [layer],
-        );
-        _slotLayerIds[slot]!.add(layerId);
-
-        if (previous != null) {
-          await _disposeGroupInstanceUnlocked(previous);
-        }
-        completer.complete(true);
-      } catch (error) {
-        debugPrint(
-          'VectorBasemapGpuOverlayController($groupId image) native operation failed: $error',
-        );
-        completer.complete(false);
-      }
-    });
-    return completer.future;
+    final ticket = _rasterTickets[groupId] = ++_nextRasterTicket;
+    return _projectedImageFrame(
+      groupId,
+      slot,
+      bytes,
+      coordinates,
+      opacity,
+      resampling,
+      ticket,
+    );
   }
 
   Future<bool> _projectedImageFrame(
@@ -1172,7 +1177,9 @@ class VectorBasemapGpuOverlayController {
     final slots = VectorBasemapGpuLayerSlot.values;
     for (var i = slot.index + 1; i < slots.length; i++) {
       for (final id in _slotLayerIds[slots[i]]!) {
-        if (style.layers[id] != null) return id;
+        if (style.layers[id] != null) {
+          return id;
+        }
       }
     }
     return null;
@@ -1229,6 +1236,9 @@ class VectorBasemapGpuOverlayController {
     _inFlightGeoJsonUpdates.clear();
     _structuralPending.clear();
     _groups.clear();
+    for (final id in _webWindRemovers.keys.toList(growable: false)) {
+      _releaseWebWindLayer(id);
+    }
     _registeredImages.clear();
     for (final list in _slotLayerIds.values) {
       list.clear();

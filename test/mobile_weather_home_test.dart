@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -12,6 +13,7 @@ import 'package:flutterrhythmquake/services/sources/china_weather_hourly_service
 import 'package:flutterrhythmquake/widgets/ui/mobile_sections.dart';
 import 'package:flutterrhythmquake/widgets/ui/mobile_weather_home.dart';
 import 'package:flutterrhythmquake/widgets/ui/mobile_weather_home_details.dart';
+
 import 'support/unified_ui_fonts.dart';
 
 void main() {
@@ -20,18 +22,16 @@ void main() {
   setUpAll(() async {
     await loadUnifiedUiFonts();
     await (FontLoader('MaterialIcons')..addFont(
-          File(
-            'build/unit_test_assets/fonts/MaterialIcons-Regular.otf',
-          ).readAsBytes().then(ByteData.sublistView),
+          File('build/unit_test_assets/fonts/MaterialIcons-Regular.otf')
+              .readAsBytes()
+              .then(ByteData.sublistView),
         ))
         .load();
   });
-  final currentRaw = File(
-    'test/fixtures/china_weather_hourly/yiwu_current.js',
-  ).readAsStringSync();
-  final forecastRaw = File(
-    'test/fixtures/china_weather_hourly/yiwu_outlook.js',
-  ).readAsStringSync();
+  final currentRaw = File('test/fixtures/china_weather_hourly/yiwu_current.js')
+      .readAsStringSync();
+  final forecastRaw = File('test/fixtures/china_weather_hourly/yiwu_outlook.js')
+      .readAsStringSync();
   final current = parseChinaWeatherCurrent(currentRaw, '101210904');
   final outlook = parseChinaWeatherOutlook(forecastRaw);
   final now = outlook.days.first.date.add(const Duration(hours: 4));
@@ -43,34 +43,31 @@ void main() {
     outlook: outlook,
   );
 
-  test(
-    'backgrounds follow current weather codes, missing and unknown stay neutral',
-    () {
-      for (final entry in {
-        'd00': 'clear_day',
-        'n00': 'clear_night',
-        'd01': 'cloudy_day',
-        'n02': 'cloudy_night',
-        'd07': 'rain',
-        'n08': 'rain',
-        'd04': 'storm',
-        'n05': 'storm',
-        'd14': 'snow',
-        'n17': 'snow',
-        'd18': 'fog',
-        'd53': 'fog',
-      }.entries) {
-        expect(mobileWeatherBackground(entry.key), entry.value);
-        expect(
-          File('assets/images/weather/${entry.value}.png').existsSync(),
-          isTrue,
-        );
-      }
-      for (final missing in ['', 'unknown', 'd99']) {
-        expect(mobileWeatherBackground(missing), isNull);
-      }
-    },
-  );
+  test('backgrounds follow current weather codes, missing and unknown stay neutral', () {
+    for (final entry in {
+      'd00': 'clear_day',
+      'n00': 'clear_night',
+      'd01': 'cloudy_day',
+      'n02': 'cloudy_night',
+      'd07': 'rain',
+      'n08': 'rain',
+      'd04': 'storm',
+      'n05': 'storm',
+      'd14': 'snow',
+      'n17': 'snow',
+      'd18': 'fog',
+      'd53': 'fog',
+    }.entries) {
+      expect(mobileWeatherBackground(entry.key), entry.value);
+      expect(
+        File('assets/images/weather/${entry.value}.png').existsSync(),
+        isTrue,
+      );
+    }
+    for (final missing in ['', 'unknown', 'd99']) {
+      expect(mobileWeatherBackground(missing), isNull);
+    }
+  });
 
   for (final (size, scale) in [
     (const Size(320, 640), 1.0),
@@ -118,13 +115,18 @@ void main() {
                         onSectionChanged: (_) => update(() => opened = false),
                         settingsBuilder: (_) => const Text('settings'),
                         weather: MobileWeatherHome(
+                          sectionTopInset: MobileSectionHost.contentTopInset,
                           state: state,
                           now: now,
                           mapVisible: opened,
                           onMap: () => update(() => opened = !opened),
                           onLayers: () => layers++,
                           onLocate: () => located++,
-                          advice: MobileWeatherAdvice(state: state, now: now),
+                          advice: MobileWeatherAdvice(
+                            state: state,
+                            now: now,
+                            compact: true,
+                          ),
                           details: MobileWeatherHomeDetails(
                             state: state,
                             now: now,
@@ -143,15 +145,33 @@ void main() {
         final mapElement = mapKey.currentContext;
         await tester.tap(find.byKey(const ValueKey('mobile-section-weather')));
         await tester.pumpAndSettle();
-        await tester.runAsync(
-          () => precacheImage(
-            tester
-                .widget<Image>(
-                  find.byKey(const ValueKey('weather-background-clear_day')),
-                )
-                .image,
-            tester.element(find.byType(MobileWeatherHome)),
-          ),
+        final background = tester.widget<Image>(
+          find.byKey(const ValueKey('weather-background-clear_day')),
+        );
+        expect(
+          (background.image as ResizeImage).imageProvider,
+          const AssetImage('assets/images/weather/clear_day.png'),
+        );
+        expect(
+          find.byKey(const ValueKey('weather-background-scrim')),
+          findsOneWidget,
+        );
+        expect(
+          tester
+              .getSize(
+                find.byKey(const ValueKey('mobile-weather-prototype-toolbar')),
+              )
+              .height,
+          58,
+        );
+        final switcher = find.byKey(const ValueKey('mobile-section-weather'));
+        final toolbar = find.byKey(
+          const ValueKey('mobile-weather-prototype-toolbar'),
+        );
+        expect(switcher.hitTestable(), findsOneWidget);
+        expect(
+          tester.getRect(toolbar).top,
+          greaterThanOrEqualTo(tester.getRect(switcher).bottom),
         );
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
@@ -176,7 +196,7 @@ void main() {
                 format: ui.ImageByteFormat.png,
               );
               final file = File(
-                'tmp/mobile_weather_home_20261105/weather-home.png',
+                'artifacts/weather-home-redesign-20261212/mobile-html-redo.png',
               );
               await file.parent.create(recursive: true);
               await file.writeAsBytes(png!.buffer.asUint8List());
@@ -190,7 +210,10 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(opened, isTrue);
-        expect(find.byKey(const ValueKey('mobile-section-weather')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('mobile-section-weather')),
+          findsNothing,
+        );
         expect(find.text('map-probe'), findsOneWidget);
         expect(mapKey.currentContext, same(mapElement));
         expect(TickerMode.valuesOf(mapKey.currentContext!).enabled, isTrue);
@@ -201,7 +224,7 @@ void main() {
         await tester.binding.handlePopRoute();
         await tester.pumpAndSettle();
         expect(opened, isFalse);
-        expect(find.byKey(const ValueKey('mobile-section-weather')), findsOneWidget);
+        expect(switcher.hitTestable(), findsOneWidget);
         expect(
           find.byKey(const ValueKey('weather-home-temperature')),
           findsOneWidget,
@@ -241,13 +264,47 @@ void main() {
           closeTo(previousOffset, 1),
         );
         expect(tester.takeException(), isNull);
+        if (previousOffset >= 104) {
+          final compact = tester.widget<Opacity>(
+            find.byKey(const ValueKey('mobile-weather-compact-summary')),
+          );
+          expect(
+            compact.opacity,
+            1,
+            reason: 'map return must restore the pinned summary as well as the scroll offset',
+          );
+        }
+        if (size.width == 390) {
+          final boundary = tester.renderObject<RenderRepaintBoundary>(
+            find.byKey(const ValueKey('weather-home-render')),
+          );
+          await tester.runAsync(() async {
+            final image = await boundary.toImage(pixelRatio: 1);
+            try {
+              final bytes = await image.toByteData(
+                format: ui.ImageByteFormat.png,
+              );
+              await File(
+                'artifacts/weather-home-redesign-20261212/mobile-app-lower.png',
+              ).writeAsBytes(bytes!.buffer.asUint8List());
+            } finally {
+              image.dispose();
+            }
+          });
+        }
         expect(jsonEncode(current.raw), rawBefore);
         expect(
-          File(
-            'test/fixtures/china_weather_hourly/yiwu_current.js',
-          ).readAsStringSync(),
+          File('test/fixtures/china_weather_hourly/yiwu_current.js')
+              .readAsStringSync(),
           currentRaw,
         );
+        await tester.tap(find.byKey(const ValueKey('mobile-section-settings')));
+        await tester.pumpAndSettle();
+        expect(find.text('settings'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('mobile-section-seismic')));
+        await tester.pumpAndSettle();
+        expect(find.text('map-probe'), findsOneWidget);
+        expect(mapKey.currentContext, same(mapElement));
         await tester.pumpWidget(const SizedBox());
         provider.dispose();
       },

@@ -1,9 +1,13 @@
+import '../../models/weather_alarm.dart';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+
 import '../../core/event_animation_clock.dart';
 import '../../providers/quake_provider.dart';
 import 'ui_runtime_flags.dart';
 import 'ui_scale.dart';
+import 'weather_glass_shadow.dart';
 
 class WeatherMarquee extends StatelessWidget {
   const WeatherMarquee({super.key});
@@ -235,6 +239,195 @@ class _MarqueeScrollState extends State<_MarqueeScroll> {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// Homepage-only presentation; the compact marquee on other screens is unchanged.
+class WeatherHomeAlertCard extends StatelessWidget {
+  const WeatherHomeAlertCard({super.key, this.compact = false});
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<bool>(
+    valueListenable: UiRuntimeFlags.weatherMarqueeEnabledNotifier,
+    builder: (context, enabled, _) {
+      if (!enabled) return const SizedBox.shrink();
+      final provider = context.read<QuakeProvider>();
+      return ValueListenableBuilder<int>(
+        valueListenable: provider.weatherListenable,
+        builder: (context, _, child) {
+          final alarm = provider.weatherAlarm;
+          if (alarm == null) return const SizedBox.shrink();
+          return Padding(
+            padding: EdgeInsets.only(bottom: compact ? 14 : 16),
+            child: _HomeAlertBody(
+              key: ValueKey(alarm.id),
+              alarm: alarm,
+              compact: compact,
+            ),
+          );
+        },
+      );
+    },
+  );
+}
+
+class _HomeAlertBody extends StatefulWidget {
+  const _HomeAlertBody({super.key, required this.alarm, required this.compact});
+  final bool compact;
+  final WeatherAlarm alarm;
+
+  @override
+  State<_HomeAlertBody> createState() => _HomeAlertBodyState();
+}
+
+class _HomeAlertBodyState extends State<_HomeAlertBody> {
+  bool expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final alarm = widget.alarm;
+    final color = alarm.levelColor;
+    final expandable = alarm.description.isNotEmpty;
+    final radius = BorderRadius.circular(20);
+    final compact = widget.compact;
+    final yellow = color.r > .65 && color.g > .50 && color.b < .44;
+    final foreground = yellow ? const Color(0xff0f172a) : Colors.white;
+    return WeatherGlassOuterShadow(
+      radius: 20,
+      color: const Color(0x66000000),
+      blurRadius: 26,
+      spread: -10,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          borderRadius: radius,
+          border: Border.all(color: color.withValues(alpha: .42)),
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [color.withValues(alpha: .16), const Color(0x6B101724)],
+          ),
+        ),
+        child: Material(
+          type: MaterialType.transparency,
+          child: Semantics(
+            expanded: expandable ? expanded : null,
+            child: InkWell(
+              borderRadius: radius,
+              onTap: expandable
+                  ? () => setState(() => expanded = !expanded)
+                  : null,
+              child: Padding(
+                padding: EdgeInsets.symmetric(
+                  horizontal: compact ? 14 : 16,
+                  vertical: 14,
+                ),
+                child: AnimatedSize(
+                  duration: const Duration(milliseconds: 200),
+                  alignment: Alignment.topCenter,
+                  curve: Curves.easeOut,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      LayoutBuilder(
+                        builder: (context, constraints) => Row(
+                          children: [
+                            Icon(
+                              Icons.warning_amber_rounded,
+                              size: 16,
+                              color: color,
+                            ),
+                            const SizedBox(width: 8),
+                            if (alarm.levelLabel.isNotEmpty) ...[
+                              DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: Color.lerp(color, Colors.black, .13),
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 8,
+                                    vertical: 2,
+                                  ),
+                                  child: Text(
+                                    alarm.levelLabel,
+                                    style: TextStyle(
+                                      color: foreground,
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w700,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                            ],
+                            Expanded(
+                              child: Text(
+                                alarm.headline,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: compact ? 12 : 13,
+                                ),
+                              ),
+                            ),
+                            if (!compact &&
+                                constraints.maxWidth >= 400 &&
+                                alarm.effective.isNotEmpty)
+                              Padding(
+                                padding: const EdgeInsets.only(left: 8),
+                                child: Text(
+                                  alarm.effective,
+                                  style: const TextStyle(
+                                    color: Colors.white70,
+                                    fontSize: 11,
+                                    fontFeatures: [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            if (expandable)
+                              AnimatedRotation(
+                                turns: expanded ? .5 : 0,
+                                duration: const Duration(milliseconds: 200),
+                                child: const Icon(
+                                  Icons.keyboard_arrow_down_rounded,
+                                  color: Colors.white70,
+                                  size: 14,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+
+                      if (expandable)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8),
+                          child: Text(
+                            alarm.description,
+                            maxLines: expanded ? null : 2,
+                            overflow: expanded
+                                ? TextOverflow.visible
+                                : TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: const Color(0xD9FFFFFF),
+                              fontSize: compact ? 11 : 12,
+                              height: 1.6,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

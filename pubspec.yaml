@@ -52,6 +52,7 @@ dependencies:
   provider: ^6.1.1
   flutter_map: ^8.3.0
   maplibre: ^0.4.1
+  maplibre_web: ^0.4.1
   maplibre_native_ffi: ^0.202611.0
   maplibre_native: ^0.4.1
   latlong2: ^0.9.0
@@ -88,6 +89,8 @@ dependencies:
   iirjdart: ^0.1.0
 
 dependency_overrides:
+  maplibre_web:
+    path: third_party/maplibre_web_rq
   maplibre_native:
     path: third_party/maplibre_native_rq
   maplibre_native_ffi:

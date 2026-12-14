@@ -97,6 +97,8 @@ final List<Timer> _backgroundTimers = [];
 SourceManager? _backgroundManager;
 BackgroundEventProcessor? _backgroundEventProcessor;
 BackgroundApiConnections? _backgroundApiConnections;
+bool get backgroundSourcesStarted =>
+    _backgroundManager?.isStarted == true && _backgroundApiConnections != null;
 
 void setBackgroundJmaVolcanoPushEnabled(bool enabled) {
   _backgroundEventProcessor?.jmaVolcanoPushEnabled = enabled;
@@ -1272,6 +1274,7 @@ Future<void> startBackgroundSources({
     _backgroundSubscriptions.add(stream.listen(onTsunamiEvent));
   }
   manager.startAll();
+  debugPrint('[BackgroundSources] API manager started, visible=${isStationUiVisible()}');
 
   void handleOfficialCurrent(String source, Map<String, dynamic> data) {
     final event = QuakeEventAdapter.convert(source, data, 0);

@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -10,10 +11,14 @@ import 'package:latlong2/latlong.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutterrhythmquake/core/mobile_weather_layers.dart';
+import 'package:flutterrhythmquake/models/weather_alert_badge_catalog.dart';
+import 'package:flutterrhythmquake/widgets/map/weather_alert_map_layer.dart';
 import 'package:flutterrhythmquake/providers/map_state_provider.dart';
 import 'package:flutterrhythmquake/providers/quake_provider.dart';
 import 'package:flutterrhythmquake/services/location_service.dart';
 import 'package:flutterrhythmquake/services/sources/china_weather_hourly_service.dart';
+import 'package:flutterrhythmquake/services/sources/cma_local_weather_service.dart';
+import 'package:flutterrhythmquake/services/sources/jma_local_weather_service.dart';
 import 'package:flutterrhythmquake/services/weather_playback_controller.dart';
 import 'package:flutterrhythmquake/widgets/ui/desktop_weather_home.dart';
 import 'package:flutterrhythmquake/widgets/ui/weather_status_entry.dart';
@@ -21,6 +26,7 @@ import 'package:flutterrhythmquake/widgets/ui/top_status_bar.dart';
 import 'package:flutterrhythmquake/widgets/ui/mobile_weather_home_details.dart';
 import 'package:flutterrhythmquake/widgets/ui/mobile_weather_home.dart';
 import 'package:flutterrhythmquake/widgets/ui/mobile_weather_map.dart';
+
 import 'support/unified_ui_fonts.dart';
 
 void main() {
@@ -29,24 +35,22 @@ void main() {
   setUpAll(() async {
     await loadUnifiedUiFonts();
     await (FontLoader('JetBrainsMono')..addFont(
-          File(
-            'assets/fonts/JetBrainsMono-Variable.ttf',
-          ).readAsBytes().then(ByteData.sublistView),
+          File('assets/fonts/JetBrainsMono-Variable.ttf')
+              .readAsBytes()
+              .then(ByteData.sublistView),
         ))
         .load();
     await (FontLoader('MaterialIcons')..addFont(
-          File(
-            'build/unit_test_assets/fonts/MaterialIcons-Regular.otf',
-          ).readAsBytes().then(ByteData.sublistView),
+          File('build/unit_test_assets/fonts/MaterialIcons-Regular.otf')
+              .readAsBytes()
+              .then(ByteData.sublistView),
         ))
         .load();
   });
-  final rawCurrent = File(
-    'test/fixtures/china_weather_hourly/yiwu_current.js',
-  ).readAsStringSync(encoding: utf8);
-  final rawForecast = File(
-    'test/fixtures/china_weather_hourly/yiwu_outlook.js',
-  ).readAsStringSync(encoding: utf8);
+  final rawCurrent = File('test/fixtures/china_weather_hourly/yiwu_current.js')
+      .readAsStringSync(encoding: utf8);
+  final rawForecast = File('test/fixtures/china_weather_hourly/yiwu_outlook.js')
+      .readAsStringSync(encoding: utf8);
   final current = parseChinaWeatherCurrent(rawCurrent, '101210904');
   final outlook = parseChinaWeatherOutlook(rawForecast);
   final now = outlook.days.first.date.add(const Duration(hours: 4));
@@ -68,14 +72,85 @@ void main() {
         final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
         final dir = Directory('tmp/desktop_weather_20261106')
           ..createSync(recursive: true);
-        File(
-          '${dir.path}/$name.png',
-        ).writeAsBytesSync(bytes!.buffer.asUint8List());
+        File('${dir.path}/$name.png')
+            .writeAsBytesSync(bytes!.buffer.asUint8List());
       } finally {
         image.dispose();
       }
     });
   }
+
+  testWidgets('local warnings rotate vertically and clear on update', (
+    tester,
+  ) async {
+    final raw = jsonDecode(
+      File('test/fixtures/cma_weather_stations/59951.original.json')
+          .readAsStringSync(encoding: utf8),
+    );
+    final wind = cmaAlarmsFromRaw(raw['data']['alarm']).single;
+    var taps = 0;
+    Future<void> show(List<WeatherStatusAlert> alerts) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: unifiedUiTestTheme(),
+          home: Scaffold(
+            body: Align(
+              alignment: Alignment.topCenter,
+              child: RepaintBoundary(
+                key: const ValueKey('desktop-weather-capture'),
+                child: TopStatusBar(
+                  weatherEntry: WeatherStatusEntry(
+                    state: const ChinaWeatherHourlyState(),
+                    stationTemperature: raw['data']['now']['temperature'],
+                    alerts: alerts,
+                    onPressed: () => taps++,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+    }
+
+    await show([(text: wind.displayText, color: const Color(0xFF3498DB))]);
+    await tester.pump(const Duration(seconds: 5));
+    expect(find.text('大风蓝色预警'), findsOneWidget);
+    Finder symbol(WeatherAlertBadgeKind kind) => find.byWidgetPredicate(
+      (widget) => widget is CustomPaint &&
+          widget.painter is WeatherAlertSymbolPainter &&
+          (widget.painter as WeatherAlertSymbolPainter).kind == kind,
+    );
+    expect(symbol(WeatherAlertBadgeKind.gale), findsOneWidget);
+    expect(weatherAlertSymbolForLabel('雷雨大风黄色预警'),
+        WeatherAlertBadgeKind.thunderGust);
+    await save(tester, 'top_bar_local_alert');
+    final warnings = [
+      (text: jmaWarningLabel('03'), color: Colors.red),
+      (text: jmaWarningLabel('14'), color: Colors.yellow),
+    ];
+    await show(warnings);
+    expect(symbol(WeatherAlertBadgeKind.rain), findsOneWidget);
+    final top = tester.getTopLeft(find.text('大雨警報')).dy;
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump(const Duration(milliseconds: 160));
+    expect(tester.getTopLeft(find.text('大雨警報')).dy, lessThan(top));
+    await tester.pump(const Duration(milliseconds: 180));
+    expect(symbol(WeatherAlertBadgeKind.lightning), findsOneWidget);
+    await tester.tap(find.text('雷注意報'));
+    expect(taps, 1);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump(const Duration(milliseconds: 350));
+    expect(find.text('大雨警報'), findsOneWidget);
+    await show([warnings.last]);
+    await tester.pump(const Duration(seconds: 5));
+    expect(find.text('雷注意報'), findsOneWidget);
+    await show([]);
+    expect(find.text('雷注意報'), findsNothing);
+    expect(find.byKey(const ValueKey('desktop-weather-entry')), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
 
   for (final size in [const Size(800, 650), const Size(1600, 900)]) {
     testWidgets(
@@ -138,6 +213,7 @@ void main() {
   for (final (size, textScale) in [
     (const Size(1600, 900), 1.0),
     (const Size(900, 700), 1.25),
+    (const Size(899, 700), 1.25),
   ]) {
     testWidgets(
       'desktop home fits real observations and wide/narrow layout $size',
@@ -183,19 +259,29 @@ void main() {
             ),
           ),
         );
-        await tester.runAsync(() async {
-          final image = tester.widget<Image>(
-            find.byKey(const ValueKey('weather-background-clear_day')),
-          );
-          await precacheImage(
-            image.image,
-            tester.element(find.byType(DesktopWeatherHome)),
-          );
-        });
+        final background = tester.widget<Image>(
+          find.byKey(const ValueKey('weather-background-clear_day')),
+        );
+        expect(
+          (background.image as ResizeImage).imageProvider,
+          const AssetImage('assets/images/weather/clear_day.png'),
+        );
+        expect(
+          find.byKey(const ValueKey('weather-background-scrim')),
+          findsOneWidget,
+        );
+        expect(
+          tester
+              .getSize(
+                find.byKey(const ValueKey('desktop-weather-prototype-toolbar')),
+              )
+              .height,
+          56,
+        );
         await tester.pumpAndSettle();
         expect(
           find.byKey(const ValueKey('desktop-weather-columns')),
-          size.width >= 1000 ? findsOneWidget : findsNothing,
+          size.width >= 900 ? findsOneWidget : findsNothing,
         );
         expect(find.text(current.cityName), findsOneWidget);
         expect(find.text('逐小时预报'), findsOneWidget);
@@ -210,6 +296,29 @@ void main() {
         expect([map, back, settings], [1, 1, 1]);
         await tester.pumpAndSettle();
         if (size.width == 1600) await save(tester, 'desktop-weather-home');
+        final hero = find.byKey(const ValueKey('weather-home-city'));
+        final hours = find.text('逐小时预报');
+        final initialCityY = tester.getTopLeft(hero).dy;
+        final initialHourlyY = tester.getTopLeft(hours).dy;
+        final scroller = find.byKey(
+          const PageStorageKey('desktop-weather-home-scroll'),
+        );
+        final rect = tester.getRect(scroller);
+        await tester.dragFrom(
+          Offset(rect.right - 8, rect.bottom - 70),
+          const Offset(0, -230),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.getTopLeft(hours).dy, lessThan(initialHourlyY));
+        if (size.width == 1600) {
+          await save(tester, 'desktop-weather-home-scrolled');
+        }
+
+        if (size.width >= 900) {
+          expect(tester.getTopLeft(hero).dy, initialCityY);
+        } else {
+          expect(tester.getTopLeft(hero).dy, lessThan(initialCityY));
+        }
         expect(
           jsonEncode([
             current.raw,
@@ -366,11 +475,13 @@ void main() {
       );
       Navigator.of(tester.element(find.byType(BottomSheet))).pop();
       await tester.pumpAndSettle();
-      final stationData = find.byKey(const ValueKey('precipitation-station-data'));
+      final stationData = find.byKey(
+        const ValueKey('precipitation-station-data'),
+      );
       expect(stationData, findsNothing);
-      await tester.tap(find.byKey(const ValueKey(
-        'weather-map-quick-precipitationChinaLayer',
-      )));
+      await tester.tap(
+        find.byKey(const ValueKey('weather-map-quick-precipitationChinaLayer')),
+      );
       await tester.pumpAndSettle();
       expect(find.text('站点数据'), findsOneWidget);
       expect(map.mobileWeatherPrecipitationStations, isFalse);
@@ -378,8 +489,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(map.mobileWeatherPrecipitationStations, isTrue);
       expect(
-        (await SharedPreferences.getInstance())
-            .getBool(mobileWeatherPrecipitationStationsKey),
+        (await SharedPreferences.getInstance()).getBool(
+          mobileWeatherPrecipitationStationsKey,
+        ),
         isTrue,
       );
       expect(map.mobileWeatherLayerEnabled('weatherStationLayer'), isFalse);

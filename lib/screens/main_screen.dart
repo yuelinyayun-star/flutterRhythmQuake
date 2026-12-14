@@ -40,6 +40,7 @@ import '../widgets/ui/ui_scale.dart';
 import '../widgets/ui/mobile_sections.dart';
 import '../widgets/ui/mobile_weather_home.dart';
 import '../widgets/ui/desktop_weather_home.dart';
+import '../widgets/ui/weather_home_bento.dart';
 import '../widgets/ui/weather_status_entry.dart';
 import '../widgets/ui/mobile_weather_map.dart';
 import '../services/weather_playback_controller.dart';
@@ -376,6 +377,16 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
               );
           return WeatherStatusEntry(
             state: china ? state : const ChinaWeatherHourlyState(),
+            alerts: [
+              if (china)
+                for (final alarm in _cmaWeatherState.observation?.alarms ??
+                    const <CmaWeatherAlarm>[])
+                  (text: alarm.displayText, color: _cmaAlarmColor(alarm)),
+              if (japan)
+                for (final alarm in _jmaWeatherState.observation?.alarms ??
+                    const <JmaWeatherAlarm>[])
+                  (text: alarm.displayText, color: _jmaAlarmColor(alarm)),
+            ],
             stationTemperature: china
                 ? _cmaWeatherState.observation?.temperature
                 : japan
@@ -767,9 +778,8 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
           onBack: () => setState(() => _mobileWeatherMapOpen = false),
           onLocate: () {
             if (!context.read<MapStateProvider>().moveWeatherToLocationView()) {
-              ScaffoldMessenger.of(
-                context,
-              ).showSnackBar(const SnackBar(content: Text('等待定位信息')));
+              ScaffoldMessenger.of(context)
+                  .showSnackBar(const SnackBar(content: Text('等待定位信息')));
             }
           },
           frameTimes: _weatherMapFrameTimes,
@@ -780,8 +790,15 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
               : _buildWeatherStatus(context, '当地气象暂未覆盖'),
         );
         if (desktop && _mobileWeatherMapOpen) return map;
+        final minuteRain = china && state.minuteRain != null
+            ? WeatherMinuteRainData(
+                headline: state.minuteRain!.headline,
+                points: state.minuteRain!.points,
+              )
+            : null;
         if (desktop)
           return DesktopWeatherHome(
+            minuteRain: minuteRain,
             state: china ? state : const ChinaWeatherHourlyState(),
             onBack: () => _setDesktopWeather(false),
             onMap: () => setState(() => _mobileWeatherMapOpen = true),
@@ -789,9 +806,8 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
               if (!context
                   .read<MapStateProvider>()
                   .moveWeatherToLocationView()) {
-                ScaffoldMessenger.of(
-                  context,
-                ).showSnackBar(const SnackBar(content: Text('等待定位信息')));
+                ScaffoldMessenger.of(context)
+                    .showSnackBar(const SnackBar(content: Text('等待定位信息')));
               }
             },
             onLayers: () => showDialog<void>(
@@ -820,9 +836,9 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
                 : '',
             feelsLike: china ? _cmaWeatherState.observation?.feelsLike : null,
             station: china
-                ? _buildCmaWeatherPanel(context)
+                ? _buildCmaWeatherPanel(context, homeDesktop: desktop)
                 : japan
-                ? _buildJmaWeatherPanel(context)
+                ? _buildJmaWeatherPanel(context, homeDesktop: desktop)
                 : _buildWeatherStatus(
                     context,
                     position == null ? '等待定位信息' : '当地气象暂未覆盖',
@@ -847,6 +863,8 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
             sourceText: china ? '数据来源：中国天气网、中国气象局' : null,
           );
         return MobileWeatherHome(
+          minuteRain: minuteRain,
+          sectionTopInset: MobileSectionHost.contentTopInset,
           state: china ? state : const ChinaWeatherHourlyState(),
           mapVisible: _mobileWeatherMapOpen,
           mapOverlay: map,
@@ -878,14 +896,13 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
           ),
           onLocate: () {
             if (!context.read<MapStateProvider>().moveWeatherToLocationView()) {
-              ScaffoldMessenger.of(
-                context,
-              ).showSnackBar(const SnackBar(content: Text('等待定位信息')));
+              ScaffoldMessenger.of(context)
+                  .showSnackBar(const SnackBar(content: Text('等待定位信息')));
             }
           },
           sourceText: china ? '数据来源：中国天气网、中国气象局' : null,
           advice: china
-              ? MobileWeatherAdvice(state: state)
+              ? MobileWeatherAdvice(state: state, compact: true)
               : const SizedBox.shrink(),
           details: china
               ? MobileWeatherHomeDetails(
@@ -901,9 +918,9 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
               ? '日本气象厅预报见下方气象站信息'
               : '当地天气预报暂未覆盖',
           station: china
-              ? _buildCmaWeatherPanel(context)
+              ? _buildCmaWeatherPanel(context, homeDesktop: desktop)
               : japan
-              ? _buildJmaWeatherPanel(context)
+              ? _buildJmaWeatherPanel(context, homeDesktop: desktop)
               : _buildWeatherStatus(
                   context,
                   position == null ? '等待定位信息' : '当地气象暂未覆盖',
@@ -1593,7 +1610,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
     );
   }
 
-  Widget _buildCmaWeatherPanel(BuildContext context) {
+  Widget _buildCmaWeatherPanel(BuildContext context, {bool? homeDesktop}) {
     final observation = _cmaWeatherState.observation;
     if (observation == null) {
       final message = switch (_cmaWeatherState.status) {
@@ -1607,6 +1624,52 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
     }
 
     final stationText = _cmaWeatherStationText(observation);
+    final readings = <(String, String)>[
+      if (_cmaHasNumber(observation.temperature))
+        ('瞬时温度', _cmaWeatherNumber(observation.temperature, '℃')),
+      if (_cmaHasNumber(observation.feelsLike))
+        ('体感温度', _cmaWeatherNumber(observation.feelsLike, '℃')),
+      if (_cmaHasNumber(observation.pressure))
+        ('地面气压', _cmaWeatherNumber(observation.pressure, 'hPa')),
+      if (_cmaHasNumber(observation.humidity))
+        ('相对湿度', _cmaWeatherNumber(observation.humidity, '%', digits: 0)),
+      if (_cmaHasWindDirection(observation))
+        ('2分钟平均风向', _cmaWindDirectionText(observation)),
+      if (_cmaHasNumber(observation.windSpeed) ||
+          observation.windScale.trim().isNotEmpty)
+        ('2分钟平均风速', _cmaWindSpeedText(observation)),
+      if (_cmaHasNumber(observation.precipitation))
+        ('1小时降水', _cmaWeatherNumber(observation.precipitation, 'mm')),
+    ];
+    if (homeDesktop != null) {
+      String? valueFor(String label) {
+        for (final reading in readings) {
+          if (reading.$1 == label) return reading.$2;
+        }
+        return null;
+      }
+      final wind = [
+        valueFor('2分钟平均风向'),
+        valueFor('2分钟平均风速'),
+      ].whereType<String>().join(' ');
+      final rows = <(String, String?)>[
+        (homeDesktop ? '瞬时温度' : '实况温', valueFor('瞬时温度')),
+        if (homeDesktop) ('体感温度', valueFor('体感温度')),
+        (homeDesktop ? '相对湿度' : '湿度', valueFor('相对湿度')),
+        if (homeDesktop) ('地面气压', valueFor('地面气压')),
+        if (homeDesktop && wind.isNotEmpty) ('2分钟风', wind),
+        (homeDesktop ? '1小时降水' : '降水', valueFor('1小时降水')),
+      ];
+      return WeatherNearbyStation(
+        stationText: stationText,
+        stationId: observation.station.id,
+        timeText: observation.observedAt == null
+            ? ''
+            : _cmaWeatherTime(observation.observedAt),
+        readings: [for (final (label, value) in rows) if (value != null) (label, value)],
+        desktop: homeDesktop,
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
@@ -1633,56 +1696,15 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
             height: 1.2,
           ),
         ),
-        if (_cmaHasNumber(observation.temperature))
-          _buildCmaWeatherRow(
-            context,
-            '瞬时温度',
-            _cmaWeatherNumber(observation.temperature, '℃'),
-          ),
-        if (_cmaHasNumber(observation.feelsLike))
-          _buildCmaWeatherRow(
-            context,
-            '体感温度',
-            _cmaWeatherNumber(observation.feelsLike, '℃'),
-          ),
-        if (_cmaHasNumber(observation.pressure))
-          _buildCmaWeatherRow(
-            context,
-            '地面气压',
-            _cmaWeatherNumber(observation.pressure, 'hPa'),
-          ),
-        if (_cmaHasNumber(observation.humidity))
-          _buildCmaWeatherRow(
-            context,
-            '相对湿度',
-            _cmaWeatherNumber(observation.humidity, '%', digits: 0),
-          ),
-        if (_cmaHasWindDirection(observation))
-          _buildCmaWeatherRow(
-            context,
-            '2分钟平均风向',
-            _cmaWindDirectionText(observation),
-          ),
-        if (_cmaHasNumber(observation.windSpeed) ||
-            observation.windScale.trim().isNotEmpty)
-          _buildCmaWeatherRow(
-            context,
-            '2分钟平均风速',
-            _cmaWindSpeedText(observation),
-          ),
-        if (_cmaHasNumber(observation.precipitation))
-          _buildCmaWeatherRow(
-            context,
-            '1小时降水',
-            _cmaWeatherNumber(observation.precipitation, 'mm'),
-          ),
+        for (final (label, value) in readings)
+          _buildCmaWeatherRow(context, label, value),
         for (final alarm in observation.alarms)
           _buildCmaAlarmRow(context, alarm.displayText, _cmaAlarmColor(alarm)),
       ],
     );
   }
 
-  Widget _buildJmaWeatherPanel(BuildContext context) {
+  Widget _buildJmaWeatherPanel(BuildContext context, {bool? homeDesktop}) {
     final observation = _jmaWeatherState.observation;
     if (observation == null) {
       final message = switch (_jmaWeatherState.status) {
@@ -1695,6 +1717,39 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
       return _buildWeatherStatus(context, message);
     }
 
+    final readings = <(String, String)>[
+      if (_cmaHasNumber(observation.temperature))
+        ('瞬时温度', _cmaWeatherNumber(observation.temperature, '℃')),
+      if (_cmaHasNumber(observation.pressure))
+        ('地面气压', _cmaWeatherNumber(observation.pressure, 'hPa')),
+      if (_cmaHasNumber(observation.humidity))
+        ('相对湿度', _cmaWeatherNumber(observation.humidity, '%', digits: 0)),
+      if (observation.windDirection.trim().isNotEmpty ||
+          _cmaHasNumber(observation.windDirectionDegree))
+        ('风向', _jmaWindDirectionText(observation)),
+      if (_cmaHasNumber(observation.windSpeed))
+        ('风速', _cmaWeatherNumber(observation.windSpeed, 'm/s')),
+      if (_cmaHasNumber(observation.precipitation))
+        ('1小时降水', _cmaWeatherNumber(observation.precipitation, 'mm')),
+      if (_cmaHasNumber(observation.precipitation10m) &&
+          observation.precipitation10m! > 0)
+        ('10分钟降水', _cmaWeatherNumber(observation.precipitation10m, 'mm')),
+      if (_cmaHasNumber(observation.visibility))
+        ('能见度', _cmaWeatherNumber(observation.visibility, 'km')),
+      if (observation.forecastSummary.trim().isNotEmpty)
+        ('预报', observation.forecastSummary),
+    ];
+    if (homeDesktop != null) {
+      return WeatherNearbyStation(
+        stationText: observation.station.name,
+        stationId: observation.station.id,
+        timeText: observation.observedAt == null
+            ? ''
+            : '${_cmaWeatherTime(observation.observedAt)} JST',
+        readings: readings,
+        desktop: homeDesktop,
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
@@ -1721,58 +1776,8 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
             height: 1.2,
           ),
         ),
-        if (_cmaHasNumber(observation.temperature))
-          _buildCmaWeatherRow(
-            context,
-            '瞬时温度',
-            _cmaWeatherNumber(observation.temperature, '℃'),
-          ),
-        if (_cmaHasNumber(observation.pressure))
-          _buildCmaWeatherRow(
-            context,
-            '地面气压',
-            _cmaWeatherNumber(observation.pressure, 'hPa'),
-          ),
-        if (_cmaHasNumber(observation.humidity))
-          _buildCmaWeatherRow(
-            context,
-            '相对湿度',
-            _cmaWeatherNumber(observation.humidity, '%', digits: 0),
-          ),
-        if (observation.windDirection.trim().isNotEmpty ||
-            _cmaHasNumber(observation.windDirectionDegree))
-          _buildCmaWeatherRow(
-            context,
-            '风向',
-            _jmaWindDirectionText(observation),
-          ),
-        if (_cmaHasNumber(observation.windSpeed))
-          _buildCmaWeatherRow(
-            context,
-            '风速',
-            _cmaWeatherNumber(observation.windSpeed, 'm/s'),
-          ),
-        if (_cmaHasNumber(observation.precipitation))
-          _buildCmaWeatherRow(
-            context,
-            '1小时降水',
-            _cmaWeatherNumber(observation.precipitation, 'mm'),
-          ),
-        if (_cmaHasNumber(observation.precipitation10m) &&
-            observation.precipitation10m! > 0)
-          _buildCmaWeatherRow(
-            context,
-            '10分钟降水',
-            _cmaWeatherNumber(observation.precipitation10m, 'mm'),
-          ),
-        if (_cmaHasNumber(observation.visibility))
-          _buildCmaWeatherRow(
-            context,
-            '能见度',
-            _cmaWeatherNumber(observation.visibility, 'km'),
-          ),
-        if (observation.forecastSummary.trim().isNotEmpty)
-          _buildCmaWeatherRow(context, '预报', observation.forecastSummary),
+        for (final (label, value) in readings)
+          _buildCmaWeatherRow(context, label, value),
         for (final alarm in observation.alarms)
           _buildCmaAlarmRow(context, alarm.displayText, _jmaAlarmColor(alarm)),
       ],

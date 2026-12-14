@@ -28,13 +28,6 @@ enum ResidentDotSource {
     'RQ/niedDots.resident',
     'RQ/niedDots.delta',
     'RQ/niedDots.fallback',
-  ),
-  cwa(
-    'cwa',
-    'cwaDots',
-    'RQ/cwaDots.resident',
-    'RQ/cwaDots.delta',
-    'RQ/cwaDots.fallback',
   );
 
   const ResidentDotSource(
@@ -179,14 +172,12 @@ class ResidentStationDotLayer extends StatefulWidget {
     required this.source,
     required this.snapshot,
     required this.fallback,
-    this.preserveLegacyZoomAlpha = false,
     super.key,
   });
 
   final ResidentDotSource source;
   final ResidentStationDotSnapshot snapshot;
   final Widget fallback;
-  final bool preserveLegacyZoomAlpha;
 
   @override
   State<ResidentStationDotLayer> createState() =>
@@ -251,10 +242,6 @@ class _ResidentStationDotLayerState extends State<ResidentStationDotLayer> {
     final resident = _resident;
     if (identical(resident, desired)) return;
     if (resident != null && resident.sameTopology(desired)) {
-      if (widget.preserveLegacyZoomAlpha &&
-          desired.legacyZoomSizedPaintEquivalent(resident)) {
-        return;
-      }
       if (MapDragTrace.measure(
         widget.source.deltaTrace,
         () => controller.setGroupFeatureStates(_group, desired.diff(resident)),

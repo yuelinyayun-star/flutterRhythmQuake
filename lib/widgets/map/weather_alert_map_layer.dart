@@ -199,10 +199,7 @@ class WeatherAlertMapLayerState extends State<WeatherAlertMapLayer> {
   Future<WeatherAlertMapItem?> pick(Offset point, MapCamera camera) async {
     final nativeOnly = VectorBasemapGpuOverlayScope.useNativeLayersOf(context);
     final active = _activeGpuController;
-    final useNativeBadges =
-        nativeOnly ||
-        (active != null && !active.isDisposed && _gpuBadgeCommitted);
-    if (!useNativeBadges) {
+    if (!nativeOnly) {
       return WeatherAlertMapLayer.hitTest(
         widget.alerts,
         camera,
@@ -632,13 +629,8 @@ class WeatherAlertMapLayerState extends State<WeatherAlertMapLayer> {
       return const SizedBox.shrink();
     }
     final selected = widget.selectedAlert;
-    final gpuActive =
-        _activeGpuController != null && !_activeGpuController!.isDisposed;
     final nativeOnly = VectorBasemapGpuOverlayScope.useNativeLayersOf(context);
-    final gpuPolys = nativeOnly || (gpuActive && _gpuPolyCommitted);
-    final gpuBadges = nativeOnly || (gpuActive && _gpuBadgeCommitted);
-
-    if (gpuPolys && gpuBadges && !_gpuBadgeCommitted && selected == null) {
+    if (nativeOnly && !_gpuBadgeCommitted && selected == null) {
       return const SizedBox.shrink();
     }
 
@@ -648,14 +640,14 @@ class WeatherAlertMapLayerState extends State<WeatherAlertMapLayer> {
     final polygonAlerts = alerts.every((a) => a.hasMapWarningLevel)
         ? alerts
         : alerts.where((a) => a.hasMapWarningLevel).toList();
-    final visibleAlerts = gpuBadges
+    final visibleAlerts = nativeOnly
         ? const <WeatherAlertMapItem>[]
         : alerts.where((a) => a.isIconVisibleAtZoom(zoom)).toList();
 
     return Stack(
       fit: StackFit.expand,
       children: [
-        if (!gpuPolys)
+        if (!nativeOnly)
           RepaintBoundary(
             child: CustomPaint(
               painter: _WeatherAlertPolygonPainter(
@@ -671,7 +663,7 @@ class WeatherAlertMapLayerState extends State<WeatherAlertMapLayer> {
             ),
           ),
 
-        if (!gpuBadges)
+        if (!nativeOnly)
           () {
             final zoomScale = WeatherAlertMapLayer.getBadgeZoomScale(zoom);
             return MarkerLayer(
@@ -703,7 +695,7 @@ class WeatherAlertMapLayerState extends State<WeatherAlertMapLayer> {
             );
           }(),
 
-        if (gpuBadges && _gpuBadgeCommitted)
+        if (nativeOnly && _gpuBadgeCommitted)
           MouseRegion(
             opaque: false,
             hitTestBehavior: HitTestBehavior.deferToChild,
@@ -1137,6 +1129,30 @@ class _WeatherAlertPolygonPainter extends CustomPainter {
         oldDelegate.alerts != alerts ||
         oldDelegate.pixelRatio != pixelRatio;
   }
+}
+
+/// Standalone version of the upper-left symbol in the map badge.
+class WeatherAlertSymbolPainter extends CustomPainter {
+  const WeatherAlertSymbolPainter(this.kind, this.color);
+
+  final WeatherAlertBadgeKind kind;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    _WeatherAlertSingleBadgePainter._drawHazardSymbol(
+      canvas,
+      Offset.zero & size,
+      kind,
+      color,
+      const Color(0xFFE2E4E8),
+      size.shortestSide / 16,
+    );
+  }
+
+  @override
+  bool shouldRepaint(WeatherAlertSymbolPainter oldDelegate) =>
+      kind != oldDelegate.kind || color != oldDelegate.color;
 }
 
 class _WeatherAlertSingleBadgePainter extends CustomPainter {

@@ -23,6 +23,97 @@ class ChinaWeatherHour {
   String get windDirectionCode => raw['jd']?.toString() ?? '';
 }
 
+class ChinaWeatherMinuteRain {
+  const ChinaWeatherMinuteRain({
+    required this.headline,
+    required this.points,
+    this.phenomenon = '',
+    this.updatedAt = '',
+  });
+
+  final String headline;
+  final List<({int minute, double intensity})> points;
+  final String phenomenon;
+  final String updatedAt;
+
+  bool get hasRain => points.any((p) => p.intensity > 0);
+}
+
+DateTime? _minuteRainTime(String value) {
+  final match = RegExp(
+    r'^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})(?::(\d{2}))?$',
+  ).firstMatch(value.trim());
+  if (match == null) return null;
+  final y = int.parse(match[1]!);
+  final mo = int.parse(match[2]!);
+  final d = int.parse(match[3]!);
+  final h = int.parse(match[4]!);
+  final mi = int.parse(match[5]!);
+  final s = match[6] == null ? 0 : int.parse(match[6]!);
+  final dt = DateTime.utc(y, mo, d, h, mi, s);
+  return dt.year == y &&
+          dt.month == mo &&
+          dt.day == d &&
+          dt.hour == h &&
+          dt.minute == mi &&
+          dt.second == s
+      ? dt
+      : null;
+}
+
+ChinaWeatherMinuteRain? parseChinaWeatherMinuteRain(Object source) {
+  final rawText = switch (source) {
+    String() => source,
+    List<int>() => utf8.decode(source, allowMalformed: true),
+    _ => throw ArgumentError.value(
+      source,
+      'source',
+      'Expected String or UTF-8 bytes',
+    ),
+  };
+  final decoded = jsonDecode(rawText);
+  if (decoded is! Map) {
+    throw const FormatException('Invalid minute rain payload');
+  }
+  final status = decoded['status'];
+  if (status != true && status?.toString().toLowerCase() != 'true') {
+    return null;
+  }
+  final headline = (decoded['msg']?.toString() ?? '').trim();
+  final rawValues = decoded['values'];
+  if (headline.isEmpty || rawValues is! List || rawValues.isEmpty) {
+    return null;
+  }
+  final rawTimes = decoded['times'];
+  final hasMatchingTimes =
+      rawTimes is List && rawTimes.length == rawValues.length;
+  final firstTime = hasMatchingTimes
+      ? _minuteRainTime(rawTimes.first?.toString() ?? '')
+      : null;
+  final points = <({int minute, double intensity})>[];
+  for (var i = 0; i < rawValues.length; i++) {
+    final item = rawValues[i];
+    final value = item is num
+        ? item.toDouble()
+        : double.tryParse(item?.toString() ?? '');
+    if (value == null || !value.isFinite) continue;
+    int minute = i * 5;
+    if (firstTime != null) {
+      final t = _minuteRainTime(rawTimes[i]?.toString() ?? '');
+      if (t != null) minute = t.difference(firstTime).inMinutes;
+    }
+    if (minute < 0 || minute > 120) continue;
+    points.add((minute: minute, intensity: value.clamp(0.0, 1.0)));
+  }
+  if (points.isEmpty) return null;
+  return ChinaWeatherMinuteRain(
+    headline: headline,
+    points: List.unmodifiable(points),
+    phenomenon: (decoded['ph']?.toString() ?? '').trim(),
+    updatedAt: (decoded['uptime']?.toString() ?? '').trim(),
+  );
+}
+
 class ChinaWeatherHourlyState {
   const ChinaWeatherHourlyState({
     this.areaId = '',
@@ -33,6 +124,7 @@ class ChinaWeatherHourlyState {
     this.current,
     this.currentLoading = false,
     this.outlook,
+    this.minuteRain,
   });
 
   final String areaId;
@@ -43,6 +135,7 @@ class ChinaWeatherHourlyState {
   final ChinaWeatherCurrent? current;
   final bool currentLoading;
   final ChinaWeatherOutlook? outlook;
+  final ChinaWeatherMinuteRain? minuteRain;
 }
 
 class ChinaWeatherCurrent {
@@ -300,6 +393,7 @@ class ChinaWeatherHourlyService {
       current: previous.current,
       currentLoading: true,
       outlook: previous.outlook,
+      minuteRain: previous.minuteRain,
     );
     bool current() => !_disposed && generation == _generation && _timer != null;
     try {
@@ -353,21 +447,24 @@ class ChinaWeatherHourlyService {
         hours: hours,
         currentLoading: true,
         outlook: outlook,
+        minuteRain: previous.minuteRain,
       );
       // The same official page loads dataSK separately from its hourly forecast.
       // A failed observation must not discard the successfully loaded forecast.
+      ChinaWeatherCurrent? observation;
       try {
         final currentText = await _get(
           Uri.https('d1.weather.com.cn', '/sk_2d/$areaId.html'),
         );
         if (!current()) return;
-        final observation = parseChinaWeatherCurrent(currentText, areaId);
+        observation = parseChinaWeatherCurrent(currentText, areaId);
         state.value = ChinaWeatherHourlyState(
           areaId: areaId,
           areaName: areaName,
           hours: hours,
           current: observation,
           outlook: outlook,
+          minuteRain: previous.minuteRain,
         );
       } catch (error) {
         if (!current()) return;
@@ -377,7 +474,31 @@ class ChinaWeatherHourlyService {
           areaName: areaName,
           hours: hours,
           outlook: outlook,
+          minuteRain: previous.minuteRain,
         );
+      }
+      // Official China Weather 2-hour minute-level precipitation nowcast.
+      // Failures are non-fatal and must never discard hourly or current data.
+      try {
+        final rainBytes = await _get(
+          Uri.https('d3.weather.com.cn', '/webgis_rain_new/webgis/minute', {
+            'lat': location.$1.toStringAsFixed(4),
+            'lon': location.$2.toStringAsFixed(4),
+          }),
+        );
+        if (!current()) return;
+        final minuteRain = parseChinaWeatherMinuteRain(rainBytes);
+        state.value = ChinaWeatherHourlyState(
+          areaId: areaId,
+          areaName: areaName,
+          hours: hours,
+          current: observation,
+          outlook: outlook,
+          minuteRain: minuteRain,
+        );
+      } catch (error) {
+        if (!current()) return;
+        debugPrint('[ChinaWeatherMinuteRain] $error');
       }
     } catch (error) {
       if (!current()) return;
@@ -388,6 +509,7 @@ class ChinaWeatherHourlyService {
         hours: previous.hours,
         failed: true,
         outlook: previous.outlook,
+        minuteRain: previous.minuteRain,
       );
     } finally {
       if (_activeRequest == generation) _activeRequest = null;

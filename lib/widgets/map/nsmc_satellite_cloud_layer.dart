@@ -43,8 +43,6 @@ class _NsmcLayerState extends State<NsmcSatelliteCloudLayer> {
   http.Client? _gpuTileClient;
   VectorBasemapGpuOverlayController? _activeGpuController;
   Uint8List? _gpuUploadedImageBytes;
-  bool _gpuImageCommitted = false;
-  int _gpuImageSyncGen = 0;
 
   NsmcCloudTileProvider? _provider;
   NsmcTileProviderLease? _lease;
@@ -92,7 +90,6 @@ class _NsmcLayerState extends State<NsmcSatelliteCloudLayer> {
 
   @override
   void dispose() {
-    _gpuImageSyncGen++;
     final controller = _activeGpuController;
     _activeGpuController = null;
     if (controller != null && !controller.isDisposed) {
@@ -121,8 +118,6 @@ class _NsmcLayerState extends State<NsmcSatelliteCloudLayer> {
       final previous = _activeGpuController;
       _activeGpuController = controller;
       _gpuUploadedImageBytes = null;
-      _gpuImageSyncGen++;
-      _gpuImageCommitted = false;
       if (previous != null && !previous.isDisposed) {
         unawaited(previous.removeGroup(_gpuImageGroupId));
       }
@@ -133,7 +128,6 @@ class _NsmcLayerState extends State<NsmcSatelliteCloudLayer> {
 
     final bytes = data.imageBytes;
     _gpuUploadedImageBytes = bytes;
-    final generation = ++_gpuImageSyncGen;
     const lat = NsmcSatelliteCloudService.mercatorLatitude;
     const quad = ml.LngLatQuad(
       topLeft: ml.Geographic(lon: -180, lat: lat),
@@ -142,24 +136,13 @@ class _NsmcLayerState extends State<NsmcSatelliteCloudLayer> {
       bottomLeft: ml.Geographic(lon: -180, lat: -lat),
     );
     unawaited(
-      controller
-          .upsertImageBytesGroup(
-            groupId: _gpuImageGroupId,
-            slot: VectorBasemapGpuLayerSlot.weatherRaster,
-            bytes: bytes,
-            coordinates: quad,
-            opacity: 0.72,
-          )
-          .then((ok) {
-            if (!mounted ||
-                generation != _gpuImageSyncGen ||
-                !identical(controller, _activeGpuController)) {
-              return;
-            }
-            if (ok != _gpuImageCommitted) {
-              setState(() => _gpuImageCommitted = ok);
-            }
-          }),
+      controller.upsertProjectedImageFrame(
+        groupId: _gpuImageGroupId,
+        slot: VectorBasemapGpuLayerSlot.weatherRaster,
+        bytes: bytes,
+        coordinates: quad,
+        opacity: 0.72,
+      ),
     );
   }
 
@@ -266,11 +249,8 @@ class _NsmcLayerState extends State<NsmcSatelliteCloudLayer> {
       );
     }
 
-    if ((VectorBasemapGpuOverlayScope.useNativeLayersOf(context) &&
-            data.imageBytes.isNotEmpty) ||
-        (_gpuImageCommitted &&
-            _activeGpuController != null &&
-            !_activeGpuController!.isDisposed)) {
+    if (data.imageBytes.isEmpty ||
+        VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) {
       return const SizedBox.shrink();
     }
 

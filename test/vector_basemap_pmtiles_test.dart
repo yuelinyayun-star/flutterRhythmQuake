@@ -16,8 +16,6 @@ import 'package:latlong2/latlong.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  tearDown(VectorBasemapLayer.resetGpuFallbackForTest);
-
   test('bundled basemap.pmtiles matches verified size, magic, and SHA256', () {
     final file = File(kVectorBasemapPmTilesAsset);
     expect(file.existsSync(), isTrue);
@@ -68,7 +66,7 @@ void main() {
     expect(mapped.pitch, 0.0);
   });
 
-  testWidgets('no-GPU CPU compatibility mode works via preferCpuCanvas and fallback flag', (
+  testWidgets('no-GPU CPU compatibility mode works through explicit preference', (
     tester,
   ) async {
     final service = VectorBasemapService(
@@ -76,12 +74,9 @@ void main() {
     );
     await tester.runAsync(service.load);
 
-    VectorBasemapLayer.markGpuUnavailableForTest('simulated no Vulkan');
-    expect(VectorBasemapLayer.gpuFallbackActive, isTrue);
-    expect(VectorBasemapLayer.lastGpuFallbackReason, 'simulated no Vulkan');
     expect(
       VectorBasemapLayer.shouldUseCpuCanvas(
-        preferCpuCanvas: false,
+        preferCpuCanvas: true,
         hasInjectedService: false,
       ),
       isTrue,

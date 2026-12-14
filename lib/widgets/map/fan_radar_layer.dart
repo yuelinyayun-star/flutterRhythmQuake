@@ -66,8 +66,6 @@ class _FanRadarLayerState extends State<FanRadarLayer> {
   late final String _gpuGroupId = 'fan_radar_${++_nextGpuGroupSeq}';
   VectorBasemapGpuOverlayController? _activeGpuController;
   Uint8List? _gpuUploadedBytes;
-  bool _gpuCommitted = false;
-  int _gpuSyncGeneration = 0;
 
   @override
   void didChangeDependencies() {
@@ -95,7 +93,6 @@ class _FanRadarLayerState extends State<FanRadarLayer> {
 
   @override
   void dispose() {
-    _gpuSyncGeneration++;
     final controller = _activeGpuController;
     _activeGpuController = null;
     if (controller != null && !controller.isDisposed) {
@@ -121,8 +118,6 @@ class _FanRadarLayerState extends State<FanRadarLayer> {
       final previous = _activeGpuController;
       _activeGpuController = controller;
       _gpuUploadedBytes = null;
-      _gpuSyncGeneration++;
-      _gpuCommitted = false;
       if (previous != null && !previous.isDisposed) {
         unawaited(previous.removeGroup(_gpuGroupId));
       }
@@ -132,10 +127,8 @@ class _FanRadarLayerState extends State<FanRadarLayer> {
 
     final data = widget.frame;
     if (data == null || data.imageBytes.isEmpty) {
-      if (_gpuCommitted || _gpuUploadedBytes != null) {
+      if (_gpuUploadedBytes != null) {
         _gpuUploadedBytes = null;
-        _gpuCommitted = false;
-        _gpuSyncGeneration++;
         unawaited(controller.removeGroup(_gpuGroupId));
       }
       return;
@@ -145,7 +138,6 @@ class _FanRadarLayerState extends State<FanRadarLayer> {
 
     final bytes = data.imageBytes;
     _gpuUploadedBytes = bytes;
-    final generation = ++_gpuSyncGeneration;
     final sw = data.southWest;
     final ne = data.northEast;
     final quad = ml.LngLatQuad(
@@ -156,24 +148,14 @@ class _FanRadarLayerState extends State<FanRadarLayer> {
     );
 
     unawaited(
-      controller
-          .upsertImageBytesGroup(
-            groupId: _gpuGroupId,
-            slot: VectorBasemapGpuLayerSlot.weatherRaster,
-            bytes: bytes,
-            coordinates: quad,
-            opacity: 0.60,
-          )
-          .then((ok) {
-            if (!mounted ||
-                generation != _gpuSyncGeneration ||
-                !identical(controller, _activeGpuController)) {
-              return;
-            }
-            if (ok != _gpuCommitted) {
-              setState(() => _gpuCommitted = ok);
-            }
-          }),
+      controller.upsertProjectedImageFrame(
+        groupId: _gpuGroupId,
+        slot: VectorBasemapGpuLayerSlot.weatherRaster,
+        bytes: bytes,
+        coordinates: quad,
+        opacity: 0.60,
+        // Keep both CMA products on the basemap's fixed Mercator grid.
+      ),
     );
   }
 
@@ -181,10 +163,7 @@ class _FanRadarLayerState extends State<FanRadarLayer> {
   Widget build(BuildContext context) {
     final data = widget.frame;
     if (data == null) return const SizedBox.shrink();
-    if ((VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) ||
-        (_gpuCommitted &&
-            _activeGpuController != null &&
-            !_activeGpuController!.isDisposed)) {
+    if (VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) {
       return const SizedBox.shrink();
     }
     final bounds = LatLngBounds.fromPoints([data.southWest, data.northEast]);

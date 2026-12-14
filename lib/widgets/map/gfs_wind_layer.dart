@@ -7,11 +7,10 @@ import 'dart:typed_data';
 import 'dart:ui' show VertexMode, Vertices;
 
 import 'package:flutter/material.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter_map/flutter_map.dart';
 
 import '../../services/sources/gfs_wind_service.dart';
-import 'gfs_wind_web.dart' if (dart.library.ffi) 'gfs_wind_native.dart';
+import 'gfs_wind_web.dart' if (dart.library.ffi) 'gfs_wind_backend_native.dart';
 import 'vector_basemap_gpu_overlays.dart';
 
 class GfsWindLayer extends StatefulWidget {
@@ -82,7 +81,7 @@ class _GfsWindLayerState extends State<GfsWindLayer> {
           renderer.canSubmit &&
           camera != null &&
           grid != null) {
-        renderer.submit(_flow.nativeFrame(camera, grid));
+        submitWindDisplayFrame(renderer, _flow.nativeFrame(camera, grid), camera);
       }
     });
   }
@@ -145,7 +144,7 @@ class _GfsWindLayerState extends State<GfsWindLayer> {
   Widget build(BuildContext context) {
     final camera = MapCamera.of(context);
     _schedule(camera);
-    final nativeOnly = !kIsWeb && VectorBasemapGpuOverlayScope.useNativeLayersOf(context);
+    final nativeOnly = VectorBasemapGpuOverlayScope.useNativeLayersOf(context);
     final scope = VectorBasemapGpuOverlayScope.maybeOf(context);
     final controller = nativeOnly ? scope?.controller : null;
     final active = _native;

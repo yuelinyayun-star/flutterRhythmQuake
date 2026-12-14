@@ -422,6 +422,17 @@ jobs:
                   proxy_connect_timeout 10s;
                   proxy_read_timeout 15s;
               }
+              location = /api/china-weather-minute-rain/webgis_rain_new/webgis/minute {
+                  limit_except GET { deny all; }
+                  proxy_pass https://d3.weather.com.cn/webgis_rain_new/webgis/minute;
+                  proxy_ssl_server_name on;
+                  proxy_set_header Host d3.weather.com.cn;
+                  proxy_set_header Referer https://m.weather.com.cn/;
+                  proxy_set_header User-Agent 'Mozilla/5.0';
+                  proxy_set_header Origin "";
+                  proxy_connect_timeout 10s;
+                  proxy_read_timeout 15s;
+              }
               location ~ "^/api/china-weather-stations/([01][0-9]|2[0-3])/p_r\.json$" {
                   limit_except GET { deny all; }
                   set $args "callback=webgisDot";

@@ -52,6 +52,17 @@ class GpuBadgeMarker {
   final double iconScale;
 }
 
+String stationBadgeImageId(GpuBadgeMarker marker,double dpr) => '${marker.spriteKey}@${dpr.toStringAsFixed(1)}';
+({ui.Image image,double pixelRatio,bool sdf}) rasterizeStationBadge(GpuBadgeMarker marker,double dpr) {
+  final size=marker.logicalSize;
+  final recorder=ui.PictureRecorder();
+  final canvas=Canvas(recorder)..scale(dpr,dpr);
+  marker.paintSprite(canvas,size);
+  final picture=recorder.endRecording();
+  try { return (image:picture.toImageSync(math.max(1,(size.width*dpr).ceil()), math.max(1,(size.height*dpr).ceil())),pixelRatio:dpr,sdf:false); }
+  finally { picture.dispose(); }
+}
+
 /// Renders [markers] into a MapLibre GPU `SymbolStyleLayer` so icons stay
 /// frame-locked (`0 px` drift) with the GPU vector basemap during fast/large
 /// pans and zooms. Falls back to [fallbackBuilder] on CPU Canvas, online tiles,
@@ -282,22 +293,10 @@ class _GpuBadgeMarkerLayerState extends State<GpuBadgeMarkerLayer> {
       final lat = marker.coordinate.latitude;
       final lon = marker.coordinate.longitude;
       if (!lat.isFinite || !lon.isFinite) continue;
-      final imageId = '${marker.spriteKey}@${clampedDpr.toStringAsFixed(1)}';
+      final imageId = stationBadgeImageId(marker, clampedDpr);
       if (!controller.hasRegisteredImage(imageId) &&
           !imageBuilders.containsKey(imageId)) {
-        final size = marker.logicalSize;
-        final painter = marker.paintSprite;
-        imageBuilders[imageId] = () {
-          final pxW = math.max(1, (size.width * clampedDpr).ceil());
-          final pxH = math.max(1, (size.height * clampedDpr).ceil());
-          final recorder = ui.PictureRecorder();
-          final canvas = Canvas(recorder)..scale(clampedDpr, clampedDpr);
-          painter(canvas, size);
-          final picture = recorder.endRecording();
-          final image = picture.toImageSync(pxW, pxH);
-          picture.dispose();
-          return (image: image, pixelRatio: clampedDpr, sdf: false);
-        };
+        imageBuilders[imageId] = () => rasterizeStationBadge(marker, clampedDpr);
       }
       features.add({
         'type': 'Feature',

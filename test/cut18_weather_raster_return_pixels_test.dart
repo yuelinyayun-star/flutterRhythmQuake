@@ -35,7 +35,7 @@ void main(){
     var seq=0;final ticker=Timer.periodic(const Duration(milliseconds:20),(_){session.drainFrameResults();session.demandFrame(n.FrameDemand(flags:n.FrameDemandFlag.force,token:++seq));});addTearDown(ticker.cancel);
     Future<void> move(double lat,double lon)=>map.updateCamera(n.CameraUpdate(mode:n.CameraUpdateMode.jump,camera:n.CameraOptions(center:n.LatLng(latitude:lat,longitude:lon),zoom:7)));
     const q=ml.LngLatQuad(topLeft:ml.Geographic(lon:73,lat:55),topRight:ml.Geographic(lon:136,lat:55),bottomLeft:ml.Geographic(lon:73,lat:18),bottomRight:ml.Geographic(lon:136,lat:18));
-    Future<bool> put(Uint8List bytes)=>c.upsertImageBytesGroup(projectToTiles:true,groupId:'china',slot:VectorBasemapGpuLayerSlot.weatherRaster,bytes:bytes,coordinates:q,opacity:.60);
+    Future<bool> put(Uint8List bytes)=>c.upsertProjectedImageFrame(groupId:'china',slot:VectorBasemapGpuLayerSlot.weatherRaster,bytes:bytes,coordinates:q,opacity:.60);
     Future<String> read(String key)async{
       for(var i=0;i<400 && ((hits[key]??0)==0 || !map.getSnapshot().fullyLoaded);i++){await Future<void>.delayed(const Duration(milliseconds:20));}
       expect(hits[key],greaterThan(0));await Future<void>.delayed(const Duration(milliseconds:120));

@@ -132,6 +132,34 @@ const _upstreamRegionalNames = {
 String? chinaWeatherSignalName(String code) =>
     _national[code]?.chinese ?? _upstreamRegionalNames[code];
 
+/// Local observations provide a signal name rather than a map badge code.
+WeatherAlertBadgeKind? weatherAlertSymbolForLabel(String label) {
+  if (label.contains('雷雨大风') || label.contains('雷暴大风')) {
+    return WeatherAlertBadgeKind.thunderGust;
+  }
+  for (final spec in _national.values) {
+    if (label.contains(spec.chinese)) return spec.kind;
+  }
+  const aliases = {
+    '森林火险': WeatherAlertBadgeKind.forestFire,
+    '寒冷': WeatherAlertBadgeKind.cold,
+    '低温': WeatherAlertBadgeKind.cold,
+    '降温': WeatherAlertBadgeKind.cold,
+    '道路冰雪': WeatherAlertBadgeKind.roadIcing,
+    '大雨': WeatherAlertBadgeKind.rain,
+    '大雪': WeatherAlertBadgeKind.snow,
+    '雷': WeatherAlertBadgeKind.lightning,
+    '強風': WeatherAlertBadgeKind.gale,
+    '暴風': WeatherAlertBadgeKind.gale,
+    '濃霧': WeatherAlertBadgeKind.fog,
+    '霜': WeatherAlertBadgeKind.frost,
+  };
+  for (final entry in aliases.entries) {
+    if (label.startsWith(entry.key)) return entry.value;
+  }
+  return null;
+}
+
 String? chinaWeatherLevelName(String code) => switch (code) {
   '01' => '蓝色',
   '02' => '黄色',

@@ -5,9 +5,9 @@ import 'package:flutterrhythmquake/services/sources/cwa_station_service.dart';
 import 'package:flutterrhythmquake/widgets/map/cwa_station_layer.dart';
 import 'package:flutterrhythmquake/widgets/map/nied_resident_station_dots.dart';
 import 'package:flutterrhythmquake/widgets/map/station_dot_painter_layer.dart';
-import 'package:flutterrhythmquake/widgets/map/station_gpu_overlay_layers.dart';
+import 'package:flutterrhythmquake/widgets/map/cwa_station_native_layer.dart';
+import 'package:flutterrhythmquake/widgets/map/vector_basemap_gpu_overlays.dart';
 import 'package:latlong2/latlong.dart';
-
 
 CwaStation station(
   String id,
@@ -31,78 +31,76 @@ void main() {
       final idle = station('S-idle', 120.7, -1);
       final low = station('TREM-X', 120.8, 7, alert: true);
       final highNoAlert = station('TREM-Y', 120.9, 20);
-      final rows = [idle, low, highNoAlert];
-      Future<void> show({bool display0 = false}) => tester.pumpWidget(
-        MaterialApp(
-          home: FlutterMap(
-            mapController: controller,
-            options: const MapOptions(
-              initialCenter: LatLng(23.7, 121),
-              initialZoom: 5,
+      final rows = [
+        idle,
+        low,
+        highNoAlert,
+        for (var i = 0; i < 450; i++) station('T-$i', 120 + i * .002, -1),
+      ];
+      Future<void> show({bool display0 = false, bool native = true}) =>
+          tester.pumpWidget(
+            MaterialApp(
+              home: FlutterMap(
+                mapController: controller,
+                options: const MapOptions(
+                  initialCenter: LatLng(23.7, 121),
+                  initialZoom: 5,
+                ),
+                children: [
+                  VectorBasemapOverlayBackendScope(
+                    useNativeLayers: native,
+                    child: CwaStationLayer(
+                      stations: rows,
+                      displayShindo0: display0,
+                    ),
+                  ),
+                ],
+              ),
             ),
-            children: [
-              CwaStationLayer(stations: rows, displayShindo0: display0),
-            ],
-          ),
-        ),
-      );
-      ResidentStationDotLayer resident() =>
-          tester.widget(find.byType(ResidentStationDotLayer));
-      StationDotPainterLayer fallback() =>
-          tester.widget(find.byType(StationDotPainterLayer));
-      GpuBadgeMarkerLayer badges() =>
-          tester.widget(find.byType(GpuBadgeMarkerLayer));
+          );
+      CwaSymbolFrame current() => tester
+          .widget<CwaStationNativeLayer>(find.byType(CwaStationNativeLayer))
+          .frame;
       await show();
-      final before = resident().snapshot;
-      expect(before.valid, isTrue);
-      expect(
-        before.features.map((f) => f.coordinate),
-        rows.map((s) => s.coordinate),
-      );
-      expect(before.features.map((f) => f.dot), orderedEquals(fallback().dots));
-      expect(badges().markers, isEmpty);
-      expect(
-        before.features.map((f) => f.id).toSet(),
-        hasLength(3),
-      ); // all share raw numeric code
+      final before = current();
+      expect(before.rows, hasLength(453));
+      expect(before.rows.map((e) => e.key), rows.map((s) => s.id));
+      expect(before.dots.valid, isTrue);
+      expect(find.byType(StationDotPainterLayer), findsNothing);
       highNoAlert.preparedGridLevel = 16;
       await show();
-      final diff = resident().snapshot.diff(before).single;
-      expect(diff.id, before.features[2].id);
-      expect(diff.state.keys, ['c']);
+      final changed = current();
+      expect(changed.sameLayout(before), isTrue);
+      expect(changed.paintDelta(before, 3).single.state['rev'], 3);
+      expect(changed.paintDelta(before, 3).single.id, 2);
+      await show(display0: true);
+      final badge = current();
+      expect(badge.sameLayout(changed), isFalse);
+      expect(badge.rows[1].badge!.spriteKey, 'ka_shindo_v2_7');
+      final features = badge.geometry(5, 2)['features'] as List;
+      expect(features, hasLength(453));
       expect(
-        badges().markers,
-        isEmpty,
-        reason: 'level 16 without an alert remains a dot',
+        features[1]['properties'],
+        containsPair('img', 'ka_shindo_v2_7@2.0'),
       );
-
+      expect(features[1]['properties'], containsPair('fo', 0.0));
+      await show();
+      final back = current();
+      expect(back.rows[1].badge, isNull);
+      expect(back.rows[1].feature.dot, isNotNull);
+      expect(back.sameLayout(badge), isFalse);
       rows.setAll(0, [low, highNoAlert, idle]);
       await show();
-      expect(resident().snapshot.features.map((f) => f.id), [
-        before.features[1].id,
-        before.features[2].id,
-        before.features[0].id,
-      ]);
-      expect(
-        resident().snapshot.features.map((f) => f.dot),
-        orderedEquals(fallback().dots),
+      expect(current().sameLayout(back), isFalse);
+      final gpu = current().dots.features
+          .map((e) => e.dot?.color.toARGB32())
+          .toList();
+      await show(native: false);
+      expect(find.byType(CwaStationNativeLayer), findsNothing);
+      final cpu = tester.widget<StationDotPainterLayer>(
+        find.byType(StationDotPainterLayer),
       );
-      await show(display0: true);
-      expect(find.byType(ResidentStationDotLayer), findsNothing);
-      expect(badges().markers.single.coordinate, low.coordinate);
-      expect(badges().markers.single.spriteKey, 'ka_shindo_v2_7');
-      expect(fallback().dots.map((d) => d.coordinate), [
-        highNoAlert.coordinate,
-        idle.coordinate,
-      ]);
-      await show();
-      expect(
-        find.byType(ResidentStationDotLayer),
-        findsNothing,
-        reason: 'do not re-enter in this activation after badge',
-      );
-      expect(badges().markers, isEmpty);
-      expect(fallback().dots.length, 3);
+      expect(cpu.dots.map((d) => d.color.toARGB32()), gpu);
       await tester.pumpWidget(const SizedBox.shrink());
       controller.dispose();
     },

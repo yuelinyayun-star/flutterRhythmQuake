@@ -1,11 +1,15 @@
 import 'dart:math' as math;
 import 'dart:ui';
+
 import 'package:flutter/material.dart';
 
 enum MobileSection { seismic, weather, settings }
 
 /// Keeps the existing map and its subscriptions mounted across page switches.
 class MobileSectionHost extends StatefulWidget {
+  /// Space for the shared section switcher above pages that have their own header.
+  static const contentTopInset = 76.0;
+
   const MobileSectionHost({
     super.key,
     required this.seismic,

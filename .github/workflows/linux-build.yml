@@ -31,9 +31,9 @@ jobs:
             libsecret-1-dev libnotify-dev libayatana-appindicator3-dev \
             libunwind-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libsqlite3-dev openjdk-17-jdk shellcheck
-      - name: Install Flutter 3.41.1
+      - name: Install Flutter 3.47.7
         run: |
-          git clone --depth 1 --branch 3.41.1 \
+          git clone --depth 1 --branch 3.47.7 \
             https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
       - name: Resolve dependencies

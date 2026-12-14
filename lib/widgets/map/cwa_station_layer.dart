@@ -6,28 +6,12 @@ import 'package:latlong2/latlong.dart';
 import '../../services/sources/cwa_station_service.dart';
 import 'ka_shindo_marker_style.dart';
 import 'map_style_zoom.dart';
-import 'nied_resident_station_dots.dart';
+import 'cwa_station_native_layer.dart';
+import 'vector_basemap_gpu_overlays.dart';
 import 'station_dot_painter_layer.dart';
 import 'station_gpu_overlay_layers.dart';
 import '../../services/sources/native_station_display.dart';
 import '../../services/sources/palert_detection_grid.dart';
-
-bool get _cwaResidentDotsEnabled =>
-    !kIsWeb &&
-    defaultTargetPlatform == TargetPlatform.android;
-
-/// An opaque numeric feature ID derived from the source's real string ID, not
-/// the station code or its current array position. Duplicate/colliding IDs
-/// invalidate the resident snapshot and use the unchanged fallback.
-int _cwaResidentFeatureId(String stationId) {
-  var hash = 0x811c9dc5;
-  for (var i = 0; i < stationId.length; i++) {
-    final unit = stationId.codeUnitAt(i);
-    hash = ((hash ^ (unit & 0xff)) * 0x01000193) & 0xffffffff;
-    hash = ((hash ^ (unit >> 8)) * 0x01000193) & 0xffffffff;
-  }
-  return hash;
-}
 
 class CwaStationLayer extends StatefulWidget {
   final List<CwaStation>? stations;
@@ -63,7 +47,7 @@ class _CwaStationLayerState extends State<CwaStationLayer>
   List<Widget>? _symbolWidgets;
   double? _symbolZoom;
   bool? _symbolDisplay0;
-  bool _residentBlockedByBadges = false;
+  bool? _nativeMode;
 
   static const Color _idleColor = Color(0x804466AA);
 
@@ -79,10 +63,16 @@ class _CwaStationLayerState extends State<CwaStationLayer>
     if (data == null || data.isEmpty) {
       _symbolSnapshot.clear();
       _symbolWidgets = null;
-      _residentBlockedByBadges = false;
+
       return const SizedBox.shrink();
     }
 
+    final native = VectorBasemapGpuOverlayScope.useNativeLayersOf(context);
+    if (native != _nativeMode) {
+      _nativeMode = native;
+      _symbolSnapshot.clear();
+      _symbolWidgets = null;
+    }
     final zoom = mapStyleZoomOf(context);
 
     final prepared = widget.preparedGrids;
@@ -123,8 +113,7 @@ class _CwaStationLayerState extends State<CwaStationLayer>
   List<Widget> _stationSymbols(double zoom) {
     final data = widget.stations!;
     final snapshot = _symbolSnapshot;
-    final residentEnabled =
-        _cwaResidentDotsEnabled && !_residentBlockedByBadges;
+
     final reuseStyle =
         _symbolZoom == zoom && _symbolDisplay0 == widget.displayShindo0;
     final rebuild =
@@ -134,7 +123,6 @@ class _CwaStationLayerState extends State<CwaStationLayer>
     final idleBorderWidth = (0.35 + overview * 0.55).clamp(0.35, 0.9);
     List<StationDot>? dots = rebuild ? [] : null;
     List<Marker>? iconMarkers = rebuild ? [] : null;
-    List<GpuBadgeMarker>? gpuBadges = rebuild ? [] : null;
 
     for (var i = 0; i < data.length; i++) {
       final station = data[i];
@@ -149,10 +137,9 @@ class _CwaStationLayerState extends State<CwaStationLayer>
           cached.$1 == coordinate &&
           cached.$2 == level &&
           cached.$3 == hasAlert &&
-          (!residentEnabled || cached.$7 == station.id)) {
+          cached.$7 == station.id) {
         if (cached.$4 case final dot?) dots?.add(dot);
         if (cached.$5 case final marker?) iconMarkers?.add(marker);
-        if (cached.$6 case final badge?) gpuBadges?.add(badge);
         continue;
       }
       // Allocate output lists only at the first change. Earlier entries are
@@ -160,12 +147,10 @@ class _CwaStationLayerState extends State<CwaStationLayer>
       if (dots == null) {
         dots = [];
         iconMarkers = [];
-        gpuBadges = [];
         for (var j = 0; j < i; j++) {
           final earlier = snapshot[j];
           if (earlier.$4 case final dot?) dots.add(dot);
           if (earlier.$5 case final marker?) iconMarkers.add(marker);
-          if (earlier.$6 case final badge?) gpuBadges.add(badge);
         }
       }
       // Keep the pre-change KA colours and dot styling. Source triggering
@@ -188,34 +173,36 @@ class _CwaStationLayerState extends State<CwaStationLayer>
         final fg = KaShindoMarkerStyle.foregroundForLevel(level);
         final isHigh = level >= 17;
         final size = _getSize(level);
-        marker = Marker(
-          width: size,
-          height: size,
-          point: coordinate,
-          child: _CwaIntensityMarker(
-            color: markerColor,
-            label: label,
-            level: level,
-          ),
-        );
-        badge = GpuBadgeMarker(
-          coordinate: coordinate,
-          spriteKey: 'ka_shindo_v2_$level',
-          logicalSize: const Size.square(kStationBadgeMaxLogicalSize),
-          sortKey: level.toDouble(),
-          paintSprite: (canvas, s) => paintCircularStationBadge(
-            canvas,
-            s,
-            fillColor: markerColor,
-            borderColor: isHigh
-                ? Colors.white
-                : Colors.white.withValues(alpha: 0.5),
-            borderWidth: (isHigh ? 2.0 : 1.0) * kStationBadgeSpriteScale,
-            label: label,
-            textColor: fg,
-            fontSize: (level >= 16 ? 8 : 7) * kStationBadgeSpriteScale,
-          ),
-        );
+        if (_nativeMode != true)
+          marker = Marker(
+            width: size,
+            height: size,
+            point: coordinate,
+            child: _CwaIntensityMarker(
+              color: markerColor,
+              label: label,
+              level: level,
+            ),
+          );
+        if (_nativeMode == true)
+          badge = GpuBadgeMarker(
+            coordinate: coordinate,
+            spriteKey: 'ka_shindo_v2_$level',
+            logicalSize: const Size.square(kStationBadgeMaxLogicalSize),
+            sortKey: level.toDouble(),
+            paintSprite: (canvas, s) => paintCircularStationBadge(
+              canvas,
+              s,
+              fillColor: markerColor,
+              borderColor: isHigh
+                  ? Colors.white
+                  : Colors.white.withValues(alpha: 0.5),
+              borderWidth: (isHigh ? 2.0 : 1.0) * kStationBadgeSpriteScale,
+              label: label,
+              textColor: fg,
+              fontSize: (level >= 16 ? 8 : 7) * kStationBadgeSpriteScale,
+            ),
+          );
       } else if (level >= 0) {
         final dotColor = KaShindoMarkerStyle.colorForLevel(level);
         dot = StationDot(
@@ -252,7 +239,6 @@ class _CwaStationLayerState extends State<CwaStationLayer>
       }
       if (dot != null) dots.add(dot);
       if (marker != null) iconMarkers!.add(marker);
-      if (badge != null) gpuBadges!.add(badge);
     }
 
     if (dots == null) return _symbolWidgets!;
@@ -261,45 +247,34 @@ class _CwaStationLayerState extends State<CwaStationLayer>
     }
     _symbolZoom = zoom;
     _symbolDisplay0 = widget.displayShindo0;
-    final legacyDots = StationDotPainterLayer(
-      traceLabel: 'cwaDots',
-      dots: dots,
-      sizeWithCameraZoom: true,
-    );
-    final badges = gpuBadges!;
-    // The badge atlas is assembled asynchronously. Do not mix resident
-    // feature-state removal with a newly eligible badge's separate upload,
-    // or switch back and forth as stations cross their alert threshold.
-    if (residentEnabled && badges.isNotEmpty) _residentBlockedByBadges = true;
-    final useResident =
-        residentEnabled &&
-        !_residentBlockedByBadges &&
-        data.every((s) => s.id.isNotEmpty);
-    return _symbolWidgets = [
-      if (useResident)
-        ResidentStationDotLayer(
-          source: ResidentDotSource.cwa,
-          preserveLegacyZoomAlpha: true,
-          snapshot: ResidentStationDotSnapshot([
-            for (var i = 0; i < data.length; i++)
+    if (_nativeMode == true) {
+      // Row IDs are source-local and collision-free, including missing station
+      // IDs; sameLayout compares original station keys and coordinates before
+      // a feature-state delta can reuse an old row.
+      return _symbolWidgets = [
+        CwaStationNativeLayer(
+          frame: CwaSymbolFrame([
+            for (var i = 0; i < snapshot.length; i++)
               (
-                id: _cwaResidentFeatureId(data[i].id),
-                coordinate: snapshot[i].$1,
-                dot: snapshot[i].$4,
+                key: snapshot[i].$7,
+                feature: (
+                  id: i,
+                  coordinate: snapshot[i].$1,
+                  dot: snapshot[i].$4,
+                ),
+                badge: snapshot[i].$6,
               ),
           ]),
-          fallback: legacyDots,
-        )
-      else
-        legacyDots,
-      GpuBadgeMarkerLayer(
-        traceLabel: 'cwaBadges',
-        markers: badges,
-        iconSizeExpression: kStationBadgeZoomSizeExpression,
-        fallbackBuilder: (_) => iconMarkers!.isEmpty
-            ? const SizedBox.shrink()
-            : MarkerLayer(markers: iconMarkers),
+        ),
+      ];
+    }
+    return _symbolWidgets = [
+      StationDotPainterLayer(
+        traceLabel: 'cwaDots',
+        dots: dots,
+        sizeWithCameraZoom: true,
       ),
+      if (iconMarkers!.isNotEmpty) MarkerLayer(markers: iconMarkers),
     ];
   }
 

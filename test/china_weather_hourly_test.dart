@@ -102,6 +102,10 @@ void main() {
   test(
     'resolves forecast area separately and caches repeated location requests',
     () async {
+      const minuteRainJson =
+          '{"msg":"雨渐小，50分钟转为小雨，直到100分钟后雨停",'
+          '"times":["2026-12-12 18:50:00","2026-12-12 18:55:00","2026-12-12 19:00:00"],'
+          '"values":[0.31,0.38,0.0],"ph":"rain","uptime":"2026-12-12 18:35:00","status":"true"}';
       final requests = <http.Request>[];
       final service = ChinaWeatherHourlyService(
         now: () => now,
@@ -110,6 +114,8 @@ void main() {
           return reply(
             request.url.host == 'd4.weather.com.cn'
                 ? location
+                : request.url.host == 'd3.weather.com.cn'
+                ? minuteRainJson
                 : request.url.path.startsWith('/sk_2d/')
                 ? currentSource
                 : source,
@@ -122,20 +128,27 @@ void main() {
       expect(service.state.value.areaName, '北京');
       expect(service.state.value.hours, hasLength(48));
       expect(requests[1].url.path, '/wap_40d/101010100.html');
-      expect(requests.last.url.path, '/sk_2d/101010100.html');
+      expect(requests[2].url.path, '/sk_2d/101010100.html');
+      expect(requests[3].url.path, '/webgis_rain_new/webgis/minute');
       expect(
         service.state.value.current?.raw,
         chinaWeatherJsonVariable(currentSource, 'dataSK'),
       );
       expect(
+        service.state.value.minuteRain?.headline,
+        '雨渐小，50分钟转为小雨，直到100分钟后雨停',
+      );
+      expect(service.state.value.minuteRain?.hasRain, isTrue);
+      expect(service.state.value.minuteRain?.points, hasLength(3));
+      expect(
         jsonDecode(requests.first.url.queryParameters['params']!)['lat'],
         39.9,
       );
       await service.startForLocation(39.9, 116.4);
-      expect(requests.length, 3);
+      expect(requests.length, 4);
       service.pause();
       await service.refresh();
-      expect(requests.length, 3);
+      expect(requests.length, 4);
     },
   );
 

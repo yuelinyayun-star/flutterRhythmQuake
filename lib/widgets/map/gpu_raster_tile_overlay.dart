@@ -51,7 +51,7 @@ class _GpuRasterTileOverlayState extends State<GpuRasterTileOverlay> {
   late final String _handlerKey = '${widget.groupId}_${++_nextHandlerSeq}';
   VectorBasemapGpuOverlayController? _activeGpuController;
   String? _uploadedSignature;
-  bool _gpuCommitted = false;
+  bool _reportedMissingTransport = false;
 
   int _syncGeneration = 0;
 
@@ -93,7 +93,7 @@ class _GpuRasterTileOverlayState extends State<GpuRasterTileOverlay> {
       _activeGpuController = controller;
       _uploadedSignature = null;
       _syncGeneration++;
-      _gpuCommitted = false;
+      _reportedMissingTransport = false;
 
       if (previous != null && !previous.isDisposed) {
         unawaited(previous.removeGroup(widget.groupId));
@@ -111,13 +111,24 @@ class _GpuRasterTileOverlayState extends State<GpuRasterTileOverlay> {
         !useWebProtocol &&
         (widget.directUrlTemplate == null ||
             widget.directUrlTemplate!.isEmpty)) {
-      if (_gpuCommitted) {
-        _gpuCommitted = false;
+      if (!_reportedMissingTransport) {
+        _reportedMissingTransport = true;
+        _syncGeneration++;
+        _uploadedSignature = null;
         unawaited(controller.removeGroup(widget.groupId));
+        FlutterError.reportError(
+          FlutterErrorDetails(
+            exception: StateError(
+              'No native tile transport for ${widget.groupId}',
+            ),
+            library: 'RhythmQuake map',
+          ),
+        );
       }
       return;
     }
 
+    _reportedMissingTransport = false;
     if (_uploadedSignature == widget.sourceSignature) return;
     _uploadedSignature = widget.sourceSignature;
     final generation = ++_syncGeneration;
@@ -173,7 +184,7 @@ class _GpuRasterTileOverlayState extends State<GpuRasterTileOverlay> {
         retire();
         return;
       }
-      final ok = await controller.upsertRasterTilesGroup(
+      await controller.upsertRasterTilesGroup(
         groupId: widget.groupId,
         slot: widget.slot,
         tiles: [tileUrl],
@@ -189,30 +200,15 @@ class _GpuRasterTileOverlayState extends State<GpuRasterTileOverlay> {
             : (useLocalBridge ? () => delivered : null),
         waitForMapIdle: useWebProtocol,
       );
-      if (!mounted ||
-          generation != _syncGeneration ||
-          !identical(controller, _activeGpuController)) {
-        return;
-      }
-      if (ok != _gpuCommitted) {
-        setState(() => _gpuCommitted = ok);
-      }
     }());
   }
 
   @override
   Widget build(BuildContext context) {
-    if (((VectorBasemapRasterBackendScope.usesNative(context) ||
-              VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) &&
-            ((VectorBasemapLocalTileBridge.supported &&
-                    widget.localTileHandler != null) ||
-                (kIsWeb &&
-                    widget.useWebTileProtocol &&
-                    widget.localTileHandler != null) ||
-                (widget.directUrlTemplate?.isNotEmpty ?? false))) ||
-        (_gpuCommitted &&
-            _activeGpuController != null &&
-            !_activeGpuController!.isDisposed)) {
+    // The map owns the rendering backend. A pending style or unavailable
+    // transport cannot transfer a single layer to Flutter.
+    if (VectorBasemapRasterBackendScope.usesNative(context) ||
+        VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) {
       return const SizedBox.shrink();
     }
     return widget.fallbackBuilder(context);

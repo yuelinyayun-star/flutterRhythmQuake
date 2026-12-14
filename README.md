@@ -8,7 +8,7 @@
 
 <p>
   <a href="#下载与支持平台"><img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Android%20%7C%20Linux%20%7C%20Web%20%7C%20macOS%20%7C%20iOS-blue" alt="Platform" height="20" /></a>
-  <a href="https://flutter.dev"><img src="https://img.shields.io/badge/Flutter-3.41.x-02569B?logo=flutter" alt="Flutter" height="20" /></a>
+  <a href="docs/edition_builds.md"><img src="https://img.shields.io/badge/Flutter-3.47.7-02569B?logo=flutter" alt="Flutter" height="20" /></a>
   <a href="https://dart.dev"><img src="https://img.shields.io/badge/Dart-3.11.x-0175C2?logo=dart" alt="Dart" height="20" /></a>
   <a href="native/station_core"><img src="https://img.shields.io/badge/Native%20Core-Rust-DEA584?logo=rust" alt="Rust" height="20" /></a>
 </p>
@@ -70,6 +70,8 @@
 | Linux x64 | [GitHub Releases](https://github.com/yuelinyayun-star/flutterRhythmQuake/releases/latest) | `.tar.gz` 便携包 | 解压完整目录后运行 |
 | Web | [在线使用](https://eew.yuelinrhythm.top/) / [GitHub Releases](https://github.com/yuelinyayun-star/flutterRhythmQuake/releases/latest) | 浏览器 / 静态站点 | 受浏览器跨域与协议限制，部分原生能力不可用 |
 | macOS / iOS | 源码构建 | 工程已配置 | 需在 macOS / Xcode 环境下构建 |
+
+从源码编译请参阅[首次构建与版本选择](docs/edition_builds.md)。
 
 ---
 

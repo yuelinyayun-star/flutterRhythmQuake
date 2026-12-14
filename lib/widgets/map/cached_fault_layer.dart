@@ -32,7 +32,6 @@ class _CachedFaultLayerState extends State<CachedFaultLayer> {
   late final String _gpuGroupId = 'faults_${++_nextGpuGroupSeq}';
   VectorBasemapGpuOverlayController? _activeGpuController;
   List<FaultStroke>? _gpuUploadedLines;
-  bool _gpuCommitted = false;
   int _gpuSyncGeneration = 0;
 
   Crs? _crs;
@@ -87,7 +86,6 @@ class _CachedFaultLayerState extends State<CachedFaultLayer> {
       _activeGpuController = controller;
       _gpuUploadedLines = null;
       _gpuSyncGeneration++;
-      _gpuCommitted = false;
       if (previous != null && !previous.isDisposed) {
         unawaited(previous.removeGroup(_gpuGroupId));
       }
@@ -96,9 +94,8 @@ class _CachedFaultLayerState extends State<CachedFaultLayer> {
     if (controller == null) return;
 
     if (widget.lines.isEmpty) {
-      if (_gpuCommitted || _gpuUploadedLines != null) {
+      if (_gpuUploadedLines != null) {
         _gpuUploadedLines = null;
-        _gpuCommitted = false;
         _gpuSyncGeneration++;
         unawaited(controller.removeGroup(_gpuGroupId));
       }
@@ -136,9 +133,7 @@ class _CachedFaultLayerState extends State<CachedFaultLayer> {
                 !identical(controller, _activeGpuController)) {
               return;
             }
-            if (ok != _gpuCommitted) {
-              setState(() => _gpuCommitted = ok);
-            }
+            if (!ok) _gpuUploadedLines = null;
           }),
     );
   }
@@ -167,10 +162,7 @@ class _CachedFaultLayerState extends State<CachedFaultLayer> {
 
   @override
   Widget build(BuildContext context) {
-    if ((VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) ||
-        (_gpuCommitted &&
-            _activeGpuController != null &&
-            !_activeGpuController!.isDisposed)) {
+    if (VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) {
       return const SizedBox.shrink();
     }
     final camera = MapCamera.of(context);

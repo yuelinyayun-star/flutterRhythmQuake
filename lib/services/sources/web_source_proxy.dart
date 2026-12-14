@@ -23,6 +23,8 @@ Uri webSourceUri(Uri upstream, Uri appBase) {
       '/api/china-weather-stations/${path.substring('/newwebgis/sk/'.length)}',
     'd4.weather.com.cn' when path == '/geong/v1/api' =>
       '/api/china-weather-location$path',
+    'd3.weather.com.cn' when path == '/webgis_rain_new/webgis/minute' =>
+      '/api/china-weather-minute-rain$path',
     'weather.cma.cn' when path.startsWith('/api/') =>
       '/api/cma-weather/${path.substring('/api/'.length)}',
     'www.jma.go.jp' when path.startsWith('/bosai/') =>

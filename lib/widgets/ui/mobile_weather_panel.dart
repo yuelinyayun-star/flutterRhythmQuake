@@ -280,7 +280,7 @@ class MobileWeatherConditions extends StatelessWidget {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  '${current.weather}${today != null && chinaWeatherTemperature(today.low) != null && chinaWeatherTemperature(today.high) != null ? '  ${today.low}～${today.high}℃' : ''}',
+                  '${resolveChinaWeatherCondition(state).label}${today != null && chinaWeatherTemperature(today.low) != null && chinaWeatherTemperature(today.high) != null ? '  ${today.low}～${today.high}℃' : ''}',
                   key: const ValueKey('mobile-current-weather'),
                   style: const TextStyle(color: Colors.white, fontSize: 18),
                 ),

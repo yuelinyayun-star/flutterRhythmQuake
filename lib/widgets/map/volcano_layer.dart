@@ -36,7 +36,6 @@ class _VolcanoLayerState extends State<VolcanoLayer> {
   late final String _gpuGroupId = 'volcano_${++_nextGpuGroupSeq}';
   VectorBasemapGpuOverlayController? _activeGpuController;
   List<JmaVolcanoSite>? _uploadedSites;
-  bool _gpuCommitted = false;
   int _syncGeneration = 0;
 
   @override
@@ -76,7 +75,6 @@ class _VolcanoLayerState extends State<VolcanoLayer> {
       _activeGpuController = controller;
       _uploadedSites = null;
       _syncGeneration++;
-      _gpuCommitted = false;
       if (previous != null && !previous.isDisposed) {
         unawaited(previous.removeGroup(_gpuGroupId));
       }
@@ -85,16 +83,15 @@ class _VolcanoLayerState extends State<VolcanoLayer> {
     if (controller == null) return;
 
     if (widget.sites.isEmpty) {
-      if (_gpuCommitted || _uploadedSites != null) {
+      if (_uploadedSites != null) {
         _uploadedSites = null;
         _syncGeneration++;
-        _gpuCommitted = false;
         unawaited(controller.removeGroup(_gpuGroupId));
       }
       return;
     }
 
-    if (identical(_uploadedSites, widget.sites) && _gpuCommitted) return;
+    if (identical(_uploadedSites, widget.sites)) return;
 
     final uploadSites = [...widget.sites]
       ..sort((a, b) {
@@ -186,9 +183,7 @@ class _VolcanoLayerState extends State<VolcanoLayer> {
             !identical(controller, _activeGpuController)) {
           return;
         }
-        if (ok != _gpuCommitted) {
-          setState(() => _gpuCommitted = ok);
-        }
+        if (!ok) _uploadedSites = null;
       }),
     );
   }
@@ -196,12 +191,7 @@ class _VolcanoLayerState extends State<VolcanoLayer> {
   @override
   Widget build(BuildContext context) {
     if (widget.sites.isEmpty) return const SizedBox.shrink();
-    final gpuDrawing =
-        (widget.showMarkers &&
-            VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) ||
-        (_gpuCommitted &&
-            _activeGpuController != null &&
-            !_activeGpuController!.isDisposed);
+    final gpuDrawing = VectorBasemapGpuOverlayScope.useNativeLayersOf(context);
     if (gpuDrawing && !widget.showHoverTargets) {
       return const SizedBox.shrink();
     }

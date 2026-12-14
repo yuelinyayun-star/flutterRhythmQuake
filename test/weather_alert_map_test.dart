@@ -52,7 +52,7 @@ void main() {
     test('handles orange and red signals and LOD thresholds correctly', () {
       final rawOrange = [
         '四川省甘孜藏族自治州康定市',
-        '101271801-20260905000000-0103.html',
+        '101271801-20260905000000-0903.html',
         '101.96',
         '30.05',
         '51330141600000_20260905000000',
@@ -70,6 +70,11 @@ void main() {
       expect(item.verticalChineseChars, ['雷', '电']);
       expect(item.levelColor, const Color(0xFFFB8C00));
       expect(item.onLevelTextColor, Colors.white);
+
+      // A contradictory synthetic headline must not override the product code.
+      final contradictory = [...rawOrange];
+      contradictory[1] = '101271801-20260905000000-0103.html';
+      expect(WeatherAlertMapItem.fromRawList(contradictory)?.signalType, '台风');
     });
     test('parses WeatherAlertDetail from raw JS correctly', () {
       const rawJs = '''

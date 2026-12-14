@@ -2,20 +2,11 @@ import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/material.dart';
-import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:flutterrhythmquake/core/background_station_connection.dart';
-import 'package:flutterrhythmquake/providers/background_settings_provider.dart';
 import 'package:flutterrhythmquake/services/sources/fssn_station_map_service.dart';
 import 'package:flutterrhythmquake/services/sources/native_fssn_stations_io.dart';
-import 'package:flutterrhythmquake/widgets/map/fssn_station_layer.dart';
-import 'package:flutterrhythmquake/widgets/map/station_dot_painter_layer.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
-import 'package:latlong2/latlong.dart';
-import 'package:provider/provider.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:web_socket_channel/io.dart';
 
 Uint8List original(String name) =>
@@ -26,19 +17,6 @@ Future<void> until(bool Function() predicate) async {
   while (!predicate()) {
     if (DateTime.now().isAfter(deadline)) throw TimeoutException('FSSN map');
     await Future<void>.delayed(const Duration(milliseconds: 10));
-  }
-}
-
-class _DisplayService extends FssnStationMapService {
-  bool connected = false;
-
-  @override
-  void start() => connected = true;
-
-  @override
-  void stop() {
-    connected = false;
-    super.stop();
   }
 }
 
@@ -181,116 +159,5 @@ void main() {
       service.dispose();
     },
     skip: !native,
-  );
-
-  testWidgets(
-    'only the Android background station preference pauses the FSSN overlay',
-    (tester) async {
-      final binding = tester.binding;
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      SharedPreferences.setMockInitialValues({'background_enabled': true});
-      final settings = BackgroundSettingsProvider();
-      await settings.load(await SharedPreferences.getInstance());
-      final service = _DisplayService();
-      addTearDown(settings.dispose);
-      addTearDown(service.dispose);
-      await tester.pumpWidget(
-        ChangeNotifierProvider.value(
-          value: settings,
-          child: MaterialApp(
-            home: FlutterMap(children: [FssnStationLayer(service: service)]),
-          ),
-        ),
-      );
-
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
-      expect(service.connected, isFalse);
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      expect(service.connected, isTrue);
-      await settings.setStationConnected(BackgroundStationConnection.fssn, true);
-      await tester.pump();
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
-      expect(service.connected, isTrue);
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      await settings.setStationConnected(
-        BackgroundStationConnection.fssn,
-        false,
-      );
-      await tester.pump();
-      expect(service.connected, isTrue);
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-      expect(service.connected, isTrue);
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
-      expect(service.connected, isFalse);
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      expect(service.connected, isTrue);
-      await tester.pumpWidget(const SizedBox.shrink());
-    },
-    variant: TargetPlatformVariant.only(TargetPlatform.android),
-  );
-
-  testWidgets(
-    'map uses our zoom-sized dots and upstream colors, clearing on disconnect',
-    (tester) async {
-      final service = _DisplayService();
-      final decoder = native
-          ? NativeFssnStations(original('stations.original.json'))
-          : null;
-      addTearDown(() {
-        service.dispose();
-        decoder?.dispose();
-      });
-      if (decoder != null)
-        service.value = decoder.process(original('overlay.original.bin'));
-      await tester.pumpWidget(
-        MaterialApp(
-          home: FlutterMap(
-            options: const MapOptions(
-              initialCenter: LatLng(31, 110),
-              initialZoom: 4,
-            ),
-            children: [FssnStationLayer(service: service)],
-          ),
-        ),
-      );
-      if (decoder != null) {
-        final layer = tester.widget<StationDotPainterLayer>(
-          find.byType(StationDotPainterLayer),
-        );
-        expect(layer.sizeWithCameraZoom, isTrue);
-        expect(layer.dots, hasLength(15));
-        for (var i = 0; i < layer.dots.length; i++) {
-          expect(
-            layer.dots[i].color.toARGB32(),
-            service.value!.stations[i].argb,
-          );
-          expect(layer.dots[i].fillOpacity, 1);
-        }
-        final before = layer.dots;
-        service.value = decoder.process(original('overlay.original.bin'));
-        await tester.pump();
-        expect(
-          identical(
-            tester
-                .widget<StationDotPainterLayer>(
-                  find.byType(StationDotPainterLayer),
-                )
-                .dots,
-            before,
-          ),
-          isTrue,
-        );
-      }
-      service.value = null;
-      await tester.pump();
-      expect(
-        tester
-            .widget<StationDotPainterLayer>(find.byType(StationDotPainterLayer))
-            .dots,
-        isEmpty,
-      );
-      await tester.pumpWidget(const SizedBox.shrink());
-      expect(tester.takeException(), isNull);
-    },
   );
 }

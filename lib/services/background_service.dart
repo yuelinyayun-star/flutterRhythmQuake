@@ -1065,6 +1065,9 @@ class BackgroundService {
       _isForegroundServiceRunning = true;
       _syncConnectionHostingState();
       _sendAppVisibility();
+      if (_mapUiVisibility.value && isAndroidConnectionHostedByForegroundService) {
+        service.invoke('ensureSourcesStarted');
+      }
       return;
     }
     _isForegroundServiceRunning = false;
@@ -1116,6 +1119,23 @@ class BackgroundService {
   }
 }
 
+// Early bootstrap runs before the source reload loop has registered listeners.
+// Retry only this serial setup, never start a second connection owner.
+Future<SharedPreferences> _initializeServiceStorage() async {
+  while (true) {
+    try {
+      await initializeNativeCore();
+      await initializeHistoryFileStorage();
+      final preferences = await SharedPreferences.getInstance();
+      await preferences.reload();
+      return preferences;
+    } catch (error, stack) {
+      debugPrint('[BackgroundSources] bootstrap failed: ${error.runtimeType}\n$stack');
+      await Future<void>.delayed(const Duration(seconds: 30));
+    }
+  }
+}
+
 /// Android 前台服务入口点。
 ///
 /// 必须在顶层且带 [@pragma('vm:entry-point')] 注解，否则会被 Dart 树摇优化移除。
@@ -1123,12 +1143,10 @@ class BackgroundService {
 Future<void> backgroundEntryPoint(ServiceInstance service) async {
   WidgetsFlutterBinding.ensureInitialized();
   DartPluginRegistrant.ensureInitialized();
-  await initializeNativeCore();
-  await initializeHistoryFileStorage();
+  debugPrint('[BackgroundSources] service entry');
+  final preferences = await _initializeServiceStorage();
 
   // Boot/watchdog starts have no UI provider; consult persisted user consent.
-  final preferences = await SharedPreferences.getInstance();
-  await preferences.reload();
   if (preferences.getBool('background_enabled') != true) {
     await service.stopSelf();
     return;
@@ -1137,6 +1155,7 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
   final notificationSettings = BackgroundSettingsProvider();
   await notificationSettings.load(preferences);
   final stationHistoryRecorder = BackgroundStationHistoryRecorder(
+    preserveMissingIndexedRecords: Platform.isAndroid,
     preferenceKey: AppEdition.isPublic
         ? '${_backgroundEewHistoryPreferenceKey}_public'
         : _backgroundEewHistoryPreferenceKey,
@@ -1145,7 +1164,7 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
   );
   final notifications = BackgroundService();
   var notificationsReady = false;
-  Future<void> initializeNotifications() async {
+  Future<void> configureNotifications() async {
     if (notificationsReady) return;
     try {
       await notifications.initialize(
@@ -1163,7 +1182,10 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
     }
   }
 
-  await initializeNotifications();
+  Future<void>? notificationSetup;
+  Future<void> initializeNotifications() => notificationSetup ??=
+      configureNotifications().whenComplete(() => notificationSetup = null);
+  unawaited(initializeNotifications());
   final bufferedEvents = BackgroundAcceptedEventBuffer(preferences);
   var appVisible = false;
   var stationUiVisible = false;
@@ -1608,6 +1630,7 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
     latestSourceLists.clear();
     latestCencIrLists.clear();
     latestCencIrData = null;
+    debugPrint('[BackgroundSources] preparing source list bus');
     try {
       // Ownership is a reload barrier: never attach new sources if the old
       // native generation (including messages already sent to Dart) survives.
@@ -1623,6 +1646,7 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
         }
       }
       if (stopping) return;
+      debugPrint('[BackgroundSources] starting sources');
       await startBackgroundSources(
         onUnifiedEvent: sendUnifiedEvent,
         onQuakeEvent: sendQuakeEvent,
@@ -1692,6 +1716,10 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
     }();
   };
 
+  service.on('ensureSourcesStarted').listen((_) {
+    if (stopping || reloadFuture != null || backgroundSourcesStarted) return;
+    unawaited(reloadSources(force: true));
+  });
   service.on('requestLocalWeatherState').listen((_) {
     for (final payload in backgroundLocalWeatherSnapshots()) {
       unawaited(sendAuxData(payload));

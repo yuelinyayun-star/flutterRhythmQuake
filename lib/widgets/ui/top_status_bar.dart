@@ -128,7 +128,7 @@ class _TopStatusBarState extends State<TopStatusBar> {
                       if (widget.weatherEntry != null) ...[
                         SizedBox(width: s(18)),
                         ConstrainedBox(
-                          constraints: BoxConstraints(maxWidth: s(210)),
+                          constraints: BoxConstraints(maxWidth: s(270)),
                           child: widget.weatherEntry!,
                         ),
                       ],

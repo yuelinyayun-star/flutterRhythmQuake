@@ -54,7 +54,6 @@ class _VolcanoAshfallLayerState extends State<VolcanoAshfallLayer> {
   late final String _gpuGroupId = 'ashfall_${++_nextGpuGroupSeq}';
   VectorBasemapGpuOverlayController? _activeGpuController;
   String? _gpuUploadedSignature;
-  bool _gpuCommitted = false;
   int _gpuSyncGeneration = 0;
 
   @override
@@ -134,7 +133,6 @@ class _VolcanoAshfallLayerState extends State<VolcanoAshfallLayer> {
       final previous = _activeGpuController;
       _activeGpuController = controller;
       _gpuUploadedSignature = null;
-      _gpuCommitted = false;
       _gpuSyncGeneration++;
       if (previous != null && !previous.isDisposed) {
         unawaited(previous.removeGroup(_gpuGroupId));
@@ -145,9 +143,8 @@ class _VolcanoAshfallLayerState extends State<VolcanoAshfallLayer> {
 
     final polygons = _collectPolygons();
     if (polygons.isEmpty) {
-      if (_gpuCommitted || _gpuUploadedSignature != null) {
+      if (_gpuUploadedSignature != null) {
         _gpuUploadedSignature = null;
-        _gpuCommitted = false;
         _gpuSyncGeneration++;
         unawaited(controller.removeGroup(_gpuGroupId));
       }
@@ -228,19 +225,14 @@ class _VolcanoAshfallLayerState extends State<VolcanoAshfallLayer> {
                 !identical(controller, _activeGpuController)) {
               return;
             }
-            if (ok != _gpuCommitted) {
-              setState(() => _gpuCommitted = ok);
-            }
+            if (!ok) _gpuUploadedSignature = null;
           }),
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    if ((VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) ||
-        (_gpuCommitted &&
-            _activeGpuController != null &&
-            !_activeGpuController!.isDisposed)) {
+    if (VectorBasemapGpuOverlayScope.useNativeLayersOf(context)) {
       return const SizedBox.shrink();
     }
     final polygons = _collectPolygons();
