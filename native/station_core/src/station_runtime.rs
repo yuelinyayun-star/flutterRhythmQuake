@@ -12,7 +12,7 @@ mod palert_state;
 mod replay_block;
 #[path = "seisjs_state.rs"]
 mod seisjs_state;
-pub(crate) const SEISJS_STATION_MAX_AGE_MS: i64 = 31_000;
+use crate::live_display_time::SEISJS_STATION_MAX_AGE_MS;
 #[path = "trem_protocol.rs"]
 mod trem_protocol;
 #[path = "pews_network.rs"]
