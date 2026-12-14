@@ -1,4 +1,7 @@
 pub mod archive;
+pub mod cea;
+mod cea_fetch;
+mod cea_pr;
 pub mod kma;
 pub mod jma;
 pub mod proxy_monitor;
@@ -153,6 +156,12 @@ async fn handle_root(
             "snapshot": "/snapshot",
             "sasmexWebSocket": "/sasmex-eew",
             "sasmexHealth": "/sasmex/health",
+            "ceaEew": "/cea-eew",
+            "ceaHealth": "/cea/health",
+            "ceaSnapshot": "/cea/snapshot",
+            "ceaPr": "/cea-pr",
+            "ceaPrHealth": "/cea-pr/health",
+            "ceaPrSnapshot": "/cea-pr/snapshot",
             "sasmexSnapshot": "/sasmex/snapshot",
             "sasnoRealtime": primary,
             "interKnotDashboard": "/interknot",
@@ -219,6 +228,40 @@ async fn handle_sasmex_snapshot(
         return resp;
     }
     json_resp(StatusCode::OK, state.sasmex_snapshot_payload())
+}
+
+async fn handle_cea_health<const PR: bool>(
+    State(state): State<Arc<GatewayState>>,
+    Query(query): Query<TokenQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_client_auth(&state, &query, &headers) {
+        return resp;
+    }
+    let (payload, healthy) = if PR {
+        state.cea_pr.health(&state.config.read().unwrap())
+    } else {
+        state.cea_health_payload(false)
+    };
+    json_resp(
+        if healthy {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        },
+        payload,
+    )
+}
+
+async fn handle_cea_snapshot<const PR: bool>(
+    State(state): State<Arc<GatewayState>>,
+    Query(query): Query<TokenQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_client_auth(&state, &query, &headers) {
+        return resp;
+    }
+    json_resp(StatusCode::OK, if PR { state.cea_pr.public_snapshot() } else { state.cea_snapshot_payload() })
 }
 
 // ============================================================================
@@ -484,6 +527,107 @@ async fn kma_eew_session(mut socket: WebSocket, state: Arc<GatewayState>, remote
 
     drop(out_tx);
     sender_task.abort();
+    state.unregister_client(client_id);
+}
+
+async fn handle_cea_ws<const PR: bool>(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<GatewayState>>,
+    Query(query): Query<TokenQuery>,
+    headers: HeaderMap,
+    addr: Option<ConnectInfo<SocketAddr>>,
+) -> Response {
+    if let Err(resp) = check_client_auth(&state, &query, &headers) {
+        return resp;
+    }
+    let remote = extract_remote_addr(&headers, addr.map(|a| a.0));
+    ws.max_message_size(64 * 1024)
+        .on_upgrade(move |socket| cea_session::<PR>(socket, state, remote))
+}
+
+async fn cea_session<const PR: bool>(mut socket: WebSocket, state: Arc<GatewayState>, remote: String) {
+    let (channel, source) = if PR { ("cea-pr", "cea-pr") } else { ("cea-eew", "cea") };
+    let max_clients = state.config.read().unwrap().max_clients;
+    if state.channel_client_count(channel) >= max_clients {
+        let _ = send_ws_timeout(
+            &mut socket,
+            Message::Text(r#"{"type":"error","message":"连接数超限"}"#.to_string()),
+            2,
+        )
+        .await;
+        close_ws_with_code(&mut socket, 1013, "server capacity reached").await;
+        return;
+    }
+
+    let (client_id, mut kill_rx) = state.register_client(channel, remote);
+    let mut rx = if PR { state.cea_pr.tx.subscribe() } else { state.cea_tx.subscribe() };
+
+    let hb = if PR { state.cea_pr.heartbeat() } else { state.cea_heartbeat_message() }.to_string();
+    if !send_ws_timeout(&mut socket, Message::Text(hb), 5).await {
+        state.unregister_client(client_id);
+        return;
+    }
+    state.increment_client_messages(client_id);
+
+    let snap_ev = if PR { state.cea_pr.latest() } else { state.latest_cea_client_event() };
+    if !snap_ev.is_null() {
+        let snap_msg = json!({
+            "type": "snapshot",
+            "source": source,
+            "Data": snap_ev,
+        });
+        if let Ok(s) = serde_json::to_string(&snap_msg) {
+            if !send_ws_timeout(&mut socket, Message::Text(s), 5).await {
+                state.unregister_client(client_id);
+                return;
+            }
+            state.increment_client_messages(client_id);
+        }
+    }
+
+    loop {
+        tokio::select! {
+            _ = kill_rx.recv() => {
+                let _ = socket.close().await;
+                break;
+            }
+            bcast = rx.recv() => {
+                match bcast {
+                    Ok(text) => {
+                        if !send_ws_timeout(&mut socket, Message::Text(text), 5).await {
+                            close_ws_with_code(&mut socket, 1013, "slow client").await;
+                            break;
+                        }
+                        state.increment_client_messages(client_id);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Ping(p))) => {
+                        let _ = send_ws_timeout(&mut socket, Message::Pong(p), 5).await;
+                    }
+                    Some(Ok(Message::Text(txt))) => {
+                        if txt.contains("ping") {
+                            let pong = json!({
+                                "type": "pong",
+                                "source": source,
+                                "serverTimeUtc": Utc::now().to_rfc3339(),
+                            });
+                            if let Ok(s) = serde_json::to_string(&pong) {
+                                let _ = send_ws_timeout(&mut socket, Message::Text(s), 5).await;
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
     state.unregister_client(client_id);
 }
 
@@ -783,6 +927,7 @@ async fn handle_interknot_status(
         let mut list = state.anomaly_archive.recent_summaries();
         list.extend(state.sasmex_archive.recent_summaries());
         list.extend(state.compare_archive.recent_summaries());
+        list.extend(state.cea_archive.recent_summaries());
         list
     } else {
         Vec::new()
@@ -861,10 +1006,13 @@ async fn handle_interknot_status(
             _ => Value::Null,
         };
 
+        let cea_ev = state.latest_cea_client_event();
         json!({
             "kmaStation": kma_station_push,
             "kmaEew": kma_eew_push,
             "sasmexEew": sasmex_push,
+            "ceaEew": cea_ev,
+            "ceaPr": state.cea_pr.latest(),
             "jma": state.jma.latest_payloads(),
         })
     };
@@ -887,6 +1035,8 @@ async fn handle_interknot_status(
             "kmaMd5": if is_admin { json!(kma_md5) } else { Value::Null },
             "kmaDiagnostics": if is_admin { kma_diag } else { Value::Null },
             "sasmexHealth": public_sasmex_health,
+            "ceaHealth": state.cea_health_payload(is_admin).0,
+            "ceaPrHealth": state.cea_pr.health(&state.config.read().unwrap()).0,
             "jmaHealth": if is_admin { state.jma.health() } else { state.jma.health_public() },
             "sidesisIo": if is_admin { io_stat } else { Value::Null },
             "sasnoFirestore": if is_admin { fs_stat } else { Value::Null },
@@ -899,6 +1049,9 @@ async fn handle_interknot_status(
                     "sasnoFs": state.sasno_fs.read().unwrap().recent_upstream_pushes.iter().cloned().collect::<Vec<Value>>(),
                     "sidesisIo": state.sidesis_io.read().unwrap().recent_upstream_pushes.iter().cloned().collect::<Vec<Value>>(),
                     "sasmexCap": state.sasmex_cap.read().unwrap().recent_upstream_pushes.iter().cloned().collect::<Vec<Value>>(),
+                    "ceaCdn": state.cea.read().unwrap().cdn.recent_upstream_pushes.iter().cloned().collect::<Vec<Value>>(),
+                    "ceaYjfw": state.cea.read().unwrap().yjfw.recent_upstream_pushes.iter().cloned().collect::<Vec<Value>>(),
+                    "ceaPr": state.cea_pr.pushes(),
                 })
             } else {
                 Value::Null
@@ -1193,6 +1346,18 @@ pub fn build_router(state: Arc<GatewayState>) -> Router {
         .route("/kma-eew/", get(handle_kma_eew_ws))
         .route("/sasmex-eew", get(handle_sasmex_ws))
         .route("/sasmex-eew/", get(handle_sasmex_ws))
+        .route("/cea-eew", get(handle_cea_ws::<false>))
+        .route("/cea-eew/", get(handle_cea_ws::<false>))
+        .route("/cea/health", get(handle_cea_health::<false>).options(handle_cors_preflight))
+        .route("/cea/health/", get(handle_cea_health::<false>).options(handle_cors_preflight))
+        .route("/cea/snapshot", get(handle_cea_snapshot::<false>).options(handle_cors_preflight))
+        .route("/cea/snapshot/", get(handle_cea_snapshot::<false>).options(handle_cors_preflight))
+        .route("/cea-pr", get(handle_cea_ws::<true>))
+        .route("/cea-pr/", get(handle_cea_ws::<true>))
+        .route("/cea-pr/health", get(handle_cea_health::<true>).options(handle_cors_preflight))
+        .route("/cea-pr/health/", get(handle_cea_health::<true>).options(handle_cors_preflight))
+        .route("/cea-pr/snapshot", get(handle_cea_snapshot::<true>).options(handle_cors_preflight))
+        .route("/cea-pr/snapshot/", get(handle_cea_snapshot::<true>).options(handle_cors_preflight))
         .route("/jma-eew", get(jma::eew_ws))
         .route("/jma-information", get(jma::information_ws))
         .route("/jma-tsunami", get(jma::tsunami_ws))

@@ -1754,6 +1754,21 @@
       const isAdmin = Boolean(data.isAdmin);
       const kma = data.kmaHealth || {};
       const sasmex = data.sasmexHealth || {};
+      const cea = data.ceaHealth || {};
+      const pr = data.ceaPrHealth || {};
+      const prStatus = normalizeState(pr.status, pr.enabled !== false);
+      const prCount = `${pr.healthyProvinces ?? 0}/${pr.provinceCount ?? '--'}`;
+      const ceaHistory = values => (Array.isArray(values) ? values : []).map(item =>
+        typeof item === 'number' ? {status:item === 1 ? 'ok' : 'down'} : item);
+      const prHistory = ceaHistory(pr.history);
+      const prBase = {
+        status: prStatus, history: prHistory, avatarText: 'PR', heightClass: '',
+        uptimeVal: computeUptimeFromHistory(prHistory, prStatus), latencyMs: null,
+        sticker: prStatus === 'ok' ? '' : (prStatus === 'paused' ? 'OFF' : 'WARN'),
+        bigMetric: prStatus === 'paused' ? 'OFF' : `${prCount}<small>省级网</small>`,
+        chips: [`${pr.pollSeconds ?? '--'} s / 省`, 'CEA-PR'],
+        kv: [['正常省级网', prCount], ['各省检查间隔', `${pr.pollSeconds ?? '--'} s`]]
+      };
       const jma = data.jmaHealth || {};
       const fs = data.sasnoFirestore || {};
       const io = data.sidesisIo || {};
@@ -1912,6 +1927,65 @@
           { label: '通道健康状态', data: sasmex }
         ],
         json: latestPayloads.sasmexEew || sasmex
+      });
+
+      // 2.2b CEA EEW API (/cea-eew)
+      const ceaSt = cea.status === 'disabled' ? 'paused' : normalizeState(cea.status);
+      const ceaUptime = typeof cea.uptimePercent === 'number'
+        ? cea.uptimePercent
+        : computeUptimeFromHistory(cea.history, ceaSt === 'paused' ? 'ok' : ceaSt);
+      const ceaLat = typeof cea.latencyMs === 'number' && cea.latencyMs > 0
+        ? Math.round(cea.latencyMs)
+        : null;
+      apiCards.push({
+        id: 'api-cea-eew',
+        category: 'api',
+        status: ceaSt,
+        uptimeVal: ceaUptime,
+        latencyMs: ceaLat,
+        sticker: ceaSt === 'ok' ? '' : (ceaSt === 'paused' ? 'OFF' : 'ALERT'),
+        heightClass: '',
+        pillLabel: ceaSt === 'ok' ? 'API 网关 · 正常' : (ceaSt === 'paused' ? 'API 网关 · 已暂停' : 'API 网关 · 异常'),
+        bigMetric: ceaSt === 'ok'
+          ? (ceaLat ? `${ceaLat}<small>ms</small>` : `OK<small>在线</small>`)
+          : (ceaSt === 'paused' ? `OFF<small>暂停</small>` : `${cea.httpStatus || 'ERR'}<small>异常</small>`),
+        chips: [`${ceaUptime.toFixed(1)}% · HTTP ${cea.httpStatus ?? '--'}`, '/cea-eew'],
+        history: ceaHistory(cea.history),
+        avatarText: 'CEA',
+        author: 'wss://ws.yuelinrhythm.top/cea-eew',
+        title: '[API] CEA 中国地震预警实时通道',
+        desc: ceaSt === 'ok'
+          ? `对外 CEA 地震预警通道运行正常，累计已归档 ${cea.eventsArchived ?? 0} 条，最近同步龄 ${cea.lastPollAgeSeconds ?? '--'}s。`
+          : (cea.lastError || 'CEA 预警上游同步异常，正在自动重试。'),
+        kv: [
+          ['预警 WebSocket', '/cea-eew'],
+          ['健康与快照', '/cea/health & /cea/snapshot'],
+          ['HTTP 状态码', String(cea.httpStatus ?? '--')],
+          ['最近同步龄', `${cea.lastPollAgeSeconds ?? '--'} s`],
+          ['累计归档数', String(cea.eventsArchived ?? 0)],
+          ['在线客户端', String(counts['cea-eew'] || 0)]
+        ],
+        jsonTabs: [
+          {
+            label: '最新 CEA 预警 (/cea-eew)',
+            data: latestPayloads.ceaEew || {
+              info: '暂未获取到 CEA 地震预警事件',
+              endpoint: '/cea-eew'
+            }
+          },
+          { label: '通道健康状态', data: cea }
+        ],
+        json: latestPayloads.ceaEew || cea
+      });
+
+      apiCards.push({
+        ...prBase, id:'api-cea-pr', category:'api',
+        title:'[API] CEA-PR 中国地震预警网省级网', author:'wss://ws.yuelinrhythm.top/cea-pr',
+        pillLabel:'API 网关 · 省级网', desc:`在线客户端 ${counts['cea-pr'] || 0}，正常省级网 ${prCount}。`,
+        kv:[...prBase.kv, ['预警 WebSocket','/cea-pr'], ['健康与快照','/cea-pr/health & /cea-pr/snapshot'],
+          ['在线客户端',String(counts['cea-pr'] || 0)]],
+        jsonTabs:[{label:'最新 CEA-PR 预警',data:latestPayloads.ceaPr || {}},{label:'通道健康状态',data:pr}],
+        json:latestPayloads.ceaPr || pr
       });
 
       // 2.3 JMA EEW API (/jma-eew)
@@ -2207,6 +2281,116 @@
             }
           ],
           json: io
+        });
+
+        // 3.2b CENC CDN Official EEW Source (dzyj GET)
+        const ceaCdn = cea.cdn || cea;
+        const ceaCdnSt = ceaCdn.status === 'disabled' ? 'paused' : normalizeState(ceaCdn.status);
+        const ceaCdnUp = typeof ceaCdn.uptimePercent === 'number' ? ceaCdn.uptimePercent : computeUptimeFromHistory(ceaCdn.history, ceaCdnSt === 'paused' ? 'ok' : ceaCdnSt);
+        const ceaCdnLat = typeof ceaCdn.latencyMs === 'number' && ceaCdn.latencyMs > 0 ? Math.round(ceaCdn.latencyMs) : null;
+        const ceaComps = Array.isArray(cea.comparisons) ? cea.comparisons : [];
+        sourceCards.push({
+          id: 'source-cenc-cdn',
+          category: 'source',
+          status: ceaCdnSt,
+          uptimeVal: ceaCdnUp,
+          latencyMs: ceaCdnLat,
+          sticker: ceaCdnSt === 'ok' ? '' : 'WARN',
+          heightClass: '',
+          pillLabel: ceaCdnSt === 'ok' ? '中转数据源 · 正常' : '中转数据源 · 异常',
+          bigMetric: ceaCdnLat ? `${ceaCdnLat}<small>ms</small>` : `${ceaCdn.totalFromUpstream ?? 0}<small>条</small>`,
+          chips: [`${ceaCdnUp.toFixed(1)}% · ${ceaCdn.eoCacheStatus || 'CDN'}`, `TG归档 ${cea.eventsArchived ?? 0}`],
+          history: ceaHistory(ceaCdn.history),
+          avatarText: 'CDN',
+          author: 'GET dzyj.cenc.ac.cn/api/earthquake/event/cdn/v1/list',
+          title: '[中转数据源] CENC 全国预警 CDN 源 (dzyj GET)',
+          desc: ceaCdnSt === 'ok'
+            ? `EdgeOne CDN 列表源拉取正常，与 yjfw 主源双路对照归档，上游总计 ${ceaCdn.totalFromUpstream ?? '--'} 条。`
+            : (ceaCdn.lastError || 'CENC CDN 上游拉取异常。'),
+          kv: [
+            ['轮询间隔', `${ceaCdn.pollSeconds ?? 5} s`],
+            ['CDN 命中', ceaCdn.eoCacheStatus || '--'],
+            ['预警版本', cea.warningVersion ?? '--'],
+            ['缓存年龄', `${ceaCdn.cacheAgeSeconds ?? '--'} s`],
+            ['HTTP / 304', `${ceaCdn.httpStatus ?? '--'} / ${ceaCdn.polls304 ?? 0} 次`],
+            ['总轮询 / 成功', `${ceaCdn.pollsTotal ?? 0} / ${ceaCdn.pollsOk ?? 0}`],
+            ['TG 归档状态', cea.archive && cea.archive.enabled ? `已启用 (待传 ${cea.archive.queued ?? 0})` : '未启用']
+          ],
+          jsonTabs: [
+            {
+              label: `双源速度对比 (${ceaComps.length})`,
+              data: ceaComps.length > 0 ? ceaComps : { info: '暂无双源对比记录' }
+            },
+            {
+              label: `最近 5 条 CDN 记录 (${(upstreamPushes.ceaCdn || []).length}/5)`,
+              data: (upstreamPushes.ceaCdn && upstreamPushes.ceaCdn.length > 0)
+                ? upstreamPushes.ceaCdn
+                : { info: '暂无记录', source: 'CENC CDN', count: 0 }
+            },
+            {
+              label: 'CDN 运行状态',
+              data: ceaCdn
+            }
+          ],
+          json: ceaCdn
+        });
+
+        // 3.2c CENC Origin POST Source (yjfw POST)
+        const ceaYjfw = cea.yjfw || {};
+        const ceaYjfwSt = ceaYjfw.status === 'disabled' ? 'paused' : normalizeState(ceaYjfw.status);
+        const ceaYjfwUp = typeof ceaYjfw.uptimePercent === 'number' ? ceaYjfw.uptimePercent : computeUptimeFromHistory(ceaYjfw.history, ceaYjfwSt === 'paused' ? 'ok' : ceaYjfwSt);
+        const ceaYjfwLat = typeof ceaYjfw.latencyMs === 'number' && ceaYjfw.latencyMs > 0 ? Math.round(ceaYjfw.latencyMs) : null;
+        sourceCards.push({
+          id: 'source-cenc-yjfw',
+          category: 'source',
+          status: ceaYjfwSt,
+          uptimeVal: ceaYjfwUp,
+          latencyMs: ceaYjfwLat,
+          sticker: ceaYjfwSt === 'ok' ? '' : 'WARN',
+          heightClass: '',
+          pillLabel: ceaYjfwSt === 'ok' ? '中转数据源 · 正常' : '中转数据源 · 异常',
+          bigMetric: ceaYjfwLat ? `${ceaYjfwLat}<small>ms</small>` : `${ceaYjfw.totalFromUpstream ?? 0}<small>条</small>`,
+          chips: [`${ceaYjfwUp.toFixed(1)}% · 直连源站`, `page_size=10`],
+          history: ceaHistory(ceaYjfw.history),
+          avatarText: 'YJFW',
+          author: 'POST yjfw.cenc.ac.cn/api/earthquake/event/v1/list',
+          title: '[中转数据源] CENC 全国预警主源 (yjfw POST)',
+          desc: ceaYjfwSt === 'ok'
+            ? `固定 app_id，按预警版本触发双源对照，总计 ${ceaYjfw.totalFromUpstream ?? '--'} 条。`
+            : (ceaYjfw.lastError || 'yjfw POST 主源拉取异常。'),
+          kv: [
+            ['轮询间隔', `${ceaYjfw.pollSeconds ?? 5} s`],
+            ['传输模式', 'POST JSON (alarm_type=2, page_size=10)'],
+            ['HTTP 状态码', String(ceaYjfw.httpStatus ?? '--')],
+            ['总轮询 / 成功', `${ceaYjfw.pollsTotal ?? 0} / ${ceaYjfw.pollsOk ?? 0}`],
+            ['双源对比条数', String(ceaComps.length)]
+          ],
+          jsonTabs: [
+            {
+              label: `双源速度对比 (${ceaComps.length})`,
+              data: ceaComps.length > 0 ? ceaComps : { info: '暂无双源对比记录' }
+            },
+            {
+              label: `最近 5 条主源记录 (${(upstreamPushes.ceaYjfw || []).length}/5)`,
+              data: (upstreamPushes.ceaYjfw && upstreamPushes.ceaYjfw.length > 0)
+                ? upstreamPushes.ceaYjfw
+                : { info: '暂无记录', source: 'CENC yjfw POST', count: 0 }
+            },
+            {
+              label: '主源运行状态',
+              data: ceaYjfw
+            }
+          ],
+          json: ceaYjfw
+        });
+
+        sourceCards.push({
+          ...prBase, id:'source-cea-pr', category:'source',
+          title:'[中转数据源] CEA-PR 省级预警', author:'yjfw.cenc.ac.cn / dzyj.cenc.ac.cn',
+          pillLabel:'中转数据源 · 省级网', desc:`按发布省份独立检查预警版本，正常 ${prCount}。`,
+          jsonTabs:[{label:'各省状态',data:pr.provinces || {}},
+            {label:'最近 5 条省级记录',data:upstreamPushes.ceaPr || []}],
+          json:pr
         });
 
         // 3.3 SASMEX CAP Feed
@@ -2525,7 +2709,9 @@
             ['近期峰值连接', String(peakClients)],
             ['/kma-station 频道', `${counts['kma-station'] ?? 0} 个`],
             ['/kma-eew 频道', `${counts['kma-eew'] ?? 0} 个`],
-            ['/sasmex-eew 频道', `${counts['sasmex-eew'] ?? 0} 个`]
+            ['/sasmex-eew 频道', `${counts['sasmex-eew'] ?? 0} 个`],
+            ['/cea-eew 频道', `${counts['cea-eew'] ?? 0} 个`],
+            ['/cea-pr 频道', `${counts['cea-pr'] ?? 0} 个`]
           ],
           json: { totalClients, peakClients, channelCounts: counts, historyPoints: clientSeries.length }
         }

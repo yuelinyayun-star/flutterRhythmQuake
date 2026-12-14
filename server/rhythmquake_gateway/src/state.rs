@@ -61,6 +61,16 @@ pub struct RuntimeConfig {
     pub sasmex_archive_max_pending_bytes: u64,
     pub sasmex_compare_directory: Option<PathBuf>,
     pub dual_monitor_enabled: bool,
+    pub cea_enabled: bool,
+    pub cea_pr_enabled: bool,
+    pub cea_pr_poll_seconds: f64,
+    pub cea_version_url: String,
+    pub cea_cdn_url: String,
+    pub cea_yjfw_url: String,
+    pub cea_poll_seconds: f64,
+    pub cea_yjfw_poll_seconds: f64,
+    pub cea_archive_directory: Option<PathBuf>,
+    pub cea_archive_max_pending_bytes: u64,
 }
 
 impl RuntimeConfig {
@@ -153,6 +163,32 @@ impl RuntimeConfig {
             dual_monitor_enabled: std::env::var("SASMEX_DUAL_MONITOR_ENABLED")
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(true),
+            cea_enabled: std::env::var("CEA_ENABLED")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true),
+            cea_pr_enabled: std::env::var("CEA_PR_ENABLED")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true),
+            cea_pr_poll_seconds: env_str("CEA_PR_POLL_SECONDS", "31")
+                .parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(31.0).clamp(1.0, 300.0),
+            cea_version_url: env_str("CEA_VERSION_URL", crate::cea::DEFAULT_CEA_VERSION_URL),
+            cea_cdn_url: env_str("CEA_CDN_URL", crate::cea::DEFAULT_CEA_CDN_URL),
+            cea_yjfw_url: env_str("CEA_YJFW_URL", crate::cea::DEFAULT_CEA_YJFW_URL),
+            cea_poll_seconds: env_str("CEA_POLL_SECONDS", "1")
+                .parse::<f64>()
+                .unwrap_or(1.0)
+                .clamp(0.5, 120.0),
+            cea_yjfw_poll_seconds: env_str("CEA_YJFW_POLL_SECONDS", "1")
+                .parse::<f64>()
+                .unwrap_or(1.0)
+                .clamp(0.5, 120.0),
+            cea_archive_directory: env_opt_path("CEA_ARCHIVE_DIRECTORY"),
+            cea_archive_max_pending_bytes: env_str(
+                "CEA_ARCHIVE_MAX_PENDING_BYTES",
+                &(64 * 1024 * 1024).to_string(),
+            )
+            .parse()
+            .unwrap_or(64 * 1024 * 1024),
         }
     }
 
@@ -316,6 +352,26 @@ struct PersistedGatewayState {
     sidesis_recent_upstream_pushes: Vec<Value>,
     #[serde(default)]
     cap_recent_upstream_pushes: Vec<Value>,
+    #[serde(default)]
+    cea_latest_event: Option<Value>,
+    #[serde(default)]
+    cea_latest_fingerprint: Option<String>,
+    #[serde(default)]
+    cea_seen_fingerprints: Vec<String>,
+    #[serde(default)]
+    cea_yjfw_seen_fingerprints: Vec<String>,
+    #[serde(default)]
+    cea_broadcast_fingerprints: Vec<String>,
+    #[serde(default)]
+    cea_recent_upstream_pushes: Vec<Value>,
+    #[serde(default)]
+    cea_yjfw_recent_upstream_pushes: Vec<Value>,
+    #[serde(default)]
+    cea_comparisons: Vec<crate::cea::CeaCompareEntry>,
+    #[serde(default)]
+    cea_events_archived: u64,
+    #[serde(default)]
+    cea_pr: crate::cea_pr::Snapshot,
     #[serde(default)]
     next_post_id: u64,
     #[serde(default)]
@@ -703,13 +759,18 @@ pub struct GatewayState {
     pub sasno_fs: RwLock<SasnoFirestoreState>,
     pub sidesis_io: RwLock<SidesisRealtimeState>,
     pub sasmex_cap: RwLock<SasmexCapState>,
+    pub cea: RwLock<crate::cea::CeaRuntimeState>,
+    pub cea_pr: crate::cea_pr::Provincial,
+    state_save_lock: Mutex<()>,
     pub kma_station_tx: broadcast::Sender<String>,
     pub kma_eew_tx: broadcast::Sender<String>,
     pub sasmex_tx: broadcast::Sender<String>,
+    pub cea_tx: broadcast::Sender<String>,
     pub interknot_tx: broadcast::Sender<String>,
     pub anomaly_archive: BoundedArchive,
     pub sasmex_archive: BoundedArchive,
     pub compare_archive: BoundedArchive,
+    pub cea_archive: BoundedArchive,
     pub proxy_monitor: ProxyProbeMonitor,
     pub http_client: Client,
     pub next_client_id: AtomicU64,
@@ -744,6 +805,12 @@ impl GatewayState {
             8 * 1024 * 1024,
             64 * 1024 * 1024,
         );
+        let cea_archive = BoundedArchive::new(
+            cfg.cea_archive_directory.clone(),
+            "CEA",
+            8 * 1024 * 1024,
+            cfg.cea_archive_max_pending_bytes,
+        );
 
         let http_client = Client::builder()
             .pool_max_idle_per_host(8)
@@ -755,6 +822,7 @@ impl GatewayState {
         let (kma_station_tx, _) = broadcast::channel(256);
         let (kma_eew_tx, _) = broadcast::channel(64);
         let (sasmex_tx, _) = broadcast::channel(64);
+        let (cea_tx, _) = broadcast::channel(64);
         let (interknot_tx, _) = broadcast::channel(128);
 
         let state = Arc::new(Self {
@@ -766,13 +834,18 @@ impl GatewayState {
             sasno_fs: RwLock::new(SasnoFirestoreState::default()),
             sidesis_io: RwLock::new(SidesisRealtimeState::default()),
             sasmex_cap: RwLock::new(SasmexCapState::default()),
+            cea: RwLock::new(crate::cea::CeaRuntimeState::default()),
+            cea_pr: crate::cea_pr::Provincial::default(),
+            state_save_lock: Mutex::new(()),
             kma_station_tx,
             kma_eew_tx,
             sasmex_tx,
+            cea_tx,
             interknot_tx,
             anomaly_archive,
             sasmex_archive,
             compare_archive,
+            cea_archive,
             proxy_monitor: ProxyProbeMonitor::new(),
             http_client,
             next_client_id: AtomicU64::new(1),
@@ -1753,6 +1826,8 @@ impl GatewayState {
         self.spawn_sasno_firestore_poller();
         self.spawn_sidesis_socketio_listener();
         self.spawn_sasmex_cap_poller();
+        self.spawn_cea_dual_poller();
+        self.spawn_cea_pr();
         self.spawn_heartbeat_loop();
         self.spawn_history_saver();
     }
@@ -1844,6 +1919,37 @@ impl GatewayState {
                 cap.recent_upstream_pushes.push_back(item);
             }
         }
+        {
+            let mut cea = self.cea.write().unwrap();
+            self.cea_pr.restore(snap.cea_pr);
+            cea.latest_event = snap.cea_latest_event;
+            cea.latest_fingerprint = snap.cea_latest_fingerprint;
+            cea.events_archived = snap.cea_events_archived;
+            cea.cdn.seen_fingerprints.clear();
+            for fp in snap.cea_seen_fingerprints {
+                cea.cdn.remember_fingerprint(fp);
+            }
+            cea.yjfw.seen_fingerprints.clear();
+            for fp in snap.cea_yjfw_seen_fingerprints {
+                cea.yjfw.remember_fingerprint(fp);
+            }
+            cea.broadcast_fingerprints.clear();
+            for fp in snap.cea_broadcast_fingerprints {
+                cea.remember_broadcast(fp);
+            }
+            cea.cdn.recent_upstream_pushes.clear();
+            for item in snap.cea_recent_upstream_pushes.into_iter().take(RECENT_UPSTREAM_PUSHES_CAP) {
+                cea.cdn.recent_upstream_pushes.push_back(item);
+            }
+            cea.yjfw.recent_upstream_pushes.clear();
+            for item in snap.cea_yjfw_recent_upstream_pushes.into_iter().take(RECENT_UPSTREAM_PUSHES_CAP) {
+                cea.yjfw.recent_upstream_pushes.push_back(item);
+            }
+            cea.comparisons.clear();
+            for c in snap.cea_comparisons.into_iter().take(20) {
+                cea.comparisons.push_back(c);
+            }
+        }
         if let Some(rc) = snap.runtime_config_override {
             let mut cfg = self.config.write().unwrap();
             cfg.kma_enabled = rc.kma_enabled;
@@ -1895,6 +2001,8 @@ impl GatewayState {
     }
 
     pub fn save_persistent_state_to_dir(&self, dir: &Path) {
+        // Provincial and national updates can arrive during the same tick.
+        let _save = self.state_save_lock.lock().unwrap();
         let _ = std::fs::create_dir_all(dir);
         let (kma_latest_pews_event, kma_pews_detail_key, kma_pews_detail_original, kma_accepted_frames) = {
             let kma = self.kma.read().unwrap();
@@ -1931,6 +2039,30 @@ impl GatewayState {
                 cap.latest_fingerprint.clone(),
                 cap.recent_fingerprints.iter().cloned().collect(),
                 cap.recent_upstream_pushes.iter().take(RECENT_UPSTREAM_PUSHES_CAP).cloned().collect(),
+            )
+        };
+        let (
+            cea_latest_event,
+            cea_latest_fingerprint,
+            cea_seen_fingerprints,
+            cea_yjfw_seen_fingerprints,
+            cea_broadcast_fingerprints,
+            cea_recent_upstream_pushes,
+            cea_yjfw_recent_upstream_pushes,
+            cea_comparisons,
+            cea_events_archived,
+        ) = {
+            let cea = self.cea.read().unwrap();
+            (
+                cea.latest_event.clone(),
+                cea.latest_fingerprint.clone(),
+                cea.cdn.seen_fingerprints.iter().cloned().collect(),
+                cea.yjfw.seen_fingerprints.iter().cloned().collect(),
+                cea.broadcast_fingerprints.iter().cloned().collect(),
+                cea.cdn.recent_upstream_pushes.iter().take(RECENT_UPSTREAM_PUSHES_CAP).cloned().collect(),
+                cea.yjfw.recent_upstream_pushes.iter().take(RECENT_UPSTREAM_PUSHES_CAP).cloned().collect(),
+                cea.comparisons.iter().take(20).cloned().collect(),
+                cea.events_archived,
             )
         };
         let runtime_config_override = {
@@ -1974,6 +2106,16 @@ impl GatewayState {
             sasno_recent_upstream_pushes,
             sidesis_recent_upstream_pushes,
             cap_recent_upstream_pushes,
+            cea_latest_event,
+            cea_latest_fingerprint,
+            cea_seen_fingerprints,
+            cea_yjfw_seen_fingerprints,
+            cea_broadcast_fingerprints,
+            cea_recent_upstream_pushes,
+            cea_yjfw_recent_upstream_pushes,
+            cea_comparisons,
+            cea_events_archived,
+            cea_pr: self.cea_pr.snapshot(),
             next_post_id: self.next_post_id.load(Ordering::Relaxed),
             commission_feed,
             runtime_config_override,
@@ -3626,6 +3768,10 @@ impl GatewayState {
                 {
                     let _ = state.sasmex_tx.send(sasmex_hb);
                 }
+                if let Ok(cea_hb) = serde_json::to_string(&state.cea_heartbeat_message()) {
+                    let _ = state.cea_tx.send(cea_hb);
+                }
+                let _ = state.cea_pr.tx.send(state.cea_pr.heartbeat().to_string());
                 state.record_client_count_sample();
             }
         });
@@ -3826,5 +3972,279 @@ mod sasno_identity_tests {
         let (ok, ev) = accept(&mut fs, &rows[2]);
         assert!(ok);
         assert_eq!(ev["eventId"], "1796045821000");
+    }
+
+}
+
+impl GatewayState {
+    // ========================================================================
+    // CEA Dual-Source (dzyj CDN GET + yjfw Origin POST) Pollers & Comparison
+    // ========================================================================
+
+    pub fn cea_heartbeat_message(&self) -> Value {
+        json!({
+            "type": "heartbeat",
+            "source": "cea",
+            "serverTimeUtc": Utc::now().to_rfc3339(),
+        })
+    }
+
+    pub fn latest_cea_client_event(&self) -> Value {
+        self.cea
+            .read()
+            .unwrap()
+            .latest_event
+            .clone()
+            .unwrap_or(Value::Null)
+    }
+
+    pub fn cea_snapshot_payload(&self) -> Value {
+        let cea = self.cea.read().unwrap();
+        json!({
+            "source": "cea",
+            "latest": cea.latest_event.clone().unwrap_or(Value::Null),
+            "recent": cea.recent_events.clone(),
+            "totalFromUpstream": cea.yjfw.total_from_upstream.or(cea.cdn.total_from_upstream),
+            "comparisons": cea.comparisons.iter().cloned().collect::<Vec<_>>(),
+            "updatedAtUtc": Utc::now().to_rfc3339(),
+        })
+    }
+
+    pub fn cea_health_payload(&self, include_admin: bool) -> (Value, bool) {
+        let cfg = self.config.read().unwrap().clone();
+        let cea = self.cea.read().unwrap();
+
+        let cdn_age = cea.cdn.last_poll_at.map(|t| (t.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+        let yjfw_age = cea.yjfw.last_poll_at.map(|t| (t.elapsed().as_secs_f64() * 10.0).round() / 10.0);
+
+        let cdn_ok = cea.cdn.status == "ok" && cdn_age.map(|a| a <= 180.0).unwrap_or(false);
+        let yjfw_ok = cea.yjfw.status == "ok" && yjfw_age.map(|a| a <= 180.0).unwrap_or(false);
+        let healthy = !cfg.cea_enabled || cdn_ok || yjfw_ok;
+
+        let overall_status = if !cfg.cea_enabled {
+            "disabled"
+        } else if cdn_ok && yjfw_ok && cea.version_error.is_none() {
+            "ok"
+        } else if cdn_ok || yjfw_ok {
+            "degraded"
+        } else if cea.cdn.status == "starting" && cea.yjfw.status == "starting" {
+            "starting"
+        } else {
+            "down"
+        };
+
+        let best_latency = match (cea.yjfw.latency_ms, cea.cdn.latency_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let best_age = match (yjfw_age, cdn_age) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let combined_uptime = if !cea.yjfw.history.is_empty() && !cea.cdn.history.is_empty() {
+            ((cea.yjfw.uptime_percent() + cea.cdn.uptime_percent()) * 5.0).round() / 10.0
+        } else if !cea.yjfw.history.is_empty() {
+            (cea.yjfw.uptime_percent() * 10.0).round() / 10.0
+        } else {
+            (cea.cdn.uptime_percent() * 10.0).round() / 10.0
+        };
+
+        let cdn_json = cea.cdn.health_json(cfg.cea_enabled, include_admin, &cfg.cea_cdn_url, cfg.cea_poll_seconds);
+        let yjfw_json = cea.yjfw.health_json(cfg.cea_enabled, include_admin, &cfg.cea_yjfw_url, cfg.cea_yjfw_poll_seconds);
+        let comparisons: Vec<crate::cea::CeaCompareEntry> = cea.comparisons.iter().cloned().collect();
+
+        let mut payload = json!({
+            "status": overall_status,
+            "enabled": cfg.cea_enabled,
+            "httpStatus": cea.yjfw.http_status.or(cea.cdn.http_status),
+            "latencyMs": best_latency,
+            "uptimePercent": combined_uptime,
+            "history": if !cea.yjfw.history.is_empty() {
+                cea.yjfw.history.iter().copied().collect::<Vec<u8>>()
+            } else {
+                cea.cdn.history.iter().copied().collect::<Vec<u8>>()
+            },
+            "lastPollAgeSeconds": best_age,
+            "totalFromUpstream": cea.yjfw.total_from_upstream.or(cea.cdn.total_from_upstream),
+            "eventsArchived": cea.events_archived,
+            "warningVersion": cea.warning_version,
+            "versionError": cea.version_error,
+            "reportVersion": cea.report_version,
+            "lastError": cea.version_error.clone().or_else(|| cea.yjfw.last_error.clone()).or_else(|| cea.cdn.last_error.clone()),
+            "cdn": cdn_json,
+            "yjfw": yjfw_json,
+            "comparisons": comparisons,
+        });
+        if include_admin {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("archive".to_string(), self.cea_archive.status());
+            }
+        }
+        (payload, healthy)
+    }
+
+    pub(crate) fn process_cea_records(
+        &self,
+        source_kind: &str,
+        transport: &str,
+        endpoint: &str,
+        parsed_records: Vec<crate::cea::CeaRecord>,
+        raw_bytes: &[u8],
+        received_at_utc: DateTime<Utc>,
+        update_recent_list: bool,
+    ) -> bool {
+        let mut to_archive: Vec<(crate::cea::CeaRecord, crate::cea::CeaCompareEntry, bool)> = Vec::new();
+        let mut state_changed = false;
+
+        {
+            let mut cea = self.cea.write().unwrap();
+            if update_recent_list && !parsed_records.is_empty()
+                && !crate::cea::older_than(&parsed_records[0].converted, cea.recent_events.first())
+                && !crate::cea::older_than(&parsed_records[0].converted, cea.latest_event.as_ref()) {
+                cea.recent_events = parsed_records.iter().map(|r| r.converted.clone()).collect();
+            }
+
+            let is_first_seed = if source_kind == "cenc-cdn" {
+                cea.cdn.seen_fingerprints.is_empty()
+            } else {
+                cea.yjfw.seen_fingerprints.is_empty()
+            };
+
+            if is_first_seed {
+                for rec in parsed_records.iter().skip(1) {
+                    if source_kind == "cenc-cdn" {
+                        cea.cdn.remember_fingerprint(rec.fingerprint.clone());
+                    } else {
+                        cea.yjfw.remember_fingerprint(rec.fingerprint.clone());
+                    }
+                }
+                if let Some(head) = parsed_records.first() {
+                    if source_kind == "cenc-cdn" {
+                        cea.cdn.remember_fingerprint(head.fingerprint.clone());
+                    } else {
+                        cea.yjfw.remember_fingerprint(head.fingerprint.clone());
+                    }
+                    cea.remember_broadcast(head.fingerprint.clone());
+                    if cea.latest_event.as_ref().is_none_or(|prev| crate::cea::older_than(prev, Some(&head.converted))) {
+                        cea.latest_event = Some(head.converted.clone());
+                        cea.latest_raw_item = Some(head.raw_item.clone());
+                        cea.latest_fingerprint = Some(head.fingerprint.clone());
+                    }
+                    let cmp = cea.upsert_comparison(head, source_kind, received_at_utc);
+                    cea.events_archived += 1;
+                    let push_entry = json!({
+                        "source": source_kind,
+                        "receivedAtUtc": received_at_utc.to_rfc3339(),
+                        "receivedAtCst": crate::cea::format_cst_ms(received_at_utc),
+                        "originTimeCst": head.origin_cst_str,
+                        "eventId": head.event_id,
+                        "recordId": head.id,
+                        "serialNumber": head.serial_number,
+                        "comparison": cmp,
+                        "raw": head.raw_item,
+                        "converted": head.converted,
+                    });
+                    if source_kind == "cenc-cdn" {
+                        cea.cdn.push_recent_upstream(push_entry);
+                    } else {
+                        cea.yjfw.push_recent_upstream(push_entry);
+                    }
+                    to_archive.push((head.clone(), cmp, false));
+                    state_changed = true;
+                }
+            } else {
+                let mut unseen: Vec<crate::cea::CeaRecord> = parsed_records
+                    .into_iter()
+                    .filter(|r| {
+                        if source_kind == "cenc-cdn" {
+                            !cea.cdn.has_seen(&r.fingerprint)
+                        } else {
+                            !cea.yjfw.has_seen(&r.fingerprint)
+                        }
+                    })
+                    .collect();
+                unseen.reverse(); // oldest -> newest
+                for rec in unseen {
+                    if source_kind == "cenc-cdn" {
+                        cea.cdn.remember_fingerprint(rec.fingerprint.clone());
+                    } else {
+                        cea.yjfw.remember_fingerprint(rec.fingerprint.clone());
+                    }
+                    let should_broadcast = !cea.has_broadcast(&rec.fingerprint)
+                        && !crate::cea::older_than(&rec.converted, cea.latest_event.as_ref());
+                    if should_broadcast {
+                        cea.remember_broadcast(rec.fingerprint.clone());
+                        cea.latest_event = Some(rec.converted.clone());
+                        cea.latest_raw_item = Some(rec.raw_item.clone());
+                        cea.latest_fingerprint = Some(rec.fingerprint.clone());
+                    }
+                    let cmp = cea.upsert_comparison(&rec, source_kind, received_at_utc);
+                    cea.events_archived += 1;
+                    let push_entry = json!({
+                        "source": source_kind,
+                        "receivedAtUtc": received_at_utc.to_rfc3339(),
+                        "receivedAtCst": crate::cea::format_cst_ms(received_at_utc),
+                        "originTimeCst": rec.origin_cst_str,
+                        "eventId": rec.event_id,
+                        "recordId": rec.id,
+                        "serialNumber": rec.serial_number,
+                        "comparison": cmp,
+                        "raw": rec.raw_item,
+                        "converted": rec.converted,
+                    });
+                    if source_kind == "cenc-cdn" {
+                        cea.cdn.push_recent_upstream(push_entry);
+                    } else {
+                        cea.yjfw.push_recent_upstream(push_entry);
+                    }
+                    to_archive.push((rec, cmp, should_broadcast));
+                    state_changed = true;
+                }
+            }
+        }
+
+        for (rec, cmp, should_broadcast) in to_archive {
+            let (report, origs, stamp_compact) = crate::cea::build_cea_archive_payload(
+                &rec,
+                transport,
+                endpoint,
+                raw_bytes,
+                received_at_utc,
+                Some(&cmp),
+            );
+            self.cea_archive.submit(report, origs, stamp_compact);
+
+            if should_broadcast {
+                if let Ok(s) = serde_json::to_string(&rec.converted) {
+                    let _ = self.cea_tx.send(s);
+                }
+                let loc = rec
+                    .converted
+                    .get("HypoCenter")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("未知震中");
+                let mag = rec
+                    .converted
+                    .get("Magnitude")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                self.push_commission(
+                    "CEA",
+                    "alert",
+                    format!("【CEA预警】{} M{:.1} (第{}报)", loc, mag, rec.serial_number),
+                    format!(
+                        "首发源 {} · 发震时间 {} (CST)，EventID={}，已同步归档至 TG 云盘队列。",
+                        source_kind, rec.origin_cst_str, rec.event_id
+                    ),
+                    rec.converted.clone(),
+                );
+            }
+        }
+
+        state_changed
     }
 }
