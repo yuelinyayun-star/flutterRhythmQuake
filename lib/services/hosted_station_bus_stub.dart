@@ -14,6 +14,12 @@ class HostedStationBus {
   bool get hasRecentReader =>
       throw UnsupportedError('Android station FFI unavailable');
   int get currentEpoch => 0;
+  void requestNiedPhysical(int epoch, int generation, bool enabled) =>
+      throw UnsupportedError('Android station FFI unavailable');
+  void clearNiedPhysical() =>
+      throw UnsupportedError('Android station FFI unavailable');
+  bool niedPhysicalRequested(int generation) =>
+      throw UnsupportedError('Android station FFI unavailable');
   int get lastEpoch => 0;
   void close() {}
 }

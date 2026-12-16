@@ -1418,7 +1418,10 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
                       ),
                     ),
                     SizedBox(height: _s(6, context)),
-                    _buildLpgmFooter(context),
+                    NiedObservationFooter(
+                      data: _stationData,
+                      scale: _scale(context),
+                    ),
                   ],
                 ),
               ),
@@ -1500,68 +1503,6 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
         message: tsunami,
         scale: _s(1, context),
         maxHeight: constraints.maxHeight,
-      ),
-    );
-  }
-
-  Widget _buildLpgmFooter(BuildContext context) {
-    final maxSva = _stationData.lpgmMaxSva;
-    final maxClass = _stationData.lpgmMaxClass;
-    final svaText = (maxSva != null && maxSva > 0)
-        ? maxSva.toStringAsFixed(3)
-        : '--';
-    final classText = (maxClass != null && maxClass >= 0)
-        ? maxClass.toString()
-        : '--';
-
-    return Container(
-      width: double.infinity,
-      padding: EdgeInsets.fromLTRB(
-        _s(8, context),
-        _s(7, context),
-        _s(8, context),
-        _s(6, context),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(
-            '长周期地震动观测 (beta)',
-            style: TextStyle(
-              color: Colors.white70,
-              fontSize: _s(13, context),
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-          SizedBox(height: _s(4, context)),
-          if (UiScale.isPhone(context))
-            Text(
-              '最大 SVA: $svaText\n最大阶级: $classText',
-              style: TextStyle(
-                color: Colors.white.withValues(alpha: 0.9),
-                fontSize: _s(11.5, context),
-                fontWeight: FontWeight.w600,
-                height: 1.22,
-              ),
-            )
-          else
-            FittedBox(
-              fit: BoxFit.scaleDown,
-              alignment: Alignment.centerLeft,
-              child: Text(
-                '最大 SVA: $svaText    最大阶级: $classText',
-                style: TextStyle(
-                  color: Colors.white.withValues(alpha: 0.9),
-                  fontSize: _s(11.5, context),
-                  fontWeight: FontWeight.w600,
-                  height: 1.22,
-                ),
-                maxLines: 1,
-                overflow: TextOverflow.visible,
-              ),
-            ),
-        ],
       ),
     );
   }
@@ -2501,6 +2442,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
       pAlert?.shindoClass ?? -1,
       _niedDetectUiSignature(data.niedDetect),
       _snetUiSignature(data),
+      data.niedMotion,
       data.lpgmMaxSva?.toStringAsFixed(3) ?? '-',
       data.lpgmMaxClass ?? -1,
     ].join('|');

@@ -3,6 +3,10 @@ import 'native_ka_history.dart';
 
 class NativeStationSummary {
   static bool get supported => false;
+  static (double?, double?, double?) niedPeaks(
+    int count,
+    void Function(Float64List) write,
+  ) => throw UnsupportedError('Native station summary');
   static Map<String, int> get diagnostics => const {};
   NativeStationSummary() {
     throw UnsupportedError('Native station summary');

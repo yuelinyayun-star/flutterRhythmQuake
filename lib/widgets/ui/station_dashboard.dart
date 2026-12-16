@@ -133,6 +133,80 @@ class NiedDetectVisualArea {
   const NiedDetectVisualArea({required this.name, required this.jmaShindo});
 }
 
+class NiedObservationFooter extends StatelessWidget {
+  const NiedObservationFooter({super.key, required this.data, required this.scale});
+
+  final StationSummaryData data;
+  final double scale;
+
+  String _format(double? value) {
+    if (value == null) return '--';
+    return value.toStringAsFixed(value > 0 && value < 0.001 ? 4 : 3);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final (pga, pgv, pgd) = data.niedMotion;
+    final sva = data.lpgmMaxSva;
+    final level = data.lpgmMaxClass;
+    final style = DefaultTextStyle.of(context).style.copyWith(
+      color: Colors.white.withValues(alpha: 0.9),
+      fontSize: 11.5 * scale,
+      fontWeight: FontWeight.w600,
+      fontFeatures: const [FontFeature.tabularFigures()],
+      height: 1.22,
+    );
+    // Reserve each column's full formatted range even when a layer is missing.
+    // The outer scale then depends only on the available width and font.
+    Widget pair(String widthSample, String top, [String? bottom]) {
+      final width = TextPainter.computeWidth(
+        text: TextSpan(text: widthSample, style: style),
+        textDirection: Directionality.of(context),
+        textScaler: MediaQuery.textScalerOf(context),
+      );
+      return SizedBox(
+        width: width.ceilToDouble(),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(top, style: style, maxLines: 1),
+            if (bottom != null) Text(bottom, style: style, maxLines: 1),
+          ],
+        ),
+      );
+    }
+
+    final phone = UiScale.isPhone(context);
+    final gap = SizedBox(width: (phone ? 5 : 10) * scale);
+    return Padding(
+      padding: EdgeInsets.symmetric(
+        horizontal: (phone ? 0 : 8) * scale,
+        vertical: 6 * scale,
+      ),
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        alignment: Alignment.centerLeft,
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            pair(
+              'SVA：1000.000',
+              'SVA：${sva != null && sva > 0 ? sva.toStringAsFixed(3) : '--'}',
+              'LPGM：${level != null && level >= 0 ? level : '--'}',
+            ),
+            gap,
+            pair('PGA：1000.000', 'PGA：${_format(pga)}', 'PGV：${_format(pgv)}'),
+            gap,
+            pair('PGD：0.0000', 'PGD：${_format(pgd)}'),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class StationSummaryData {
   String? preparedUiSignature;
   String? preparedDetectUiSignature;
@@ -140,6 +214,7 @@ class StationSummaryData {
   SeisJsStation? seisJsStation;
   SeisJsStation? seisJsMaxStation;
   NiedStation? niedMaxStation;
+  NiedMotionPeaks niedMotion = noNiedMotion;
   CwaStation? treaMaxStation;
   KmaStation? kmaMaxStation;
   PAlertStation? pAlertMaxStation;

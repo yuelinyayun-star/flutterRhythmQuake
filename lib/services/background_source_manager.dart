@@ -229,6 +229,7 @@ Future<void> _hostedNiedInputs = Future<void>.value();
 Future<void> _hostedNiedOutputs = Future<void>.value();
 
 void _stopHostedNied() {
+  _backgroundNiedMonitor?.setPhysicalLayersEnabled(false);
   _hostedNiedGeneration++;
   _hostedNiedSource = null;
   _hostedNiedSeed=null;
@@ -265,11 +266,15 @@ void _submitHostedNied(
         }
         final seq=++_hostedNiedSequence;
         final event=frame.eventDetection;
+        final motion = source == 'lmoni' || source == 'kmoni'
+            ? _backgroundNiedMonitor?.motion ?? noNiedMotion
+            : frame.motion;
         // Display is not conditional on a recorder window, ACK or disk IO.
         publish({
           'kind':'niedPrepared','source':source,'generation':gen,'sequence':seq,
           'dataTime':frame.dataTime?.toIso8601String(),'count':frame.stationCount,
           'rows':frame.hostedRows!,'signature':frame.layerSignature,
+          'motion': [motion.$1, motion.$2, motion.$3],
           'catalogueVersion':frame.hostedCatalogueVersion,'catalogue':frame.hostedCatalogue!,
           if(prepared!=null) 'rqnd':prepared.$1, if(prepared!=null) 'rqdg':prepared.$2,
           if(event!=null) 'event':{
@@ -376,6 +381,7 @@ Future<bool> reloadBackgroundStationSettings() async {
 /// Apply Android visibility preferences without resetting the event processor.
 Future<void> syncBackgroundStationConnections({required bool uiVisible}) async {
   _backgroundUiVisible = uiVisible;
+  if (!uiVisible) _backgroundNiedMonitor?.setPhysicalLayersEnabled(false);
   _backgroundUiLayersResumeTimer?.cancel();
   _backgroundUiLayersResumeTimer = null;
   if (_backgroundSettings == null) return;
@@ -907,6 +913,7 @@ Future<void> startBackgroundSources({
   onCmtList,
   required void Function(Map<String, dynamic> payload) onAuxData,
   required bool Function() isStationUiVisible,
+  bool Function(int generation)? niedPhysicalRequested,
   bool Function()? isStationHistoryRecording,
   Future<bool> Function(NiedPipelineFrame, {required bool strict})? writeNiedPreparedHistory,
   void Function(String title, String content)? onForegroundNotificationChanged,
@@ -1075,6 +1082,10 @@ Future<void> startBackgroundSources({
   _backgroundHinetAquaCmt = hinetAquaCmt;
   final lmoni = LmoniImageService();
   final niedMonitor = NiedMonitorService();
+  niedMonitor.hostedPhysicalRequest = () =>
+      isStationUiVisible() &&
+      _hostedNiedOwner != null &&
+      niedPhysicalRequested?.call(_hostedNiedGeneration) == true;
   final niedSource = prefs.getString('nied_data_source') ?? 'lmoni';
   _backgroundNiedSource = niedSource;
   final yahoo = NiedYahooService();
@@ -1945,6 +1956,7 @@ Future<void> stopBackgroundSources() async {
     await subscription.cancel();
   }
   _backgroundAuxSubscriptions.clear();
+  _backgroundNiedMonitor?.hostedPhysicalRequest = null;
   _backgroundNiedMonitor?.stop();
   if (_backgroundNiedMonitor != null) NiedBackgroundWorker.instance.stop();
   _backgroundLmoni?.stop();

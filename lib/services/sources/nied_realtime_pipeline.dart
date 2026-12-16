@@ -56,7 +56,9 @@ class NiedPipelineFrame {
     this.hostedReceipt,
     this.hostedCatalogue,
     this.hostedTransitionAt,
+    this.motion = noNiedMotion,
   ]);
+  final NiedMotionPeaks motion;
   final (Uint8List, Uint8List)? yahooDisplay;
   final StationHistoryFrame? yahooArchive;
   final Uint8List? hostedRows;
@@ -981,6 +983,9 @@ class _NiedPipelineOwner {
         receipt,
         _encodedCatalogue,
         transitionAt,
+        source == 'jian' || source == 'whews'
+            ? niedMotionPeaks(stations)
+            : monitor.motion,
       ),
     );
     signals.clear();

@@ -11,17 +11,20 @@ const MAX_TOTAL: usize = 64 * 1024 * 1024;
 const MAX_COUNT: usize = 512;
 struct Bus {
     epoch: u64,
+    nied_physical_generation: Option<u64>,
     bytes: usize,
     frames: VecDeque<Vec<u8>>,
 }
 static BUS: Mutex<Bus> = Mutex::new(Bus {
     epoch: 0,
+    nied_physical_generation: None,
     bytes: 0,
     frames: VecDeque::new(),
 });
 impl Bus {
     fn begin(&mut self) -> u64 {
         self.epoch = self.epoch.wrapping_add(1).max(1);
+        self.nied_physical_generation = None;
         self.bytes = 0;
         self.frames.clear();
         self.epoch
@@ -67,6 +70,28 @@ pub unsafe extern "C" fn rq_hosted_bus_publish(e: u64, src: *const u8, n: u32) -
 pub extern "C" fn rq_hosted_bus_epoch() -> u64 {
     BUS.lock().map(|b| b.epoch).unwrap_or(0)
 }
+// A latest-state request from the reader to the producer. Never enqueue
+// control messages in the one-way station display FIFO.
+#[no_mangle]
+pub extern "C" fn rq_hosted_bus_set_nied_physical(epoch: u64, generation: u64, enabled: u8) -> i32 {
+    let Ok(mut bus) = BUS.lock() else { return -4 };
+    if epoch == 0 || epoch != bus.epoch {
+        return 0;
+    }
+    if enabled != 0 {
+        bus.nied_physical_generation = Some(generation);
+    } else if generation == 0 || bus.nied_physical_generation == Some(generation) {
+        bus.nied_physical_generation = None;
+    }
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn rq_hosted_bus_nied_physical(epoch: u64, generation: u64) -> i32 {
+    let Ok(bus) = BUS.lock() else { return -4 };
+    i32::from(bus.epoch == epoch && bus.nied_physical_generation == Some(generation))
+}
+
 /// The epoch is copied while holding the same mutex as the bytes, including
 /// empty reads. After an asynchronous decode the reader may discard an old epoch.
 /// Positive value: needed/written bytes. A short buffer never consumes a frame.
@@ -130,6 +155,7 @@ mod tests {
     fn overload_explicit_no_eviction() {
         let mut b = Bus {
             epoch: 1,
+            nied_physical_generation: None,
             bytes: 0,
             frames: VecDeque::new(),
         };

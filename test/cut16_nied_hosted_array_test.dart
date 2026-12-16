@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show max;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:flutterrhythmquake/services/sources/nied_monitor.dart';
@@ -39,6 +40,9 @@ void main(){
         await owner.start(source:source,replay:const NiedReplayConfig.disabled(),sensitivity:2,estimate:false);
         await owner.acceptHostedArray(frame,recording:true);
         final got=frames.last;
+        if (source == 'whews') {
+          expect(got.motion, (frame.pga.reduce(max), frame.pgv.reduce(max), null));
+        }
         expect(got.stationCount,n);expect(got.hostedReceipt,ingress);expect(got.dataTime,clock);
         expect(got.yahooArchive!.receivedAt,ingress.toUtc());
         expect(got.yahooArchive!.originalJson,frame.originalJson);
@@ -57,6 +61,7 @@ void main(){
         await owner.acceptHostedArray(WhewsStationFrame(kind:WhewsStationKind.nied,
           source:source,dataTime:clock,transitionAt:end,coordinates:const [],values:const []),recording:true);
         final clear=frames.last;
+        expect(clear.motion, noNiedMotion);
         expect(clear.stationCount,0);expect(clear.hostedReceipt,isNull);expect(clear.hostedTransitionAt,end);
         expect(clear.yahooArchive!.receivedAt,end.toUtc());expect(clear.yahooArchive!.originalJson,isNull);
       } finally{owner.dispose();}

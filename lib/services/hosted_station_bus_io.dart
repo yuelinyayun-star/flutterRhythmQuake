@@ -17,6 +17,27 @@ class HostedStationBus {
   static final _getEpoch = StationCoreLibrary.library
       .lookupFunction<Uint64 Function(), int Function()>('rq_hosted_bus_epoch');
   int get currentEpoch => _getEpoch();
+  static final _setPhysical = StationCoreLibrary.library.lookupFunction<
+    Int32 Function(Uint64, Uint64, Uint8),
+    int Function(int, int, int)
+  >('rq_hosted_bus_set_nied_physical');
+  static final _physical = StationCoreLibrary.library.lookupFunction<
+    Int32 Function(Uint64, Uint64),
+    int Function(int, int)
+  >('rq_hosted_bus_nied_physical');
+
+  void requestNiedPhysical(int epoch, int generation, bool enabled) {
+    final rc = _setPhysical(epoch, generation, enabled ? 1 : 0);
+    if (rc < 0) throw StateError('NIED physical request failed: $rc');
+  }
+
+  void clearNiedPhysical() => requestNiedPhysical(_epoch, 0, false);
+
+  bool niedPhysicalRequested(int generation) {
+    final rc = _physical(_epoch, generation);
+    if (rc < 0) throw StateError('NIED physical read failed: $rc');
+    return rc == 1;
+  }
   static final _begin = StationCoreLibrary.library
       .lookupFunction<Uint64 Function(), int Function()>('rq_hosted_bus_begin');
   static final _send = StationCoreLibrary.library

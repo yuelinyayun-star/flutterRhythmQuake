@@ -27,11 +27,13 @@ class StationSummaryRequest {
     required this.windowEnd,
     this.changed,
     this.niedDisplay,
+    this.niedMotion,
     this.seisjsSummary,
     this.palertSummary,
   });
   final List<NiedStation> nied;
   final NiedDisplayView? niedDisplay;
+  final NiedMotionPeaks? niedMotion;
   final List<KmaStation> kma;
   final List<CwaStation> cwa;
   final List<PAlertStation> palert;
@@ -160,6 +162,7 @@ void _summaryMain(SendPort output) {
   final projection = StationSummaryProjection();
   List<NiedStation> nied = const [];
   NiedDisplayView? niedDisplay;
+  NiedMotionPeaks motion = noNiedMotion;
   List<KmaStation> kma = const [];
   List<CwaStation> cwa = const [];
   List<PAlertStation> palert = const [];
@@ -204,6 +207,7 @@ void _summaryMain(SendPort output) {
       if (update('nied')) {
         nied = r.nied;
         niedDisplay = r.niedDisplay;
+        motion = r.niedMotion ?? niedMotionPeaks(nied);
       }
       if (update('kma')) kma = r.kma;
       if (update('cwa')) cwa = r.cwa;
@@ -218,6 +222,7 @@ void _summaryMain(SendPort output) {
       if (update('snet')) snet = r.snet;
       if (update('lpgm')) lpgm = r.lpgm;
       final result = timedProject(r);
+      result.niedMotion = motion;
       result.processingIsolate = Isolate.current.debugName;
       result.preparedDetectUiSignature = _detectSignature(result.niedDetect);
       result.preparedUiSignature = _uiSignature(result);
@@ -283,6 +288,7 @@ String _uiSignature(StationSummaryData data) {
     data.seisJsStation?.pga.toStringAsFixed(1) ?? '-',
     data.seisJsMaxStation?.intensity.toStringAsFixed(2) ?? '-',
     data.niedMaxStation?.level ?? -1,
+    data.niedMotion,
     data.treaMaxStation?.currentIntensity.toStringAsFixed(1) ?? '-',
     data.kmaMaxStation?.intensity ?? -3,
     data.snetTopStations.isEmpty ? -1 : data.snetTopStations.first.jmaIndex,

@@ -416,6 +416,11 @@ class BackgroundService {
     FlutterBackgroundService().invoke('requestInitialSourceState');
   }
 
+  void setNiedPhysicalLayers(int epoch, int generation, bool enabled) {
+    if (enabled && !_mapUiVisibility.value) return;
+    _stationReader?.requestNiedPhysical(epoch, generation, enabled);
+  }
+
   void requestSourceStatuses() {
     if (!isAndroidConnectionHostedByForegroundService) return;
     FlutterBackgroundService().invoke('requestSourceStatuses');
@@ -1674,6 +1679,7 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
         onCmtList: sendCmtList,
         onAuxData: sendAuxData,
         isStationUiVisible: () => stationUiVisible,
+        niedPhysicalRequested: stationBus?.niedPhysicalRequested,
         isStationHistoryRecording: () => stationHistoryRecording,
         writeNiedPreparedHistory: writeNiedPreparedHistory,
         onForegroundNotificationChanged: scheduleForegroundNotificationUpdate,
@@ -1761,6 +1767,7 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
     final nextStationUiVisible = event?['stationUiVisible'] == true;
     if (stationUiVisible != nextStationUiVisible) {
       stationUiVisible = nextStationUiVisible;
+      if (!stationUiVisible) stationBus?.clearNiedPhysical();
       if (stationUiVisible) flushDormantStationViews();
       notifications._stationBridgeCoalescer?.setPaused(!stationUiVisible);
       unawaited(reloadSources(stationSyncOnly: true));

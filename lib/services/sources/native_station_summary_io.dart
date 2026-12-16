@@ -16,6 +16,30 @@ final class NativeStationSummary implements Finalizable {
     _finalizer.attach(this, _owner, detach: this);
   }
   static bool get supported => StationCoreLibrary.supported;
+  static final _peaks = StationCoreLibrary.library.lookupFunction<
+    Int32 Function(Pointer<Double>, Size),
+    int Function(Pointer<Double>, int)
+  >('rq_station_summary_nied_peaks');
+
+  static (double?, double?, double?) niedPeaks(
+    int count,
+    void Function(Float64List) write,
+  ) {
+    if (count <= 0 || count > 1000000) throw ArgumentError.value(count);
+    final scratch = StationCoreBuffer(count * 3 * sizeOf<Double>());
+    try {
+      final pointer = scratch.pointer.cast<Double>();
+      final rows = pointer.asTypedList(count * 3);
+      write(rows);
+      if (_peaks(pointer, count) != 0) {
+        throw StateError('NIED peak reduction failed');
+      }
+      double? read(int i) => rows[i].isFinite ? rows[i] : null;
+      return (read(0), read(1), read(2));
+    } finally {
+      scratch.dispose();
+    }
+  }
   static final _bindings = _Bindings();
   static final _finalizer = NativeFinalizer(_bindings.destroyPointer);
   static final _emptyNumbers = Float64List(0);

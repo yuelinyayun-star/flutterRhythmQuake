@@ -105,8 +105,24 @@ void main() {
     expect(w.hasRecentReader, isTrue);
     expect(r.next(), isNull);
     final first = r.lastEpoch;
+    await Isolate.run(() {
+      final reader = HostedStationBus.reader();
+      try {
+        reader.requestNiedPhysical(reader.currentEpoch, 1, true);
+      } finally {
+        reader.close();
+      }
+    });
+    expect(w.niedPhysicalRequested(1), isTrue);
+    expect(w.niedPhysicalRequested(2), isFalse);
+    w.clearNiedPhysical();
+    expect(w.niedPhysicalRequested(1), isFalse);
+    r.requestNiedPhysical(first, 1, true);
     w.publish(Uint8List.fromList([1]));
     final replacement = HostedStationBus.writer();
+    expect(replacement.niedPhysicalRequested(1), isFalse);
+    r.requestNiedPhysical(first, 1, true);
+    expect(replacement.niedPhysicalRequested(1), isFalse);
     expect(r.next(), isNull);
     expect(r.lastEpoch, isNot(first));
     expect(() => w.publish(packet), throwsStateError);

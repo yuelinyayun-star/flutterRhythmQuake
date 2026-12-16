@@ -12,6 +12,7 @@ import 'shindo_color_util.dart';
 import 'jp_shindo_scale.dart';
 import 'native_ka_history.dart';
 import 'native_station_image_decoder.dart';
+import 'native_station_summary.dart';
 
 class NiedGifFrame {
   final DateTime dataTime;
@@ -308,6 +309,68 @@ class LmoniImageService {
     _lastGifFrame = gifFrame;
     _gifFrameController.add(gifFrame);
     if (publish) publishStations();
+  }
+
+  NiedFrameScanResult? samplePhysicalPixels(List<int> pixels) {
+    if (pixels.length != _imgW * _imgH || _stations == null) return null;
+    return NiedFrameScanResult(
+      width: _imgW,
+      height: _imgH,
+      samples: [
+        for (final station in _stations!)
+          NiedPixelSample(surfacePosition: _sampleColorPosition(pixels, station)),
+      ],
+    );
+  }
+
+  NiedMotionPeaks motionPeaksFromScans(List<NiedFrameScanResult?> scans) {
+    if (scans.length != 3) throw ArgumentError.value(scans.length, 'layers');
+    final count = _backgroundScanConfigs.length;
+    if (count == 0) return noNiedMotion;
+    final columns = [
+      for (final scan in scans)
+        if (scan != null &&
+            scan.width == _imgW &&
+            scan.height == _imgH &&
+            scan.samples.length == count)
+          scan.samples
+        else
+          null,
+    ];
+    // Each physical palette is monotonic. Reduce station positions first,
+    // then use the same decoder as the individual station observations.
+    double? maximum(List<NiedPixelSample>? samples) {
+      if (samples == null) return null;
+      double? best;
+      for (final sample in samples) {
+        final value = sample.surfacePosition;
+        if (value != null && (best == null || value > best)) best = value;
+      }
+      return best;
+    }
+
+    final positions = NativeStationSummary.supported
+        ? NativeStationSummary.niedPeaks(count, (rows) {
+            var offset = 0;
+            for (var i = 0; i < count; i++) {
+              for (final column in columns) {
+                rows[offset++] = column?[i].surfacePosition ?? double.nan;
+              }
+            }
+          })
+        : (maximum(columns[0]), maximum(columns[1]), maximum(columns[2]));
+    NiedGifObservation? decode(double? position, NiedGifLayer layer) =>
+        position == null
+        ? null
+        : NiedGifValueDecoder.decodeObservationFromPosition(
+            position,
+            layer: layer,
+          );
+    return (
+      decode(positions.$1, NiedGifLayer.peakAcceleration)?.pga,
+      decode(positions.$2, NiedGifLayer.peakVelocity)?.pgv,
+      decode(positions.$3, NiedGifLayer.peakDisplacement)?.pgd,
+    );
   }
 
   void processPhysicalLayerPixels({

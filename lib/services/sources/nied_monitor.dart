@@ -17,7 +17,35 @@ import 'nied_background_worker.dart';
 import 'http_response_bytes.dart';
 import 'station_image_decoder.dart';
 import 'ka_station_history.dart';
-import 'native_ka_history.dart';
+import 'native_station_summary.dart';
+
+typedef NiedMotionPeaks = (double?, double?, double?);
+const NiedMotionPeaks noNiedMotion = (null, null, null);
+
+NiedMotionPeaks niedMotionPeaks(List<NiedStation> stations) {
+  if (stations.isEmpty) return noNiedMotion;
+  if (NativeStationSummary.supported) {
+    return NativeStationSummary.niedPeaks(stations.length, (rows) {
+      var index = 0;
+      for (final station in stations) {
+        rows[index++] = station.pgaObservation?.pga ?? double.nan;
+        rows[index++] = station.pgvObservation?.pgv ?? double.nan;
+        rows[index++] = station.pgdObservation?.pgd ?? double.nan;
+      }
+    });
+  }
+  double? peak(double? previous, double? value) {
+    if (value == null || !value.isFinite || value < 0) return previous;
+    return previous == null || value > previous ? value : previous;
+  }
+  double? pga, pgv, pgd;
+  for (final station in stations) {
+    pga = peak(pga, station.pgaObservation?.pga);
+    pgv = peak(pgv, station.pgvObservation?.pgv);
+    pgd = peak(pgd, station.pgdObservation?.pgd);
+  }
+  return (pga, pgv, pgd);
+}
 
 class NiedReplayConfig {
   final bool enabled;
@@ -514,7 +542,10 @@ class NiedMonitorService extends ChangeNotifier {
   String _sourceName = 'lmoni';
   NiedReplayConfig _replayConfig = const NiedReplayConfig.disabled();
   DateTime? _replayCursorJst;
-  bool _physicalLayersEnabled = false;
+  bool _inferenceUsesPhysicalLayers = false;
+  bool Function()? hostedPhysicalRequest;
+  NiedMotionPeaks _motion = noNiedMotion;
+  NiedMotionPeaks get motion => _motion;
   HttpClient? _client;
 
   /// 回放当前帧时间（供 UI 显示用）
@@ -543,7 +574,8 @@ class NiedMonitorService extends ChangeNotifier {
 
   void stop() {
     _isRunning = false;
-    _physicalLayersEnabled = false;
+    setPhysicalLayersEnabled(false);
+    _motion = noNiedMotion;
     _runGeneration++;
     _timer?.cancel();
     _timer = null;
@@ -583,7 +615,8 @@ class NiedMonitorService extends ChangeNotifier {
   }
 
   void setPhysicalLayersEnabled(bool enabled) {
-    _physicalLayersEnabled = enabled;
+    _inferenceUsesPhysicalLayers = enabled;
+    if (_replayConfig.enabled && !enabled) _motion = noNiedMotion;
   }
 
   Future<void> _tick() async {
@@ -700,12 +733,15 @@ class NiedMonitorService extends ChangeNotifier {
           surfaceWidth = surface.width;
           surfaceHeight = surface.height;
         }
+        final request = hostedPhysicalRequest;
+        if (request != null) setPhysicalLayersEnabled(request());
         imageService.publishStations();
         fetchedAny = true;
         if (_replayConfig.enabled) {
           await _waitForReplaySourceBridgeBackpressure();
         }
-        if (_physicalLayersEnabled &&
+        // Live peaks follow the station feed. Replay retains its event-only requests.
+        if ((!_replayConfig.enabled || _inferenceUsesPhysicalLayers) &&
             (!forwardCatchUp || i == attemptCount - 1)) {
           unawaited(
             _processPhysicalLayers(
@@ -762,6 +798,12 @@ class NiedMonitorService extends ChangeNotifier {
     }
   }
 
+  static const _motionLayers = [
+    NiedGifLayer.peakAcceleration,
+    NiedGifLayer.peakVelocity,
+    NiedGifLayer.peakDisplacement,
+  ];
+
   Future<void> _processPhysicalLayers({
     required DateTime stamp,
     required DateTime receivedAt,
@@ -773,42 +815,53 @@ class NiedMonitorService extends ChangeNotifier {
     }
     _physicalLayerGeneration = generation;
     try {
-      final layerBundle = await _fetchPhysicalLayers(stamp, generation);
-      if (!_isCurrentRun(generation)) return;
-      for (final layer in const [
-        NiedGifLayer.peakAcceleration,
-        NiedGifLayer.peakVelocity,
-        NiedGifLayer.peakDisplacement,
-      ]) {
-        final bytes = layerBundle[layer];
-        if (NativeKaHistorySession.supported) {
-          final surfaceBytes = bytes?.surface;
-          final sampled = surfaceBytes == null
-              ? null
-              : await NiedBackgroundWorker.instance.scanFrame(
-                  surfaceBytes: surfaceBytes,
-                  configs: imageService.backgroundScanConfigs,
-                  configSignature: imageService.backgroundScanConfigSignature,
-                  physicalValues: true,
-                );
-          if (!_isCurrentRun(generation)) return;
-          imageService.processPhysicalLayerSamples(
+      final forInference = _inferenceUsesPhysicalLayers;
+      final bytes = await Future.wait([
+        for (final layer in _motionLayers)
+          _fetchLayerSurfaceBytes(
+            stamp,
             layer: layer,
-            dataTime: stamp,
-            receivedAt: receivedAt,
-            sampled: sampled,
-          );
-          continue;
+            timeout: _surfaceTimeout,
+            generation: generation,
+          ),
+      ]);
+      if (!_isCurrentRun(generation)) return;
+      final scans = <NiedFrameScanResult?>[];
+      for (final surface in bytes) {
+        NiedFrameScanResult? scan;
+        if (surface != null) {
+          if (NativeStationSummary.supported) {
+            scan = await NiedBackgroundWorker.instance.scanFrame(
+              surfaceBytes: surface,
+              configs: imageService.backgroundScanConfigs,
+              configSignature: imageService.backgroundScanConfigSignature,
+              physicalValues: true,
+            );
+          } else {
+            final decoded = await _decodeBytes(surface);
+            if (decoded != null) {
+              scan = imageService.samplePhysicalPixels(decoded.packedRgb);
+            }
+          }
         }
-        final surface = bytes?.surface == null
-            ? null
-            : await _decodeBytes(bytes!.surface!);
         if (!_isCurrentRun(generation)) return;
-        imageService.processPhysicalLayerPixels(
-          layer: layer,
+        scans.add(scan);
+      }
+      // The next station frame carries the completed peaks. A slow response
+      // must neither rewind stations nor run the detector a second time.
+      if (_replayConfig.enabled && !_inferenceUsesPhysicalLayers) return;
+      _motion = imageService.motionPeaksFromScans(scans);
+      if (!forInference ||
+          !_inferenceUsesPhysicalLayers ||
+          imageService.lastFrameTime != stamp) {
+        return;
+      }
+      for (var i = 0; i < _motionLayers.length; i++) {
+        imageService.processPhysicalLayerSamples(
+          layer: _motionLayers[i],
           dataTime: stamp,
           receivedAt: receivedAt,
-          surfacePackedRgb: surface?.packedRgb,
+          sampled: scans[i],
         );
       }
       imageService.publishStations();
@@ -916,38 +969,6 @@ class NiedMonitorService extends ChangeNotifier {
       timeout: timeout,
       generation: generation,
     );
-  }
-
-  Future<Map<NiedGifLayer, _NiedLayerBytes>> _fetchPhysicalLayers(
-    DateTime stamp,
-    int generation,
-  ) async {
-    const layers = [
-      NiedGifLayer.peakAcceleration,
-      NiedGifLayer.peakVelocity,
-      NiedGifLayer.peakDisplacement,
-    ];
-    final results = await Future.wait([
-      for (final layer in layers) _fetchLayerBytes(stamp, layer, generation),
-    ]);
-    return {
-      for (var index = 0; index < layers.length; index++)
-        layers[index]: results[index],
-    };
-  }
-
-  Future<_NiedLayerBytes> _fetchLayerBytes(
-    DateTime stamp,
-    NiedGifLayer layer,
-    int generation,
-  ) async {
-    final surface = await _fetchLayerSurfaceBytes(
-      stamp,
-      layer: layer,
-      timeout: _optionalLayerTimeout,
-      generation: generation,
-    );
-    return _NiedLayerBytes(surface: surface);
   }
 
   Future<_DecodedGifFrame?> _decodeBytes(Uint8List bytes) async {
@@ -1456,6 +1477,7 @@ class NiedMonitorService extends ChangeNotifier {
       _isRunning && _runGeneration == generation;
 
   void _restartRunningRequests() {
+    _motion = noNiedMotion;
     if (!_isRunning) return;
     final previousClient = _client;
     _runGeneration++;
@@ -1535,10 +1557,4 @@ class _DecodedGifFrame {
     required this.width,
     required this.height,
   });
-}
-
-class _NiedLayerBytes {
-  const _NiedLayerBytes({required this.surface});
-
-  final Uint8List? surface;
 }

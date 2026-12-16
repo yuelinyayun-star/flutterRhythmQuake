@@ -21,6 +21,7 @@ class CapturedNiedTransport {
   final order = <String>[];
   final metadataReads = <Duration>[];
   final gifRequests = <String>[];
+  final motionRequests = <String>[];
   Completer<String?>? heldMetadata;
   Completer<Uint8List?>? heldImage;
   Completer<void>? heldClock;
@@ -38,6 +39,10 @@ class CapturedNiedTransport {
       });
     },
     fetchBytes: (url) async {
+      if (!url.endsWith('.jma_s.gif')) {
+        motionRequests.add(url);
+        return null;
+      }
       order.add('gif');
       gifRequests.add(url);
       if (heldImage != null) return heldImage!.future;
@@ -136,6 +141,9 @@ void main() {
       contains('${formatNiedTimeKey(CapturedNiedTransport.first)}.jma_s.gif'),
     );
     expect(transport.monitor.dataFrameTime.value, CapturedNiedTransport.first);
+    final stamp = formatNiedTimeKey(CapturedNiedTransport.first);
+    expect(transport.motionRequests.map((url) => Uri.parse(url).pathSegments.last),
+        ['$stamp.acmap_s.gif', '$stamp.vcmap_s.gif', '$stamp.dcmap_s.gif']);
   });
 
   test(

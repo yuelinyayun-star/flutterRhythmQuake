@@ -522,6 +522,17 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   /// NIED 娴嬬珯鍒楄〃 (浠?lmoni 鍥剧墖瑙ｆ瀽)
 
   List<NiedStation> _niedStations = [];
+  NiedMotionPeaks? _preparedNiedMotion;
+
+  NiedMotionPeaks? get _displayNiedMotion {
+    if (_stationReplayActive) return null;
+    if (_niedStations.isEmpty) return noNiedMotion;
+    if (_nativeNiedPipeline || _niedExclusiveGeneration != null) {
+      return _preparedNiedMotion ?? noNiedMotion;
+    }
+    if (_usesArrayNied) return null;
+    return NiedMonitorService().motion;
+  }
   final List<LatLng> _niedGridCellCenters = []; // kanameishi: 宸茬敾鏍煎瓙涓績鐐?
   final List<LatLng> _kmaGridCellCenters = []; // kanameishi: KMA 宸茬敾鏍煎瓙涓績鐐?
   /// KMA 测站列表
@@ -1273,6 +1284,10 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   }
 
   void _releaseNiedAuthority({bool repaint=true,bool clearCatalogue=false,required String reason}) {
+    if (_niedExclusiveGeneration != null) {
+      _syncHostedPhysicalLayers(false);
+      _preparedNiedMotion = null;
+    }
     final hadView=_niedTypedView!=null;
     _niedTypedView=null;
     _niedRenderedView=null;
@@ -1349,6 +1364,12 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     _niedBusEpoch=epoch;
     _niedLastPreparedSequence=seq;
     _niedStations=rows;
+    final motion = m['motion'];
+    _preparedNiedMotion = motion is List && motion.length == 3
+        ? ((motion[0] as num?)?.toDouble(), (motion[1] as num?)?.toDouble(),
+            (motion[2] as num?)?.toDouble())
+        : noNiedMotion;
+    if (!_showNiedEstimatedEpicenter) _syncHostedPhysicalLayers(false);
     _niedTypedView=view;
     _latestDetectSnapshot=det;
     if(_usesArrayNied){ QuakeMapView.niedArrayFrameTimeNotifier.value=stamp; }
@@ -2603,6 +2624,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
           frame.source != _niedSource)
         return;
       _niedStations = frame.stations;
+      _preparedNiedMotion = frame.motion;
       _latestDetectSnapshot = frame.detection;
       if (frame.source == 'jian' || frame.source == 'whews') {
         QuakeMapView.niedArrayFrameTimeNotifier.value = frame.dataTime;
@@ -3016,6 +3038,14 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     }
   }
 
+  void _syncHostedPhysicalLayers(bool enabled) {
+    final generation = _niedExclusiveGeneration;
+    final epoch = _niedBusEpoch;
+    if (generation == null || epoch == null ||
+        (_niedSource != 'kmoni' && _niedSource != 'lmoni')) return;
+    BackgroundService().setNiedPhysicalLayers(epoch, generation, enabled);
+  }
+
   Future<void> _processNiedSourceEstimation(
     List<NiedStation> stations, {
     required bool hostedNativeInput,
@@ -3025,6 +3055,9 @@ class _QuakeMapViewState extends State<QuakeMapView> {
       _clearNiedSourceEstimationState();
       return;
     }
+    final generation = _niedExclusiveGeneration;
+    final epoch = _niedBusEpoch;
+    final source = _niedSource;
     NiedSourceEstimationResult? result;
     try {
       Future<NiedSourceEstimationResult?> submit() => hostedNativeInput
@@ -3048,11 +3081,18 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     }
     if (!mounted || !_showNiedEstimatedEpicenter || result == null) return;
     final detection = result.detection;
-    // The realtime shindo frame remains the priority. Physical GIF layers are
-    // fetched only while the detector has an actual candidate or source event.
+    // The detector gates physical observations for inference only. Sidebar
+    // peaks follow the live NIED station connection independently.
     if ((_niedSource == 'lmoni' || _niedSource == 'kmoni') &&
         _niedMonitorEnabled) {
-      NiedMonitorService().setPhysicalLayersEnabled(detection.hasActiveEvent);
+      if (source == _niedSource && generation == _niedExclusiveGeneration &&
+          epoch == _niedBusEpoch) {
+        if (generation != null) {
+          _syncHostedPhysicalLayers(detection.hasActiveEvent);
+        } else {
+          NiedMonitorService().setPhysicalLayersEnabled(detection.hasActiveEvent);
+        }
+      }
     }
     // Publishing notifies the existing map/card listeners once per result.
     result.publish();
@@ -4341,6 +4381,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
       );
     }
     if (!_showNiedEstimatedEpicenter) {
+      _syncHostedPhysicalLayers(false);
       _clearNiedSourceDisplayState();
       _clearPAlertSourceEstimation();
     }
@@ -6866,6 +6907,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     final request = StationSummaryRequest(
       nied: update('nied') && typedNied == null ? _displayNied : const [],
       niedDisplay: typedNied,
+      niedMotion: _displayNiedMotion,
       // Strip producer-only hold timers at the view transport boundary.
       kma: update('kma')
           ? [
@@ -6952,6 +6994,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   void _emitPortableStationSummary() {
     if (widget.onStationDataChanged == null || !mounted) return;
     final summary = StationSummaryData();
+    summary.niedMotion = _displayNiedMotion ?? niedMotionPeaks(_displayNied);
 
     for (final s in _displaySeisjs) {
       if (s.region.contains('六分街') || s.region.contains('新艾利都')) {

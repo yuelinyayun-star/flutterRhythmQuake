@@ -248,6 +248,26 @@ impl Summary {
             .sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     }
 }
+/// Reduce interleaved PGA, PGV and PGD independently. The caller owns the
+/// scratch buffer and reads the three results from the first row.
+#[no_mangle]
+pub unsafe extern "C" fn rq_station_summary_nied_peaks(rows: *mut f64, count: usize) -> i32 {
+    if rows.is_null() || count == 0 || count > LIMIT {
+        return -1;
+    }
+    let samples = unsafe { std::slice::from_raw_parts_mut(rows, count * 3) };
+    let mut peaks = [f64::NAN; 3];
+    for row in samples.chunks_exact(3) {
+        for (peak, &value) in peaks.iter_mut().zip(row) {
+            if value.is_finite() && value >= 0.0 {
+                *peak = peak.max(value);
+            }
+        }
+    }
+    samples[..3].copy_from_slice(&peaks);
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn rq_station_summary_abi_version() -> u32 {
     1
