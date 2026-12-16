@@ -119,6 +119,12 @@ class VectorBasemapGpuOverlayController {
 
   bool get isDisposed => _disposed;
 
+  // Direct XYZ tiles need the same projection as locally tiled images.
+  // Both occupy style slots, but only owned resources require cleanup.
+  bool get hasProjectedWeatherRaster =>
+      _slotLayerIds[VectorBasemapGpuLayerSlot.weatherRaster]!.isNotEmpty ||
+      _slotLayerIds[VectorBasemapGpuLayerSlot.temperature]!.isNotEmpty;
+
   bool hasRegisteredImage(String id) => _registeredImages.contains(id);
 
   /// Uploads any missing sprite images to MapLibre's GPU atlas once per style.

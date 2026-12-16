@@ -170,6 +170,7 @@ void main() {
       provider.setController(controller, const TestVSync());
 
       provider.animatedMove(const LatLng(36, 136), 7, continuousFollow: true);
+      expect(MapStateProvider.isFollowingWaves(controller), isTrue);
       await tester.runAsync(
         () => Future<void>.delayed(const Duration(milliseconds: 800)),
       );
@@ -183,6 +184,8 @@ void main() {
 
       expect(zoomAt940ms, greaterThan(zoomAt820ms));
       expect(zoomAt940ms, lessThan(7));
+      provider.pauseAutoZoomForGesture();
+      expect(MapStateProvider.isFollowingWaves(controller), isFalse);
     } finally {
       provider.dispose();
     }

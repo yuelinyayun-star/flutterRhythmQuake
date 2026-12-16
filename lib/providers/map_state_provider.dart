@@ -333,6 +333,11 @@ class MapStateProvider with ChangeNotifier {
   DateTime? _autoZoomResumeAt;
   DateTime? _gestureAutoFollowResumeAt;
   Timer? _moveAnimationTimer;
+  // Each map has its own animation. A cancelled timer also ends the marker
+  // when the user interrupts follow or a different camera policy takes over.
+  static final _waveFollowTimers = Expando<Timer>();
+  static bool isFollowingWaves(MapController controller) =>
+      _waveFollowTimers[controller]?.isActive ?? false;
   MapCameraMode _cameraMode = MapCameraMode.autoFollow;
   bool _isGestureAutoFollowPaused = false;
   final Map<String, DateTime> _lastMoveBySource = {};
@@ -670,8 +675,11 @@ class MapStateProvider with ChangeNotifier {
       }
     }
 
-    tick();
     _moveAnimationTimer = Timer.periodic(frame, (_) => tick());
+    if (continuousFollow) {
+      _waveFollowTimers[_mapController!] = _moveAnimationTimer;
+    }
+    tick();
   }
 
   /// Pick duration/curves from jump size.

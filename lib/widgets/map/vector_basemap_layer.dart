@@ -9,12 +9,15 @@ import 'package:latlong2/latlong.dart';
 import 'package:maplibre/maplibre.dart' as ml;
 
 import '../../core/utils/world_wrap.dart';
+import '../../providers/map_state_provider.dart';
 import '../../services/boundary_service.dart';
 import '../../services/debug/map_drag_trace.dart';
 import '../../services/debug/runtime_rendering_probe.dart';
 import '../../services/vector_basemap_pmtiles.dart';
 import '../../services/vector_basemap_service.dart';
 import 'vector_basemap_gpu_overlays.dart';
+import 'weather_raster_native_style_stub.dart'
+    if (dart.library.ffi) 'weather_raster_native_style.dart' as native_raster;
 
 enum VectorBasemapBackend { mapLibreGpu, cpuCanvas }
 
@@ -579,9 +582,15 @@ class _VectorBasemapLayerState extends State<VectorBasemapLayer> {
     _nativeGestureLongitude = null;
     _lastRequestedCamera = camera;
     _cameraMovePending = true;
+    final update = camera.toCameraUpdate();
+    final followingRaster =
+        _gpuOverlayController?.hasProjectedWeatherRaster == true &&
+        MapStateProvider.isFollowingWaves(controller);
+    final move = followingRaster
+        ? native_raster.moveWeatherCamera(native, update)
+        : native.moveCamera(update);
     unawaited(
-      native
-          .moveCamera(camera.toCameraUpdate())
+      move
           .catchError(
             (Object error) =>
                 debugPrint('MapLibre camera update failed: $error'),

@@ -53,6 +53,8 @@ void main(){
     var pixels=0;
     for(var i=0;i<50 && pixels==0;i++){pixels=await lit();await Future<void>.delayed(const Duration(milliseconds:15));}
     expect(requests,greaterThan(0));expect(pixels,greaterThan(0));
+    expect(ctrl.hasProjectedWeatherRaster, isTrue,
+        reason: 'A visible XYZ layer needs continuous projection even without a release callback');
     bool? received;unawaited(update(samples.keys.last).then((v)=>received=v));
     final retained=<int>[];for(var i=0;i<25 && (newRequests==0 || i<6);i++){retained.add(await lit());await Future<void>.delayed(const Duration(milliseconds:15));}
     expect(received,null);expect(newRequests,greaterThan(0));expect(retained,everyElement(greaterThan(0)));
@@ -64,5 +66,6 @@ void main(){
     expect(style.layers.where((l)=>l.id.startsWith('rq_lyr_')).length,1);
     print('WINDOWS_NATIVE_FRAME_SWAP requests=$requests nextRequests=$newRequests retained=$retained');
     await ctrl.removeGroup('jma_radar_test');
+    expect(ctrl.hasProjectedWeatherRaster, isFalse);
   },timeout:const Timeout(Duration(seconds:50)));
 }

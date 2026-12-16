@@ -5,3 +5,6 @@ typedef NativeRasterAccess = ({
 });
 
 NativeRasterAccess? nativeRasterAccess(ml.StyleController style) => null;
+
+Future<void> moveWeatherCamera(ml.MapController map, ml.CameraUpdate update) =>
+    map.moveCamera(update);

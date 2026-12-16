@@ -428,6 +428,7 @@ class MapLibreMapStateNative extends MapLibreMapState {
 
   @override
   void dispose() {
+    _continuousEnd?.cancel();
     _lifecycle.dispose();
     _disposed = true;
     _animation?.end(CameraAnimationResult.cancelled);
@@ -920,8 +921,29 @@ class MapLibreMapStateNative extends MapLibreMapState {
     );
   }
 
+  Timer? _continuousEnd;
+
+  // Native snaps raster tiles to whole pixels for isolated jumps. Keep the
+  // projection moving across externally timed frames. Only the renderer
+  // phase changes: _submitCamera still reports a programmatic camera move.
+  Future<void> moveContinuousCamera(CameraUpdate update) =>
+      _moveCamera(update, continuous: true);
+
+  void _endContinuousCamera() {
+    if (_continuousEnd == null) return;
+    _continuousEnd!.cancel();
+    _continuousEnd = null;
+    _applyDelta(const mln.CameraDelta(gesturePhase: mln.GesturePhase.end));
+  }
+
   @override
-  Future<void> moveCamera(CameraUpdate update) async {
+  Future<void> moveCamera(CameraUpdate update) =>
+      _moveCamera(update, continuous: false);
+
+  Future<void> _moveCamera(
+    CameraUpdate update, {
+    required bool continuous,
+  }) async {
     final map = _map;
     if (map == null) return;
     final camera = await _cameraOptions(map, update);
@@ -929,7 +951,22 @@ class MapLibreMapStateNative extends MapLibreMapState {
     // A jump would replace a running animation, which then counts as
     // completed, so it is cancelled first.
     _cancelAnimation();
-    await _submitCamera(map, mln.CameraUpdate(camera: camera));
+    var phase = mln.GesturePhase.none;
+    if (continuous && !_gestureActive && !isRenderingPaused) {
+      phase = mln.GesturePhase.update;
+      _continuousEnd?.cancel();
+      // Allow a retarget between consecutive 25 Hz follow sequences.
+      _continuousEnd = Timer(
+        const Duration(milliseconds: 160),
+        _endContinuousCamera,
+      );
+    } else {
+      _endContinuousCamera();
+    }
+    await _submitCamera(
+      map,
+      mln.CameraUpdate(camera: camera, gesturePhase: phase),
+    );
   }
 
   @override
@@ -937,6 +974,7 @@ class MapLibreMapStateNative extends MapLibreMapState {
     CameraUpdate update, {
     CameraAnimation animation = const CameraAnimation.ease(),
   }) async {
+    _endContinuousCamera();
     final map = _map;
     if (map == null) return CameraAnimationResult.cancelled;
     final camera = await _cameraOptions(map, update);
@@ -1121,6 +1159,7 @@ class _NativeGestureCamera implements GestureCameraSink {
 
   @override
   void gestureStart() {
+    _state._endContinuousCamera();
     // Ends a running camera animation or fling as its own move, so that the
     // gesture starts a move of its own with the reason gesture. The runtime
     // reports the end of the cancelled transition only later, once the
