@@ -33,3 +33,37 @@ UnifiedQuakeData testEew(
   isCanceled: canceled,
   isHistory: history,
 );
+
+UnifiedQuakeData testInfo(
+  String source,
+  String id, {
+  String title = '',
+  String? issueType,
+  String? product,
+  String? review,
+  bool canceled = false,
+  int secondsAgo = 0,
+  String report = '',
+  String maxIntensity = '3',
+}) => UnifiedQuakeData(
+  source: source,
+  origin: 0,
+  eventId: id,
+  isEew: false,
+  timeZone: 0,
+  titleText: title,
+  reportNumText: report,
+  useShindo: true,
+  maxIntensity: maxIntensity,
+  className: '',
+  hypocenter: 'test',
+  originTime: testNow.subtract(Duration(seconds: secondsAgo + 60)),
+  reportTime: testNow.subtract(Duration(seconds: secondsAgo)),
+  arrivedAt: testNow.subtract(Duration(seconds: secondsAgo)),
+  isCanceled: canceled,
+  sourcePayload: {
+    if (issueType != null) 'issue': {'type': issueType},
+    if (product != null) 'product': product,
+    if (review != null) 'review': review,
+  },
+);
