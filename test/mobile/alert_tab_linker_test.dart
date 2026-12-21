@@ -45,7 +45,7 @@ void main() {
     await push(tester, [eew('f')]);
     expect(shell.value, MobileTab.reports);
     expect(find.byKey(const ValueKey('alert-banner')), findsOneWidget);
-    expect(find.text('place-f  M6.0'), findsOneWidget);
+    expect(find.text('place-f   M6.0'), findsOneWidget);
 
     // Same alert updated: no second trigger, banner stays.
     await push(tester, [eew('f')]);

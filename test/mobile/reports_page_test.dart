@@ -5,6 +5,7 @@ import 'package:flutterrhythmquake/mobile/reports/report_detail_page.dart';
 import 'package:flutterrhythmquake/mobile/reports/reports_page.dart';
 import 'package:flutterrhythmquake/mobile/state/mobile_feed_scope.dart';
 import 'package:flutterrhythmquake/models/quake_message.dart';
+import 'package:flutterrhythmquake/providers/page_background_provider.dart';
 import 'package:provider/provider.dart';
 
 import 'support/fake_feed.dart';
@@ -27,11 +28,14 @@ void main() {
     source.jmaTsunami.value = [tsunami('t', 'warning')];
   });
 
-  Widget app() => MaterialApp(
-    home: MobileFeedScope(
-      source: source,
-      builder: (_) => ReportsPage(
-        actions: MobileReportActions(showOnMap: (_, r) => shown.add(r.key)),
+  Widget app() => ChangeNotifierProvider(
+    create: (_) => PageBackgroundProvider(),
+    child: MaterialApp(
+      home: MobileFeedScope(
+        source: source,
+        builder: (_) => ReportsPage(
+          actions: MobileReportActions(showOnMap: (_, r) => shown.add(r.key)),
+        ),
       ),
     ),
   );

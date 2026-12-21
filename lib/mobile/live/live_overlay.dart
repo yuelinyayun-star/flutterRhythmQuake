@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -7,16 +9,22 @@ import '../state/mobile_feed.dart';
 import 'alert_view_data.dart';
 import 'live_alert_panel.dart';
 
-/// Everything drawn above the map on the live tab.
+/// Everything drawn above the map on the live tab, laid out like the phone
+/// sketch in `design/mobile-sections-review.html`:
 ///
-/// Calm state: map, a small status capsule, a few round buttons. Alerts
-/// appear from the bottom ([LiveAlertPanel]). The station list and the
-/// information panels are opened on demand instead of always on screen.
-class LiveOverlay extends StatefulWidget {
+/// - top left: connection status;
+/// - left column: station summary (existing widget);
+/// - top right: information carousel (existing widget; it hides itself when
+///   there is nothing to show);
+/// - bottom right: map buttons;
+/// - bottom: alert card ([LiveAlertPanel]).
+///
+/// The map stays visible in every state.
+class LiveOverlay extends StatelessWidget {
   const LiveOverlay({
     super.key,
     required this.stations,
-    required this.infoPanelBuilder,
+    required this.infoPanel,
     required this.onOpenSources,
     required this.onRecenter,
     required this.onOpenHistory,
@@ -25,12 +33,11 @@ class LiveOverlay extends StatefulWidget {
     this.resolver = resolveAppAlert,
   });
 
-  /// Existing station summary (phone mode).
+  /// Existing station summary (phone mode), 76 wide.
   final Widget stations;
 
-  /// Existing information panels (tsunami, volcano, LPGM, CMT, ...), shown
-  /// full width in a bottom sheet.
-  final WidgetBuilder infoPanelBuilder;
+  /// Existing information carousel (detection, tsunami, volcano, ...).
+  final Widget infoPanel;
   final VoidCallback onOpenSources;
   final VoidCallback onRecenter;
   final VoidCallback onOpenHistory;
@@ -40,41 +47,10 @@ class LiveOverlay extends StatefulWidget {
   final int Function() connectedSources;
   final AlertResolver resolver;
 
-  @override
-  State<LiveOverlay> createState() => _LiveOverlayState();
-}
-
-class _LiveOverlayState extends State<LiveOverlay> {
-  bool _stationsOpen = false;
-
-  void _openInfo() => showModalBottomSheet<void>(
-    context: context,
-    isScrollControlled: true,
-    useSafeArea: true,
-    backgroundColor: Colors.transparent,
-    builder: (context) => FractionallySizedBox(
-      heightFactor: .8,
-      child: MobileGlass(
-        radius: 20,
-        color: MobileColors.glassStrong,
-        padding: const EdgeInsets.fromLTRB(12, 8, 12, 12),
-        child: Column(
-          children: [
-            Container(
-              width: 36,
-              height: 4,
-              margin: const EdgeInsets.only(bottom: 8),
-              decoration: BoxDecoration(
-                color: Colors.white30,
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-            Expanded(child: widget.infoPanelBuilder(context)),
-          ],
-        ),
-      ),
-    ),
-  );
+  static const stationsWidth = 76.0;
+  static const infoWidth = 170.0;
+  static const _edge = 12.0;
+  static const _statusHeight = 28.0;
 
   @override
   Widget build(BuildContext context) {
@@ -82,97 +58,94 @@ class _LiveOverlayState extends State<LiveOverlay> {
     final hasAlerts = context.select<ActiveAlertsModel, bool>(
       (m) => !m.isEmpty,
     );
-    return Stack(
-      children: [
-        Positioned(
-          top: padding.top + 8,
-          left: 0,
-          right: 0,
-          child: Center(
-            child: _StatusCapsule(
-              revision: widget.sourceRevision,
-              connected: widget.connectedSources,
-              onTap: widget.onOpenSources,
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final top = padding.top + 8;
+        final columnsTop = top + _statusHeight + 8;
+        final alertTop =
+            constraints.maxHeight -
+            padding.bottom -
+            8 -
+            (hasAlerts ? LiveAlertPanel.compactHeight + 8 : 0);
+        // Same proportions as the old phone layout: the side columns use the
+        // upper part of the map and leave the centre free.
+        final columnsHeight = math.max(
+          0.0,
+          math.min(
+            alertTop - columnsTop - 56,
+            ((constraints.maxHeight - columnsTop) * .5).clamp(264.0, 340.0),
+          ),
+        );
+        final infoWidth = math.min(
+          LiveOverlay.infoWidth,
+          constraints.maxWidth - stationsWidth - _edge * 3 - 40,
+        );
+        return Stack(
+          children: [
+            Positioned(
+              top: top,
+              left: _edge,
+              child: _StatusPill(
+                revision: sourceRevision,
+                connected: connectedSources,
+                onTap: onOpenSources,
+              ),
             ),
-          ),
-        ),
-        Positioned(
-          top: padding.top + 52,
-          left: 12,
-          bottom: padding.bottom + 12,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _RoundButton(
-                key: const ValueKey('live-stations-toggle'),
-                icon: _stationsOpen ? Icons.chevron_left : Icons.sensors,
-                tooltip: _stationsOpen ? '收起测站' : '测站',
-                selected: _stationsOpen,
-                onTap: () => setState(() => _stationsOpen = !_stationsOpen),
+            Positioned(
+              key: const ValueKey('live-stations'),
+              top: columnsTop,
+              left: _edge,
+              width: stationsWidth,
+              height: columnsHeight,
+              child: stations,
+            ),
+            if (infoWidth > 100)
+              Positioned(
+                key: const ValueKey('live-info-panel'),
+                top: columnsTop,
+                right: _edge,
+                width: infoWidth,
+                height: columnsHeight,
+                child: Align(alignment: Alignment.topRight, child: infoPanel),
               ),
-              const SizedBox(height: 8),
-              if (_stationsOpen)
-                Flexible(
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxHeight: MediaQuery.sizeOf(context).height * .45,
-                    ),
-                    child: SizedBox(
-                      key: const ValueKey('live-stations'),
-                      width: 76,
-                      child: widget.stations,
-                    ),
+            AnimatedPositioned(
+              duration: const Duration(milliseconds: 240),
+              curve: Curves.easeOutCubic,
+              right: _edge,
+              bottom: constraints.maxHeight - alertTop + 4,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  MobileRoundButton(
+                    icon: Icons.history,
+                    tooltip: '查看历史',
+                    onTap: onOpenHistory,
                   ),
-                ),
-            ],
-          ),
-        ),
-        // Buttons move out of the way while an alert card is up.
-        AnimatedPositioned(
-          duration: const Duration(milliseconds: 280),
-          curve: Curves.easeOutCubic,
-          right: 12,
-          bottom:
-              padding.bottom +
-              12 +
-              (hasAlerts ? LiveAlertPanel.compactHeight + 24 : 0),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              _RoundButton(
-                icon: Icons.info_outline,
-                tooltip: '信息面板',
-                onTap: _openInfo,
+                  const SizedBox(height: 8),
+                  MobileRoundButton(
+                    icon: Icons.my_location,
+                    tooltip: '回到中心',
+                    onTap: onRecenter,
+                  ),
+                ],
               ),
-              const SizedBox(height: 8),
-              _RoundButton(
-                icon: Icons.history,
-                tooltip: '预警历史',
-                onTap: widget.onOpenHistory,
-              ),
-              const SizedBox(height: 8),
-              _RoundButton(
-                icon: Icons.my_location,
-                tooltip: '回到中心',
-                onTap: widget.onRecenter,
-              ),
-            ],
-          ),
-        ),
-        Positioned(
-          left: 0,
-          right: 0,
-          top: padding.top + 52,
-          bottom: padding.bottom + 8,
-          child: LiveAlertPanel(resolver: widget.resolver),
-        ),
-      ],
+            ),
+            Positioned(
+              left: 0,
+              right: 0,
+              top: columnsTop,
+              bottom: padding.bottom + 8,
+              child: LiveAlertPanel(resolver: resolver),
+            ),
+          ],
+        );
+      },
     );
   }
 }
 
-class _StatusCapsule extends StatelessWidget {
-  const _StatusCapsule({
+class _StatusPill extends StatelessWidget {
+  const _StatusPill({
     required this.revision,
     required this.connected,
     required this.onTap,
@@ -192,74 +165,34 @@ class _StatusCapsule extends StatelessWidget {
           key: const ValueKey('live-status-capsule'),
           onTap: onTap,
           child: MobileGlass(
-            radius: 18,
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 8,
-                  height: 8,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
+            radius: 6,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: SizedBox(
+              height: LiveOverlay._statusHeight,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    Icons.sensors,
+                    size: 14,
                     color: ok
                         ? const Color(0xFF5FDF8F)
                         : const Color(0xFFFF8F00),
                   ),
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  ok ? '监测中 · $count 个来源连线' : '等待来源连线',
-                  style: const TextStyle(
-                    fontSize: 13,
-                    color: MobileColors.textPrimary,
+                  const SizedBox(width: 6),
+                  Text(
+                    ok ? '监测中 · $count 个来源连线' : '等待来源连线',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: Color(0xFFDDDDDD),
+                    ),
                   ),
-                ),
-                const SizedBox(width: 4),
-                const Icon(
-                  Icons.chevron_right,
-                  size: 16,
-                  color: MobileColors.textTertiary,
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         );
       },
     );
   }
-}
-
-class _RoundButton extends StatelessWidget {
-  const _RoundButton({
-    super.key,
-    required this.icon,
-    required this.tooltip,
-    required this.onTap,
-    this.selected = false,
-  });
-  final IconData icon;
-  final String tooltip;
-  final VoidCallback onTap;
-  final bool selected;
-
-  @override
-  Widget build(BuildContext context) => Tooltip(
-    message: tooltip,
-    child: MobileGlass(
-      radius: 22,
-      color: selected ? MobileColors.accentFill : MobileColors.glass,
-      borderColor: selected ? MobileColors.accentBorder : MobileColors.border,
-      child: Material(
-        type: MaterialType.transparency,
-        child: InkWell(
-          onTap: onTap,
-          child: SizedBox.square(
-            dimension: 44,
-            child: Icon(icon, size: 20, color: MobileColors.textPrimary),
-          ),
-        ),
-      ),
-    ),
-  );
 }

@@ -719,7 +719,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
             builder: (context, data, _) =>
                 StationDashboard(data: data, phoneMode: true),
           ),
-          infoPanelBuilder: (_) => ValueListenableBuilder<StationSummaryData>(
+          infoPanel: ValueListenableBuilder<StationSummaryData>(
             valueListenable: _stationDataNotifier,
             builder: (context, data, _) =>
                 ValueListenableBuilder<JmaLpgmBulletin?>(

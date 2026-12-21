@@ -52,22 +52,6 @@ class AlertViewData {
   /// Extra rows (tsunami regions).
   final List<String> lines;
   final bool isTsunami;
-
-  /// Whether local shaking is strong enough to use the full-screen card even
-  /// for a forecast-level EEW: JMA shindo 4+ or intensity (烈度) 6+.
-  bool get strongLocalShaking {
-    final v = local.trim();
-    if (localLabel.contains('震度')) {
-      final n = int.tryParse(v.isEmpty ? '' : v[0]);
-      return n != null && n >= 4;
-    }
-    final n = double.tryParse(v);
-    return n != null && n >= 6;
-  }
-
-  bool get fullScreen =>
-      level == AlertLevel.critical ||
-      (level == AlertLevel.forecast && strongLocalShaking);
 }
 
 /// Resolves the display data of an alert. Called every second while a card
@@ -89,14 +73,14 @@ AlertViewData resolveAppAlert(BuildContext context, MobileAlert alert) =>
         accent: unifiedIntensityClassColor(group.className),
         time: group.reportTime,
         lines: [
-          for (final row in group.rows.take(4))
+          // Every region: the compact card shows the first rows, the pulled
+          // up card lists all of them.
+          for (final row in group.rows)
             [
               row.name,
               if (row.height.isNotEmpty) row.height,
               if (row.arrivalTime.isNotEmpty) row.arrivalTime,
             ].join('  '),
-          if (group.regionCount > 4)
-            '等 ${group.regionCount} 个${group.countLabel}',
         ],
       ),
     };

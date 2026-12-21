@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../../widgets/ui/settings_controls.dart';
 import '../components/mobile_glass.dart';
 import '../live/alert_view_data.dart';
 import '../state/mobile_feed.dart';
@@ -11,13 +12,13 @@ import 'mobile_shell.dart';
 /// When a new alert arrives while another tab is open.
 enum AlertAutoSwitch {
   /// Warnings switch to the live tab; forecasts show a banner. (Default.)
-  warnings('警报级自动切换'),
+  warnings('仅警报级'),
 
   /// Every new alert switches to the live tab.
-  all('全部自动切换'),
+  all('全部预警'),
 
   /// Never switch; always show the banner.
-  never('只显示横幅');
+  never('不切换');
 
   const AlertAutoSwitch(this.label);
   final String label;
@@ -175,65 +176,101 @@ class _AlertBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final color = data.level == AlertLevel.critical
-        ? MobileColors.warning
-        : MobileColors.forecast;
-    return Material(
-      type: MaterialType.transparency,
-      child: InkWell(
-        key: const ValueKey('alert-banner'),
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(16),
-        child: MobileGlass(
-          color: MobileColors.glassStrong,
-          borderColor: color,
-          padding: const EdgeInsets.fromLTRB(12, 10, 4, 10),
-          child: Row(
+    // The live card's title bar, as a one-line banner.
+    final color = switch (data.level) {
+      AlertLevel.critical => MobileColors.warning,
+      AlertLevel.forecast => data.accent,
+      AlertLevel.canceled => MobileColors.canceled,
+    };
+    return MobileGlass(
+      color: MobileColors.panel,
+      borderColor: data.level == AlertLevel.critical
+          ? Colors.red
+          : color.withAlpha(80),
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          key: const ValueKey('alert-banner'),
+          onTap: onTap,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Icon(
-                data.isTsunami ? Icons.waves : Icons.warning_amber_rounded,
-                color: color,
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisSize: MainAxisSize.min,
+              Container(
+                height: 28,
+                color: color.withAlpha(200),
+                padding: const EdgeInsets.only(left: 10),
+                child: Row(
                   children: [
-                    Text(
-                      data.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        color: MobileColors.textSecondary,
+                    Icon(
+                      data.isTsunami ? Icons.waves : Icons.warning_amber,
+                      size: 15,
+                      color: Colors.white,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        data.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: Colors.white,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
-                    Text(
-                      [
-                        data.place,
-                        data.magnitude,
-                      ].where((s) => s.isNotEmpty).join('  '),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w700,
-                        color: MobileColors.textPrimary,
+                    GestureDetector(
+                      key: const ValueKey('alert-banner-dismiss'),
+                      behavior: HitTestBehavior.opaque,
+                      onTap: onDismiss,
+                      child: const SizedBox(
+                        width: 36,
+                        height: 28,
+                        child: Icon(
+                          Icons.close,
+                          size: 16,
+                          color: Colors.white70,
+                        ),
                       ),
                     ),
                   ],
                 ),
               ),
-              const Text(
-                '查看',
-                style: TextStyle(fontSize: 13, color: MobileColors.accent),
-              ),
-              IconButton(
-                key: const ValueKey('alert-banner-dismiss'),
-                onPressed: onDismiss,
-                icon: const Icon(Icons.close, size: 18),
-                color: MobileColors.textTertiary,
+              Padding(
+                padding: const EdgeInsets.fromLTRB(10, 7, 10, 8),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        [
+                          data.place,
+                          data.magnitude,
+                        ].where((s) => s.isNotEmpty).join('   '),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w700,
+                          color: Colors.white,
+                        ),
+                      ),
+                    ),
+                    const Text(
+                      '查看',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: MobileColors.accent,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const Icon(
+                      Icons.chevron_right,
+                      size: 16,
+                      color: MobileColors.accent,
+                    ),
+                  ],
+                ),
               ),
             ],
           ),
@@ -266,33 +303,26 @@ class _AlertAutoSwitchSettingTileState
   Widget build(BuildContext context) {
     return ValueListenableBuilder<AlertAutoSwitch>(
       valueListenable: _preference,
-      builder: (context, mode, _) => Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text(
-            '收到预警时切换到「即时」页',
-            style: TextStyle(fontSize: 14, color: Colors.white),
-          ),
-          const SizedBox(height: 4),
-          const Text(
-            '仅手机界面。不切换时在页面顶部显示横幅，点击后切换。',
-            style: TextStyle(fontSize: 12, color: Colors.white54),
-          ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              for (final option in AlertAutoSwitch.values)
-                MobileFilterChip(
+      builder: (context, mode, _) => SettingsControlRow(
+        title: '收到预警时切换到「即时」页',
+        subtitle: '仅手机界面。不切换时在页面顶部显示横幅，点击后切换。',
+        leading: Icons.sensors,
+        control: Row(
+          children: [
+            for (final option in AlertAutoSwitch.values) ...[
+              if (option != AlertAutoSwitch.values.first)
+                const SizedBox(width: 8),
+              Expanded(
+                child: SettingsGlassAction(
                   key: ValueKey('alert-auto-switch-${option.name}'),
                   label: option.label,
-                  selected: option == mode,
-                  onTap: () => _preference.set(option),
+                  emphasized: option == mode,
+                  onPressed: () => _preference.set(option),
                 ),
+              ),
             ],
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

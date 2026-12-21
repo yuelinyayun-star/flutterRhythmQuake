@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../models/jma_tsunami_list.dart';
 import '../../models/unified_quake_data.dart';
 import '../components/mobile_glass.dart';
+import '../components/mobile_page.dart';
 import '../state/mobile_feed_models.dart';
 import 'report_actions.dart';
 import 'report_view_data.dart';
@@ -33,50 +34,45 @@ class ReportDetailPage extends StatelessWidget {
         MobileReportActions.supportsImage(report);
     return Scaffold(
       backgroundColor: MobileColors.page,
-      appBar: AppBar(
-        backgroundColor: MobileColors.page,
-        foregroundColor: MobileColors.textPrimary,
-        elevation: 0,
-        title: Text(v.sourceLabel, style: const TextStyle(fontSize: 17)),
-      ),
-      body: ListView(
-        padding: EdgeInsets.fromLTRB(
-          16,
-          8,
-          16,
-          MediaQuery.paddingOf(context).bottom + 24,
+      body: MobilePanelPage(
+        title: v.sourceLabel,
+        onBack: () => Navigator.of(context).maybePop(),
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(10, 10, 10, 16),
+          children: [
+            _Header(report: report, data: v),
+            if (canMap || canImage) ...[
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  if (canMap)
+                    Expanded(
+                      child: _ActionButton(
+                        key: const ValueKey('report-show-on-map'),
+                        icon: Icons.near_me_outlined,
+                        label: '在即时地图中查看',
+                        highlight: true,
+                        onTap: () => actions.showOnMap!(context, report),
+                      ),
+                    ),
+                  if (canMap && canImage) const SizedBox(width: 8),
+                  if (canImage)
+                    Expanded(
+                      child: _ActionButton(
+                        key: const ValueKey('report-render-image'),
+                        icon: Icons.image_outlined,
+                        label: '生成事件图',
+                        onTap: () => actions.renderImage!(context, report),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 10),
+            if (event != null) ..._eventFacts(event, v),
+            if (report case TsunamiReport(:final group)) _TsunamiRows(group),
+          ],
         ),
-        children: [
-          _Header(report: report, data: v),
-          const SizedBox(height: 16),
-          if (canMap || canImage)
-            Row(
-              children: [
-                if (canMap)
-                  Expanded(
-                    child: _ActionButton(
-                      key: const ValueKey('report-show-on-map'),
-                      icon: Icons.map_outlined,
-                      label: '在即时地图中查看',
-                      onTap: () => actions.showOnMap!(context, report),
-                    ),
-                  ),
-                if (canMap && canImage) const SizedBox(width: 10),
-                if (canImage)
-                  Expanded(
-                    child: _ActionButton(
-                      key: const ValueKey('report-render-image'),
-                      icon: Icons.image_outlined,
-                      label: '生成事件图',
-                      onTap: () => actions.renderImage!(context, report),
-                    ),
-                  ),
-              ],
-            ),
-          const SizedBox(height: 16),
-          if (event != null) ..._eventFacts(event, v),
-          if (report case TsunamiReport(:final group)) _TsunamiRows(group),
-        ],
       ),
     );
   }
@@ -124,7 +120,7 @@ class ReportDetailPage extends StatelessWidget {
             v.detail,
             style: const TextStyle(
               color: MobileColors.textSecondary,
-              fontSize: 14,
+              fontSize: 13,
               height: 1.5,
             ),
           ),
@@ -144,7 +140,7 @@ class ReportDetailPage extends StatelessWidget {
                     line,
                     style: const TextStyle(
                       color: MobileColors.textSecondary,
-                      fontSize: 14,
+                      fontSize: 13,
                     ),
                   ),
                 ),
@@ -158,6 +154,7 @@ class ReportDetailPage extends StatelessWidget {
 
 final _depthLabel = RegExp(r'^(?:深度|深さ)\s*[:：]?\s*');
 
+/// Same layout as the live alert card: coloured title bar, badge, place.
 class _Header extends StatelessWidget {
   const _Header({required this.report, required this.data});
   final MobileReport report;
@@ -165,64 +162,126 @@ class _Header extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MobileGlass(
-      padding: const EdgeInsets.all(16),
-      borderColor: data.color.withValues(alpha: .45),
-      child: Row(
-        children: [
-          if (report is TsunamiReport)
-            Icon(Icons.waves, size: 56, color: data.color)
-          else
-            MobileIntensityBadge(
-              label: data.intensityLabel,
-              value: data.intensityValue,
-              color: data.color,
-              size: 72,
-            ),
-          const SizedBox(width: 16),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  data.title,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    color: MobileColors.textSecondary,
+    final tsunami = report is TsunamiReport;
+    final params = [
+      if (data.magnitude case final m?) 'M${m.toStringAsFixed(1)}',
+      if (data.depth.isNotEmpty) '深度 ${data.depth}',
+    ].join('   ');
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(10),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: MobileColors.panel,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: data.color.withAlpha(80)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              height: 30,
+              color: data.color.withAlpha(200),
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: Row(
+                children: [
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: data.color,
+                    ),
                   ),
-                ),
-                const SizedBox(height: 4),
-                Text(
-                  data.place,
-                  style: const TextStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w700,
-                    color: MobileColors.textPrimary,
-                  ),
-                ),
-                if (data.magnitude case final m?) ...[
-                  const SizedBox(height: 4),
-                  Text(
-                    'M${m.toStringAsFixed(1)}',
-                    style: const TextStyle(
-                      fontSize: 22,
-                      fontWeight: FontWeight.w800,
-                      color: MobileColors.textPrimary,
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      data.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
                 ],
-                if (report is TsunamiReport && data.detail.isNotEmpty)
-                  Text(
-                    data.detail,
-                    style: const TextStyle(
-                      fontSize: 13,
-                      color: MobileColors.textSecondary,
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.all(10),
+              child: Row(
+                children: [
+                  if (tsunami)
+                    Container(
+                      width: 64,
+                      height: 64,
+                      decoration: BoxDecoration(
+                        color: data.color.withValues(alpha: .12),
+                        borderRadius: BorderRadius.circular(5),
+                        border: Border.all(
+                          color: data.color.withValues(alpha: .4),
+                          width: .8,
+                        ),
+                      ),
+                      child: Icon(Icons.waves, size: 32, color: data.color),
+                    )
+                  else
+                    MobileIntensityBadge(
+                      value: data.intensityValue,
+                      caption: data.intensityLabel,
+                      color: data.color,
+                      size: 64,
+                    ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          data.place,
+                          style: const TextStyle(
+                            fontSize: 17,
+                            fontWeight: FontWeight.w700,
+                            color: Colors.white,
+                            height: 1.2,
+                          ),
+                        ),
+                        if (params.isNotEmpty)
+                          Text(
+                            params,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w500,
+                              color: Colors.white70,
+                              height: 1.4,
+                            ),
+                          ),
+                        if (tsunami && data.detail.isNotEmpty)
+                          Text(
+                            data.detail,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              color: Colors.white70,
+                              height: 1.4,
+                            ),
+                          ),
+                        Text(
+                          data.time,
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: Colors.white38,
+                            height: 1.4,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-              ],
+                ],
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -236,11 +295,11 @@ class _Section extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Container(
     width: double.infinity,
-    padding: const EdgeInsets.all(14),
+    padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
     decoration: BoxDecoration(
-      color: const Color(0x0DFFFFFF),
-      borderRadius: BorderRadius.circular(14),
-      border: Border.all(color: MobileColors.hairline),
+      color: Colors.white.withValues(alpha: .03),
+      borderRadius: BorderRadius.circular(6),
+      border: Border.all(color: MobileColors.border, width: .8),
     ),
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -248,12 +307,12 @@ class _Section extends StatelessWidget {
         Text(
           title,
           style: const TextStyle(
-            fontSize: 13,
-            fontWeight: FontWeight.w600,
-            color: MobileColors.accent,
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
+            color: Colors.white,
           ),
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 6),
         child,
       ],
     ),
@@ -267,27 +326,21 @@ class _FactRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(vertical: 4),
+    padding: const EdgeInsets.symmetric(vertical: 3),
     child: Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         SizedBox(
-          width: 96,
+          width: 88,
           child: Text(
             label,
-            style: const TextStyle(
-              fontSize: 14,
-              color: MobileColors.textTertiary,
-            ),
+            style: const TextStyle(fontSize: 12, color: Colors.white38),
           ),
         ),
         Expanded(
           child: Text(
             value,
-            style: const TextStyle(
-              fontSize: 14,
-              color: MobileColors.textPrimary,
-            ),
+            style: const TextStyle(fontSize: 13, color: Colors.white),
           ),
         ),
       ],
@@ -301,8 +354,8 @@ class _TsunamiRows extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    const head = TextStyle(fontSize: 12, color: MobileColors.textTertiary);
-    const cell = TextStyle(fontSize: 14, color: MobileColors.textPrimary);
+    const head = TextStyle(fontSize: 11, color: Colors.white38);
+    const cell = TextStyle(fontSize: 13, color: Colors.white);
     return _Section(
       title: group.headline.isEmpty ? '海啸区域' : group.headline,
       child: Column(
@@ -341,28 +394,52 @@ class _TsunamiRows extends StatelessWidget {
   }
 }
 
+/// Button in the desktop list's action style (tinted, radius 4).
 class _ActionButton extends StatelessWidget {
   const _ActionButton({
     super.key,
     required this.icon,
     required this.label,
     required this.onTap,
+    this.highlight = false,
   });
   final IconData icon;
   final String label;
   final VoidCallback onTap;
+  final bool highlight;
 
   @override
-  Widget build(BuildContext context) => OutlinedButton.icon(
-    onPressed: onTap,
-    icon: Icon(icon, size: 18),
-    label: Text(label),
-    style: OutlinedButton.styleFrom(
-      foregroundColor: MobileColors.textPrimary,
-      backgroundColor: MobileColors.accentFill,
-      side: const BorderSide(color: MobileColors.accentBorder),
-      padding: const EdgeInsets.symmetric(vertical: 12),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-    ),
-  );
+  Widget build(BuildContext context) {
+    final color = highlight ? MobileColors.accent : Colors.white70;
+    return Material(
+      type: MaterialType.transparency,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(4),
+        child: Ink(
+          height: 38,
+          decoration: BoxDecoration(
+            color: color.withValues(alpha: highlight ? .15 : .06),
+            borderRadius: BorderRadius.circular(4),
+            border: Border.all(color: color.withValues(alpha: .4), width: .8),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(icon, size: 16, color: color),
+              const SizedBox(width: 6),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 13,
+                  color: color,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }

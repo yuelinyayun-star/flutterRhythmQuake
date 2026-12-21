@@ -19,7 +19,7 @@ class MobileShellController extends ValueNotifier<MobileTab> {
 /// (in its weather viewport) while its full-screen weather map is open.
 class MobileShell extends StatefulWidget {
   /// Height of the navigation bar, excluding the bottom safe area.
-  static const navigationBarHeight = 60.0;
+  static const navigationBarHeight = 56.0;
 
   const MobileShell({
     super.key,
@@ -215,13 +215,14 @@ class _MobileNavigationBar extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Same glass as the map overlays (#0007, blur 10, thin top line).
     return ClipRect(
       child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 16, sigmaY: 16),
+        filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
         child: DecoratedBox(
           decoration: const BoxDecoration(
-            color: Color(0xB316191D),
-            border: Border(top: BorderSide(color: Color(0x38FFFFFF))),
+            color: Color(0xB3000000),
+            border: Border(top: BorderSide(color: Color(0x14FFFFFF))),
           ),
           child: Material(
             type: MaterialType.transparency,
@@ -268,20 +269,9 @@ class _NavItem extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final color = selected ? const Color(0xFFE6F4FF) : Colors.white60;
-    Widget iconWidget = AnimatedContainer(
-      duration: const Duration(milliseconds: 180),
-      width: 56,
-      height: 28,
-      decoration: BoxDecoration(
-        color: selected ? const Color(0x2082B1FF) : Colors.transparent,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(
-          color: selected ? const Color(0x5CB5DCFF) : Colors.transparent,
-        ),
-      ),
-      child: Icon(icon, size: 20, color: color),
-    );
+    const accent = Color(0xFF82B1FF);
+    final color = selected ? accent : Colors.white54;
+    Widget iconWidget = Icon(icon, size: 22, color: color);
     if (badge != null) {
       iconWidget = ValueListenableBuilder<int>(
         valueListenable: badge!,
@@ -289,8 +279,9 @@ class _NavItem extends StatelessWidget {
         builder: (context, count, child) => Badge(
           isLabelVisible: count > 0,
           label: Text(count > 99 ? '99+' : '$count'),
-          backgroundColor: const Color(0xFFE53935),
-          offset: const Offset(-4, -2),
+          backgroundColor: const Color(0xFFDF0F0F),
+          textStyle: const TextStyle(fontSize: 9, fontWeight: FontWeight.w700),
+          offset: const Offset(8, -4),
           child: child,
         ),
       );
@@ -304,21 +295,39 @@ class _NavItem extends StatelessWidget {
         onTap: onTap,
         highlightShape: BoxShape.rectangle,
         containedInkWell: true,
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
+        child: Stack(
+          alignment: Alignment.center,
           children: [
-            iconWidget,
-            const SizedBox(height: 4),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 11,
-                color: color,
-                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                shadows: selected
-                    ? const [Shadow(color: Color(0x70A2D2FF), blurRadius: 8)]
-                    : null,
+            // Selected marker: short accent line at the top edge.
+            Positioned(
+              top: 0,
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                width: selected ? 24 : 0,
+                height: 2,
+                decoration: BoxDecoration(
+                  color: accent,
+                  borderRadius: BorderRadius.circular(1),
+                  boxShadow: const [
+                    BoxShadow(color: Color(0x6682B1FF), blurRadius: 6),
+                  ],
+                ),
               ),
+            ),
+            Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                iconWidget,
+                const SizedBox(height: 3),
+                Text(
+                  label,
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: color,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w400,
+                  ),
+                ),
+              ],
             ),
           ],
         ),

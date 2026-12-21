@@ -21,6 +21,7 @@ class ReportViewData {
     required this.intensityValue,
     required this.color,
     this.magnitude,
+    this.depth = '',
     this.event,
   });
 
@@ -33,6 +34,9 @@ class ReportViewData {
   final String intensityValue;
   final Color color;
   final double? magnitude;
+
+  /// Depth as the desktop list writes it ("10km", "極浅"); empty if unknown.
+  final String depth;
 
   /// Unified event for earthquake-type reports (null for tsunami).
   final UnifiedQuakeData? event;
@@ -80,9 +84,23 @@ class ReportViewData {
       intensityLabel: badge.label,
       intensityValue: badge.value,
       color: unifiedIntensityBadgeColor(event),
-      magnitude: event.magnitude >= 0 ? event.magnitude : null,
+      magnitude: event.magnitude > 0 ? event.magnitude : null,
+      depth: event.depth > 0
+          ? '${event.depth.toStringAsFixed(0)}km'
+          : event.depth == 0
+          ? '極浅'
+          : '',
       event: event,
     );
+  }
+
+  /// Magnitude colour of the desktop earthquake list.
+  static Color magnitudeColor(double m) {
+    if (m >= 7) return const Color(0xFFE74C3C);
+    if (m >= 6) return const Color(0xFFE67E22);
+    if (m >= 5) return const Color(0xFFEBC033);
+    if (m >= 4) return const Color(0xFF2E9B5F);
+    return const Color(0xFF4B7BB1);
   }
 
   /// Short label for a filter bucket, matching the desktop list's labels.

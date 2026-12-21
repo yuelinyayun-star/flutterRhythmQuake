@@ -9,17 +9,22 @@ import 'alert_card.dart';
 import 'alert_view_data.dart';
 
 /// Alert area of the live tab. Fills its parent and draws nothing while
-/// there is no active alert, so the map stays quiet.
+/// there is no active alert.
 ///
-/// - forecast: one card at the bottom; several alerts swipe left/right.
-/// - warning or strong local shaking: the card grows to near full screen.
-///   The user can collapse it; it expands again if the alert escalates.
+/// The card always sits at the bottom so the map stays visible. Several
+/// alerts swipe left/right (most severe first). Swiping the card up (or
+/// tapping its title bar) opens the details below it, up to about half the
+/// screen; swiping down closes them.
 class LiveAlertPanel extends StatefulWidget {
   const LiveAlertPanel({super.key, this.resolver = resolveAppAlert});
 
   final AlertResolver resolver;
 
-  static const compactHeight = 206.0;
+  /// Height of the collapsed panel, for laying out the map buttons.
+  static const compactHeight = AlertCard.compactHeight;
+
+  /// Largest share of the available height the pulled-up card may take.
+  static const expandedFraction = .55;
 
   @override
   State<LiveAlertPanel> createState() => _LiveAlertPanelState();
@@ -29,7 +34,8 @@ class _LiveAlertPanelState extends State<LiveAlertPanel> {
   final _pages = PageController();
   String? _currentKey;
   AlertLevel? _topLevel;
-  final _collapsed = <String>{};
+  bool _expanded = false;
+  double _drag = 0;
   Timer? _tick;
 
   @override
@@ -62,6 +68,12 @@ class _LiveAlertPanelState extends State<LiveAlertPanel> {
     return index < 0 ? 0 : index;
   }
 
+  void _goTo(int page) => _pages.animateToPage(
+    page,
+    duration: const Duration(milliseconds: 260),
+    curve: Curves.easeOutCubic,
+  );
+
   @override
   Widget build(BuildContext context) {
     // Listens to active alerts only; report updates do not reach here.
@@ -72,6 +84,7 @@ class _LiveAlertPanelState extends State<LiveAlertPanel> {
     if (alerts.isEmpty) {
       _currentKey = null;
       _topLevel = null;
+      _expanded = false;
       return const SizedBox.shrink();
     }
     final page = _pageFor(alerts);
@@ -82,105 +95,55 @@ class _LiveAlertPanelState extends State<LiveAlertPanel> {
       });
     }
     final data = [for (final a in alerts) widget.resolver(context, a)];
-    String collapseKey(int i) => '${alerts[i].key}:${data[i].level.name}';
-    final expanded =
-        data[page].fullScreen && !_collapsed.contains(collapseKey(page));
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final height = expanded
-            ? constraints.maxHeight * .86
-            : LiveAlertPanel.compactHeight + (alerts.length > 1 ? 16 : 0);
+        final height = _expanded
+            ? constraints.maxHeight * LiveAlertPanel.expandedFraction
+            : LiveAlertPanel.compactHeight;
         return Align(
           alignment: Alignment.bottomCenter,
-          child: AnimatedContainer(
-            key: const ValueKey('live-alert-panel'),
-            duration: const Duration(milliseconds: 280),
-            curve: Curves.easeOutCubic,
-            height: height,
-            child: Column(
-              children: [
-                Expanded(
-                  child: PageView.builder(
-                    controller: _pages,
-                    itemCount: alerts.length,
-                    onPageChanged: (i) =>
-                        setState(() => _currentKey = alerts[i].key),
-                    itemBuilder: (context, i) {
-                      final d = data[i];
-                      final full =
-                          d.fullScreen && !_collapsed.contains(collapseKey(i));
-                      return Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        child: Align(
-                          alignment: Alignment.bottomCenter,
-                          child: full && expanded
-                              ? ExpandedAlertCard(
-                                  key: ValueKey('alert-${alerts[i].key}'),
-                                  data: d,
-                                  onCollapse: () => setState(
-                                    () => _collapsed.add(collapseKey(i)),
-                                  ),
-                                )
-                              : CompactAlertCard(
-                                  key: ValueKey('alert-${alerts[i].key}'),
-                                  data: d,
-                                  onExpand: d.fullScreen
-                                      ? () => setState(
-                                          () =>
-                                              _collapsed.remove(collapseKey(i)),
-                                        )
-                                      : null,
-                                ),
-                        ),
-                      );
-                    },
+          child: GestureDetector(
+            onVerticalDragStart: (_) => _drag = 0,
+            onVerticalDragUpdate: (d) => _drag += d.delta.dy,
+            onVerticalDragEnd: (d) {
+              final v = d.primaryVelocity ?? 0;
+              final up = _drag < -24 || v < -300;
+              final down = _drag > 24 || v > 300;
+              if (up && !_expanded) setState(() => _expanded = true);
+              if (down && _expanded) setState(() => _expanded = false);
+            },
+            child: AnimatedContainer(
+              key: const ValueKey('live-alert-panel'),
+              duration: const Duration(milliseconds: 240),
+              curve: Curves.easeOutCubic,
+              height: height,
+              child: PageView.builder(
+                controller: _pages,
+                itemCount: alerts.length,
+                onPageChanged: (i) =>
+                    setState(() => _currentKey = alerts[i].key),
+                itemBuilder: (context, i) => Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Align(
+                    alignment: Alignment.bottomCenter,
+                    child: AlertCard(
+                      key: ValueKey('alert-${alerts[i].key}'),
+                      data: data[i],
+                      expanded: _expanded,
+                      onToggle: () => setState(() => _expanded = !_expanded),
+                      pageIndex: i,
+                      pageCount: alerts.length,
+                      onPrev: i > 0 ? () => _goTo(i - 1) : null,
+                      onNext: i < alerts.length - 1 ? () => _goTo(i + 1) : null,
+                    ),
                   ),
                 ),
-                if (alerts.length > 1)
-                  _PageDots(count: alerts.length, current: page, data: data),
-              ],
+              ),
             ),
           ),
         );
       },
     );
   }
-}
-
-class _PageDots extends StatelessWidget {
-  const _PageDots({
-    required this.count,
-    required this.current,
-    required this.data,
-  });
-  final int count;
-  final int current;
-  final List<AlertViewData> data;
-
-  @override
-  Widget build(BuildContext context) => SizedBox(
-    height: 16,
-    child: Row(
-      key: const ValueKey('alert-page-dots'),
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        for (var i = 0; i < count; i++)
-          AnimatedContainer(
-            duration: const Duration(milliseconds: 200),
-            margin: const EdgeInsets.symmetric(horizontal: 3),
-            width: i == current ? 16 : 6,
-            height: 6,
-            decoration: BoxDecoration(
-              color: switch (data[i].level) {
-                AlertLevel.critical => const Color(0xFFDF0F0F),
-                AlertLevel.forecast => const Color(0xFFFF8F00),
-                AlertLevel.canceled => Colors.white38,
-              }.withValues(alpha: i == current ? 1 : .55),
-              borderRadius: BorderRadius.circular(3),
-            ),
-          ),
-      ],
-    ),
-  );
 }

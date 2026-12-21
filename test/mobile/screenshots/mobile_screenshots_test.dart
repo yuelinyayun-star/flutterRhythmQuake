@@ -23,6 +23,9 @@ import 'package:flutterrhythmquake/models/eew_event_group.dart';
 import 'package:flutterrhythmquake/models/jma_tsunami_list.dart';
 import 'package:flutterrhythmquake/models/quake_message.dart';
 import 'package:flutterrhythmquake/models/unified_quake_data.dart';
+import 'package:flutterrhythmquake/providers/page_background_provider.dart';
+import 'package:flutterrhythmquake/widgets/ui/app_page_background.dart';
+import 'package:flutterrhythmquake/widgets/ui/station_dashboard.dart';
 import 'package:flutterrhythmquake/widgets/ui/mobile_eew_card_presentation.dart';
 import 'package:provider/provider.dart';
 
@@ -310,7 +313,66 @@ class _GridPainter extends CustomPainter {
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
 
+/// Stand-in for the app's information carousel (built in main_screen from
+/// live services), drawn with the same frame: black 45%, radius 10.
+class _InfoPanelStandIn extends StatelessWidget {
+  const _InfoPanelStandIn();
+
+  @override
+  Widget build(BuildContext context) {
+    // The real carousel hides itself when it has nothing to show.
+    if (context.select<ActiveAlertsModel, bool>((m) => m.isEmpty)) {
+      return const SizedBox.shrink();
+    }
+    const head = TextStyle(
+      fontSize: 13,
+      fontWeight: FontWeight.w700,
+      color: Colors.white,
+    );
+    const row = TextStyle(fontSize: 12, color: Colors.white70, height: 1.6);
+    return Container(
+      padding: const EdgeInsets.fromLTRB(10, 10, 10, 8),
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: .45),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: Colors.white12, width: .5),
+      ),
+      child: const Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('地震检出', style: head),
+          SizedBox(height: 8),
+          Text(
+            '強い揺れを検出',
+            style: TextStyle(fontSize: 12, color: Color(0xFFFF4545)),
+          ),
+          Text('石川县（5弱）', style: row),
+          SizedBox(height: 6),
+          Text(
+            '揺れを検出',
+            style: TextStyle(fontSize: 12, color: Color(0xFFFF8F00)),
+          ),
+          Text('富山县（3）\n新潟县（3）\n福井县（2）', style: row),
+          Divider(color: Colors.white24, height: 14),
+          Text(
+            'NIED 检出  1 / 2   (示意)',
+            style: TextStyle(fontSize: 10, color: Colors.white38),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 Widget _phoneApp(FakeSource source, MobileShellController shell) {
+  return ChangeNotifierProvider(
+    create: (_) => PageBackgroundProvider(),
+    child: _app(source, shell),
+  );
+}
+
+Widget _app(FakeSource source, MobileShellController shell) {
   return MaterialApp(
     debugShowCheckedModeBanner: false,
     theme: ThemeData(
@@ -333,8 +395,11 @@ Widget _phoneApp(FakeSource source, MobileShellController shell) {
               children: [
                 const _MapPlaceholder(),
                 LiveOverlay(
-                  stations: const SizedBox(),
-                  infoPanelBuilder: (_) => const SizedBox(),
+                  stations: StationDashboard(
+                    data: StationSummaryData(),
+                    phoneMode: true,
+                  ),
+                  infoPanel: const _InfoPanelStandIn(),
                   onOpenSources: () {},
                   onRecenter: () {},
                   onOpenHistory: () {},
@@ -359,6 +424,21 @@ Widget _phoneApp(FakeSource source, MobileShellController shell) {
   );
 }
 
+/// The page background image loads and decodes asynchronously; let it finish
+/// so screenshots match the device.
+Future<void> _settle(WidgetTester tester) async {
+  await tester.pumpAndSettle();
+  await tester.runAsync(() async {
+    await AppPageBackground.cachedBytes();
+    await Future<void>.delayed(const Duration(milliseconds: 300));
+  });
+  await tester.pump();
+  await tester.runAsync(
+    () => Future<void>.delayed(const Duration(milliseconds: 300)),
+  );
+  await tester.pumpAndSettle();
+}
+
 void main() {
   setUpAll(() async {
     if (_enabled) await _loadFonts();
@@ -379,7 +459,7 @@ void main() {
     tester.view.viewPadding = const FakeViewPadding(top: 141, bottom: 102);
     addTearDown(tester.view.reset);
     await tester.pumpWidget(_phoneApp(source, shell));
-    await tester.pumpAndSettle();
+    await _settle(tester);
     await expectLater(
       find.byType(MaterialApp),
       matchesGoldenFile('$_out/$name.png'),
@@ -396,6 +476,23 @@ void main() {
   testWidgets('3 live warning (large quake, several EEWs)', (t) async {
     source.liveEvents = [_jmaWarning(), _scForecast()];
     await shot(t, '3_live_warning');
+  }, skip: !_enabled);
+
+  testWidgets('3b live warning, card pulled up', (t) async {
+    source.liveEvents = [_jmaWarning(), _scForecast()];
+    t.view.physicalSize = const Size(1170, 2532);
+    t.view.devicePixelRatio = 3;
+    t.view.padding = const FakeViewPadding(top: 141, bottom: 102);
+    t.view.viewPadding = const FakeViewPadding(top: 141, bottom: 102);
+    addTearDown(t.view.reset);
+    await t.pumpWidget(_phoneApp(source, shell));
+    await t.pumpAndSettle();
+    await t.tap(find.byKey(const ValueKey('alert-expand')).first);
+    await t.pumpAndSettle();
+    await expectLater(
+      find.byType(MaterialApp),
+      matchesGoldenFile('$_out/3b_live_warning_details.png'),
+    );
   }, skip: !_enabled);
 
   testWidgets('4 live tsunami warning', (t) async {
@@ -436,23 +533,26 @@ void main() {
     addTearDown(t.view.reset);
     final report = CatalogReport(_catalog()['cencEqlist']!.first, 'cencEqlist');
     await t.pumpWidget(
-      MaterialApp(
-        debugShowCheckedModeBanner: false,
-        theme: ThemeData(
-          brightness: Brightness.dark,
-          fontFamily: 'MPLUSRounded1c',
-          fontFamilyFallback: const ['CJKFallback'],
-        ),
-        home: ReportDetailPage(
-          report: report,
-          actions: MobileReportActions(
-            showOnMap: (_, _) {},
-            renderImage: (_, _) {},
+      ChangeNotifierProvider(
+        create: (_) => PageBackgroundProvider(),
+        child: MaterialApp(
+          debugShowCheckedModeBanner: false,
+          theme: ThemeData(
+            brightness: Brightness.dark,
+            fontFamily: 'MPLUSRounded1c',
+            fontFamilyFallback: const ['CJKFallback'],
+          ),
+          home: ReportDetailPage(
+            report: report,
+            actions: MobileReportActions(
+              showOnMap: (_, _) {},
+              renderImage: (_, _) {},
+            ),
           ),
         ),
       ),
     );
-    await t.pumpAndSettle();
+    await _settle(t);
     await expectLater(
       find.byType(MaterialApp),
       matchesGoldenFile('$_out/6_report_detail.png'),
@@ -485,7 +585,7 @@ void main() {
       ],
     };
     source.tick();
-    await t.pumpAndSettle();
+    await _settle(t);
     await expectLater(
       find.byType(MaterialApp),
       matchesGoldenFile('$_out/7_banner_on_reports.png'),

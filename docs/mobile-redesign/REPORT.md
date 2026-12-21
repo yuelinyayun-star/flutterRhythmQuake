@@ -18,6 +18,19 @@
 
 另有 39f7198：截圖、本回報、詳情頁小修正，以及把 `flutter test test/mobile` 加進 Android CI。
 
+**風格修正（依專案負責人的回饋）**：第一版用了大字、大圓角和全螢幕卡片，和專案既有風格不一致，已改成桌面元件的樣式，並且地圖一直可見：
+
+| 部分 | 改成 |
+|---|---|
+| 預警卡 | 桌面預警模組的樣式：彩色標題列（顏色依最大震度，警報加紅框和紅光）、深色內容、左側淡色震度方塊。不再有全螢幕卡片，警報和本地強震也是底部卡片 |
+| 卡片詳情 | 往上滑（或點標題列）展開到最多約半個螢幕，顯示本地預估、S 波倒數和參數；往下滑收起。多個預警在標題列顯示「1/2」和左右箭頭，也可以左右滑 |
+| 即時分頁版面 | 照 `design/mobile-sections-review.html`：左側常駐測站卡（既有的 `StationDashboard`），右上常駐資訊輪播（既有的 `_buildRightInfoDrawer`，沒內容時自己隱藏），右下圓形按鈕（桌面樣式），左上連線狀態 |
+| 情報列表 | 桌面地震列表的行樣式：依震度著色的細框、淡色震度方塊、地名、時間、規模（依桌面的規模配色）、深度、來源標籤。篩選標籤用桌面列表的小方標籤 |
+| 情報頁和詳情頁 | 背景用設定頁的同一張背景圖，內容放在桌面列表色的面板裡；詳情頁頂部是預警卡同款的標題列 |
+| 底部導覽 | 仍是 4 個分頁（依你的選擇），改成地圖疊加層用的深色玻璃、細上邊線，選中項用 `#82B1FF` 和頂部短線 |
+| 頂部橫幅 | 預警卡標題列的樣式 |
+| 設定項 | 用設定頁自己的 `SettingsControlRow` 和 `SettingsGlassAction` |
+
 ### 程式架構
 
 ```
@@ -28,7 +41,8 @@ lib/mobile/
                   mobile_feed_models.dart、mobile_feed_scope.dart
   live/           live_overlay.dart、live_alert_panel.dart、alert_card.dart、alert_view_data.dart
   reports/        reports_page.dart、report_detail_page.dart、report_view_data.dart、report_actions.dart
-  components/     mobile_glass.dart（毛玻璃、震度方塊、篩選標籤）
+  components/     mobile_glass.dart（配色、玻璃、震度方塊、標籤、圓形按鈕）
+                  mobile_page.dart（背景圖＋面板的頁面框架）
   notifications/  mobile_notification_channels.dart（尚未接入）
 ```
 
@@ -43,9 +57,9 @@ lib/mobile/
 - **地圖只有一個實例**，放在「即時」分頁。切到其他分頁時用 `Offstage` 隱藏，並用 `TickerMode` 暫停動畫；氣象分頁開啟氣象地圖時，重用同一個地圖。
 - **狀態拆分**：`ActiveAlertsModel` = 進行中的 EEW，加上進行中（pinned）的海嘯警報和注意報，依嚴重程度排序；`ReportFeedModel` = 目錄、情報電文（含火山）、海嘯情報、24 小時內結束的 EEW，依時間排序。兩者只在自己的內容或版本改變時才通知。即時分頁用 `context.select<ActiveAlertsModel>`，情報分頁用 `context.select<ReportFeedModel>`，有測試確認預警更新不會讓情報列表重繪，反之亦然。
 - **即時分頁**：
-  - 平時：全螢幕地圖，頂部膠囊「監測中 · N 個來源連線」（點開是原本的來源狀態對話框）。測站列可收合（預設收起）。資訊面板（海嘯、火山、長週期、CMT 等原本的右側面板）改成按 ⓘ 後從底部全寬顯示，不再用 FittedBox 縮小。
-  - 預報：底部卡片，顯示地點、規模、深度、最大震度、本地預估、S 波倒數。多個事件可以左右滑動，下方圓點依等級著色。
-  - 警報、大海嘯警報或本地強震：卡片擴展到接近全螢幕，倒數和本地預估最大。可以收起；如果等級升高會再次展開；更嚴重的事件會切到第一頁。
+  - 地圖在所有狀態下都看得到。左上是連線狀態（點開是原本的來源狀態對話框），左側常駐測站卡，右上常駐資訊輪播（海嘯、火山、長週期、CMT、地震檢出等原本的右側面板，以 170 寬原尺寸顯示，不用 FittedBox 縮小；沒內容時隱藏），右下是「查看歷史」和「回到中心」。
+  - 有預警時：底部一張預警卡，顯示最大震度、地點、規模、深度、時刻，右側是 S 波倒數秒數和本地預估。多個預警左右切換，最嚴重的在第一頁，更嚴重的新預警會跳回第一頁。
+  - 往上滑卡片（或點標題列）展開詳情，最多約佔可用高度的 55%；往下滑或再點一次收起。警報級和本地強震不會自動蓋住地圖。
   - 卡片文字重用 `MobileEewCardPresentation`（Android 應用外預警卡片用的同一套），本地預估用現有的原生函式，倒數用 `QuakeProvider.unifiedSCountdown`。
 - **情報分頁**：時間排序的列表，用篩選標籤切換來源（全部、預警記錄、情報、海嘯、火山、CENC、JMA、CWA、USGS 等，只顯示有資料的來源）。篩選只影響這個畫面，不會改全域的來源設定。點一條進入詳情頁。
 - **詳情頁不建立地圖**。「在即時地圖中查看」會切到即時分頁，並用 `MapStateProvider.selectHistoryEvent` 聚焦該事件；「生成事件圖」開啟現有的 `EventRenderPage`（靜態圖）。
@@ -58,7 +72,7 @@ lib/mobile/
 - 外殼：4 個分頁、地圖只建立一次、隱藏時 TickerMode 關閉、返回鍵回到即時分頁、紅點。
 - 狀態：分類與排序、只在內容改變時通知、未讀數。
 - 情報：篩選、詳情頁、在地圖中查看。
-- 即時：平時、預報、多事件滑動、警報展開與收起、本地強震展開、更嚴重的預警搶到第一頁、海嘯警報、預警結束後畫面恢復安靜、橫向短螢幕不溢出。
+- 即時：平時（測站和資訊面板常駐）、預報卡在底部、多事件滑動、警報也維持底部卡、上滑展開不超過半屏、下滑和按鈕收起、本地強震不自動展開、更嚴重的預警搶到第一頁、海嘯警報、預警結束後畫面恢復安靜、橫向短螢幕展開不溢出。
 - 聯動：自動切換和橫幅、三種設定、新情報不打斷使用者、通知頻道分類。
 
 **靜態分析**：`flutter analyze lib` 的錯誤數和改版前一樣（7 個，都在 `lib/services/debug/map_aux_trace.dart`，原本就有）。`lib/mobile` 沒有任何問題。
@@ -75,12 +89,13 @@ lib/mobile/
 | `1_live_calm.png` | 平時 |
 | `2_live_forecast_multi.png` | 預報級，兩個事件 |
 | `3_live_warning.png` | 大地震，有多報預警（JMA 警報，另有一個預報級事件） |
+| `3b_live_warning_details.png` | 同上，卡片往上滑展開詳情 |
 | `4_live_tsunami_warning.png` | 大海嘯警報 |
 | `5_reports_list.png` | 只有情報、沒有預警 |
 | `6_report_detail.png` | 情報詳情 |
 | `7_banner_on_reports.png` | 正在看情報時收到預報級預警 |
 
-截圖用的是真實的顯示程式碼和 App 字型，事件資料是手寫的接近真實的樣本。**地圖是深色佔位圖**，因為 MapLibre 需要真機。時間顯示為 UTC+0，因為測試環境的系統時區是 UTC。重新產生的方法：`RQ_SCREENSHOTS=1 flutter test --update-goldens test/mobile/screenshots/mobile_screenshots_test.dart`。
+截圖用的是真實的顯示程式碼和 App 字型，事件資料是手寫的接近真實的樣本。**地圖是深色佔位圖**，因為 MapLibre 需要真機。左側測站卡是真實的 `StationDashboard`（沒有資料所以顯示「--」）；**右上「地震檢出」是示意框**，因為真實的資訊輪播在 `main_screen` 裡依賴即時服務，測試環境建不出來。時間顯示為 UTC+0，因為測試環境的系統時區是 UTC。重新產生的方法：`RQ_SCREENSHOTS=1 flutter test --update-goldens test/mobile/screenshots/mobile_screenshots_test.dart`。
 
 **桌面版**：`main_screen.dart` 的改動都在 `isPhone` 分支裡，非手機時的條件結果和原本相同；`settings_page.dart` 的新設定項只在手機版面出現。**但沒有實際在 Windows 上執行確認。**
 
@@ -102,7 +117,6 @@ lib/mobile/
    要我做、交給 Codex 做，還是等它的重構完成再接？
 2. **分類規則**（目前的實作，請確認）：
    - 海嘯：大海嘯警報和海嘯警報算警報級，海嘯注意報算預報級，海嘯預報和情報只進情報列表。
-   - 本地強震：本地預估震度 4 以上，或烈度 6 以上，預報級預警也會用全螢幕卡片。
    - 結束的 EEW 在情報列表保留 24 小時。
 3. **即時分頁不再顯示地震情報卡片**（震度速報、火山情報等），這些只出現在情報分頁。這是規格要求的，但和原本的手機行為不同，請確認。
 4. **排序規則放在 Dart**：預警依等級排序、情報依時間排序，目前寫在 UI 層。AGENTS.md 要求業務策略遷到 Rust。現有的 `NativeMobileEewPopup.select`（應用外卡片選哪一個）和 `internationalListOrder`（桌面列表的海嘯和目錄排序）可以考慮統一給手機端使用。
