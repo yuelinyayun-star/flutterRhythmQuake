@@ -1,0 +1,40 @@
+name: Deploy RhythmQuake Rust gateway
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rhythmquake-rust-gateway-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy verified main on the gateway server
+        env:
+          SSHPASS: ${{ secrets.RHYTHMQUAKE_SSH_PASSWORD }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq sshpass
+          host=64.90.20.78
+          known_hosts="$RUNNER_TEMP/gateway-known-hosts"
+          ssh-keyscan -T 10 -t ed25519 "$host" > "$known_hosts"
+          fingerprint="$(ssh-keygen -lf "$known_hosts" | awk '{print $2}')"
+          test "$fingerprint" = 'SHA256:c3XvPjgSy6QN5WT2RzlyJuLR6C6p8/WksJ2wYyfcuDw'
+          sshpass -e ssh -T -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$known_hosts" -o ConnectTimeout=15 "root@$host" "bash -s -- '$EXPECTED_SHA'" < server/rhythmquake_gateway/ops/deploy_gateway.sh
+      - name: Verify public health routes
+        run: |
+          set -euo pipefail
+          for route in health sasmex/health jma/health; do
+            printf '%s ' "$route"
+            curl -fsS --retry 3 --max-time 15 "https://ws.yuelinrhythm.top/$route" | python3 -c 'import sys,json; x=json.load(sys.stdin); print(json.dumps({k:x[k] for k in ("source","status","healthy","connected","enabled","latencyMs","lastFrameAgeSeconds") if k in x},ensure_ascii=False))'
+          done
