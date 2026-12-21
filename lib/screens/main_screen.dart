@@ -43,7 +43,6 @@ import '../mobile/live/live_overlay.dart';
 import '../mobile/reports/report_actions.dart';
 import '../mobile/reports/reports_page.dart';
 import '../mobile/state/mobile_feed_scope.dart';
-import '../widgets/ui/mobile_sections.dart';
 import '../widgets/ui/mobile_weather_home.dart';
 import '../widgets/ui/desktop_weather_home.dart';
 import '../widgets/ui/weather_home_bento.dart';
@@ -921,65 +920,6 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
                 ),
         );
       },
-    );
-  }
-
-  Widget _buildPhoneActions(BuildContext context) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        _buildPhoneActionButton(
-          context,
-          icon: Icons.my_location,
-          tooltip: '回到中心',
-          onPressed: () =>
-              context.read<MapStateProvider>().moveToSystemDefaultView(),
-        ),
-        const SizedBox(width: 7),
-        _buildPhoneActionButton(
-          context,
-          icon: Icons.history,
-          tooltip: '查看历史',
-          onPressed: () => _scaffoldKey.currentState?.openDrawer(),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildPhoneActionButton(
-    BuildContext context, {
-    required IconData icon,
-    required VoidCallback onPressed,
-    String? tooltip,
-    Color color = Colors.blueAccent,
-    double? buttonSize,
-    double? iconSize,
-  }) {
-    final scale = UiScale.phone(context);
-    double s(double value) => value * scale;
-    final resolvedButtonSize = buttonSize ?? s(36);
-    final resolvedIconSize = iconSize ?? s(20);
-    return Tooltip(
-      message: tooltip ?? '',
-      child: RepaintBoundary(
-        child: ClipOval(
-          child: BackdropFilter(
-            filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
-            child: Material(
-              color: const Color(0xD01A1A1A),
-              shape: const CircleBorder(),
-              child: InkWell(
-                onTap: onPressed,
-                customBorder: const CircleBorder(),
-                child: SizedBox.square(
-                  dimension: resolvedButtonSize,
-                  child: Icon(icon, color: color, size: resolvedIconSize),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
     );
   }
 
