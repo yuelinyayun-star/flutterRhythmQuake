@@ -63,7 +63,7 @@ UnifiedQuakeData testInfo(
   isCanceled: canceled,
   sourcePayload: {
     if (issueType != null) 'issue': {'type': issueType},
-    if (product != null) 'product': product,
-    if (review != null) 'review': review,
+    'product': ?product,
+    'review': ?review,
   },
 );
