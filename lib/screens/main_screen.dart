@@ -37,6 +37,7 @@ import '../widgets/ui/volcano_sidebar_panel.dart';
 import '../widgets/ui/local_eew_sidebar_panel.dart';
 import '../widgets/ui/ui_runtime_flags.dart';
 import '../widgets/ui/ui_scale.dart';
+import '../mobile/shell/mobile_shell.dart';
 import '../widgets/ui/mobile_sections.dart';
 import '../widgets/ui/mobile_weather_home.dart';
 import '../widgets/ui/desktop_weather_home.dart';
@@ -100,7 +101,8 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
   final ValueNotifier<bool> _historyDrawerOpen = ValueNotifier(false);
   bool _showInfoDrawer = true;
   bool _cmaWeatherLayoutEnabled = false;
-  MobileSection _mobileSection = MobileSection.seismic;
+  MobileTab _mobileTab = MobileTab.live;
+  final MobileShellController _mobileShell = MobileShellController();
   bool _mobileWeatherMapOpen = false;
   bool _desktopWeatherOpen = false;
   final _weatherPlayback = WeatherPlaybackController();
@@ -109,7 +111,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
   MapViewport _mobileMapViewport = MapViewport.seismic;
   // The desktop top bar needs current weather even with its right panel closed.
   bool get _weatherVisible =>
-      _cmaWeatherLayoutEnabled || _mobileSection == MobileSection.weather;
+      _cmaWeatherLayoutEnabled || _mobileTab == MobileTab.weather;
   bool _sideInfoSettingLoaded = false;
   bool _sideInfoAutoShowBeta = true;
   bool get _tsunamiSidebarVisible =>
@@ -353,7 +355,9 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
           ? _mobileMapViewport
           : MapViewport.weather,
       visible:
-          !UiScale.isPhone(context) || _mobileSection != MobileSection.settings,
+          !UiScale.isPhone(context) ||
+          _mobileTab == MobileTab.live ||
+          _mobileTab == MobileTab.weather,
     );
   }
 
@@ -409,6 +413,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
 
   @override
   void dispose() {
+    _mobileShell.dispose();
     _advisoryLifecycle?.dispose();
     RuntimeRenderingProbe.unbind(this);
     UiRuntimeFlags.tsunamiSidebarVisibleNotifier.removeListener(
@@ -506,7 +511,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
               ),
             ),
 
-            if (isPhone && _mobileSection == MobileSection.seismic)
+            if (isPhone && _mobileTab == MobileTab.live)
               const SourceDashboard(mobile: true),
 
             // 2. 顶部状态栏
@@ -598,7 +603,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
               ),
 
             if (desktopSeismic ||
-                isPhone && _mobileSection == MobileSection.seismic)
+                isPhone && _mobileTab == MobileTab.live)
               const _NiedHypCurveOverlay(),
 
             // 6. 功能按钮
@@ -618,7 +623,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
             if (isPhone)
               Positioned.fill(
                 child: Offstage(
-                  offstage: _mobileSection != MobileSection.seismic,
+                  offstage: _mobileTab != MobileTab.live,
                   child: Stack(children: _buildPhoneOverlays(context)),
                 ),
               ),
@@ -638,18 +643,24 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
     return Stack(
       children: [
         if (isPhone)
-          MobileSectionHost(
-            seismic: mapPage,
+          MobileShell(
+            controller: _mobileShell,
+            live: mapPage,
+            // Interim: the existing list, until the reports tab lands.
+            reportsBuilder: (_) => const ColoredBox(
+              color: Color(0xFF020208),
+              child: SafeArea(child: EqlistPanel(embedded: true)),
+            ),
             weather: _buildPhoneWeather(context),
             weatherMapVisible: _mobileWeatherMapOpen,
             onWeatherMapBack: () =>
                 setState(() => _mobileWeatherMapOpen = false),
-            onSectionChanged: (section) {
+            onTabChanged: (tab) {
               setState(() {
-                _mobileSection = section;
+                _mobileTab = tab;
                 _mobileWeatherMapOpen = false;
-                if (section != MobileSection.settings) {
-                  _mobileMapViewport = section == MobileSection.weather
+                if (tab == MobileTab.live || tab == MobileTab.weather) {
+                  _mobileMapViewport = tab == MobileTab.weather
                       ? MapViewport.weather
                       : MapViewport.seismic;
                 }
@@ -658,7 +669,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
               _syncLocalWeatherActivity();
             },
             settingsBuilder: (onBack) =>
-                SettingsPage(onBack: onBack, contentTopInset: 66),
+                SettingsPage(onBack: onBack, contentTopInset: 8),
           )
         else
           // Only the two separate 8px right panels join this group.
@@ -845,7 +856,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
           );
         return MobileWeatherHome(
           minuteRain: minuteRain,
-          sectionTopInset: MobileSectionHost.contentTopInset,
+          sectionTopInset: 8,
           state: china ? state : const ChinaWeatherHourlyState(),
           mapVisible: _mobileWeatherMapOpen,
           mapOverlay: map,
