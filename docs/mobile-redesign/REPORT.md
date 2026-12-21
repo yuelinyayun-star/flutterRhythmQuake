@@ -14,9 +14,9 @@
 | 4 | aaf0209 | `lib/mobile/reports/`：情報列表、來源篩選、詳情頁 |
 | 5 | 98f13e4 | `lib/mobile/live/`：即時分頁的平時、預報、警報三種狀態，以及多事件切換 |
 | 6 | decde4b | 分頁聯動（自動切換或頂部橫幅、紅點），通知頻道定義（尚未接入，見第四節） |
-| 7 | 319d39f | 刪除 `lib/widgets/ui/mobile_sections.dart`（舊的頂部切換列、FittedBox 縮小的桌面側邊欄、預警和列表混在一起的 `MobileEventListLayout`） |
+| 7 | 319d39f, b665585 | 刪除 `lib/widgets/ui/mobile_sections.dart`（舊的頂部切換列、FittedBox 縮小的桌面側邊欄、預警和列表混在一起的 `MobileEventListLayout`） |
 
-另有一個 commit：截圖、詳情頁小修正，以及把 `flutter test test/mobile` 加進 Android CI。
+另有 39f7198：截圖、本回報、詳情頁小修正，以及把 `flutter test test/mobile` 加進 Android CI。
 
 ### 程式架構
 
