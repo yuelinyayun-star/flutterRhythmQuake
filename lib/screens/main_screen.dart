@@ -38,6 +38,11 @@ import '../widgets/ui/local_eew_sidebar_panel.dart';
 import '../widgets/ui/ui_runtime_flags.dart';
 import '../widgets/ui/ui_scale.dart';
 import '../widgets/ui/mobile_sections.dart';
+import '../widgets/ui/mobile_seismic_views.dart';
+import '../widgets/ui/mobile_eew_card_host.dart' show mobileEewLocalIntensity;
+import '../widgets/ui/mobile_eew_live_card.dart' show mobileEewSCountdown;
+import '../state/active_alerts_selector.dart';
+import '../state/seismic_feed.dart';
 import '../widgets/ui/mobile_weather_home.dart';
 import '../widgets/ui/desktop_weather_home.dart';
 import '../widgets/ui/weather_home_bento.dart';
@@ -79,6 +84,7 @@ class MainScreen extends StatefulWidget {
 class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
   late final MapController _mapController;
   NotificationService? _notificationService;
+  SeismicFeed? _seismicFeed;
 
   StationSummaryData _stationData = StationSummaryData();
   final ValueNotifier<StationSummaryData> _stationDataNotifier =
@@ -409,6 +415,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
 
   @override
   void dispose() {
+    _seismicFeed?.dispose();
     _advisoryLifecycle?.dispose();
     RuntimeRenderingProbe.unbind(this);
     UiRuntimeFlags.tsunamiSidebarVisibleNotifier.removeListener(
@@ -692,10 +699,28 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
     );
   }
 
+  SeismicFeed _phoneSeismicFeed(BuildContext context) {
+    return _seismicFeed ??= () {
+      final quake = context.read<QuakeProvider>();
+      return SeismicFeed(
+        quake: quake,
+        map: context.read<MapStateProvider>(),
+        shake: StationEventTracker.instance.currentNiedEvent,
+        localIntensity: mobileEewLocalIntensity,
+        selector: nativeActiveAlertSelector(
+          localIntensity: mobileEewLocalIntensity,
+          sCountdown: (event) => mobileEewSCountdown(quake, event),
+        ),
+      );
+    }();
+  }
+
   List<Widget> _buildPhoneOverlays(BuildContext context) {
     return [
       Positioned.fill(
-        child: MobileSeismicOverlays(
+        child: MobileSeismicViews(
+          feed: _phoneSeismicFeed(context),
+          provider: context.read<QuakeProvider>(),
           stations: Tooltip(
             message: '数据源状态',
             child: GestureDetector(
@@ -728,12 +753,15 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
                       ),
                 ),
           ),
-          events: AlertModule(
+          actions: _buildPhoneActions(context),
+          information: AlertModule(
+            informationOnly: true,
             layoutBuilder: (content, strip) => MobileEventListLayout(
               alert: content,
               divider: strip,
               list: const EqlistPanel(embedded: true),
-              actions: _buildPhoneActions(context),
+              actions: const SizedBox.shrink(),
+              initiallyExpanded: true,
             ),
           ),
         ),

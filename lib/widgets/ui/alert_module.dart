@@ -33,9 +33,17 @@ import 'cmt_badge.dart';
 import 'jma_eew_long_period_footer.dart';
 
 class AlertModule extends StatefulWidget {
-  const AlertModule({super.key, this.layoutBuilder});
+  const AlertModule({
+    super.key,
+    this.layoutBuilder,
+    this.informationOnly = false,
+  });
 
   final Widget Function(Widget content, Widget bottomStrip)? layoutBuilder;
+
+  /// Phone information view: earthquake information cards only, no EEW,
+  /// source estimation or legacy EEW card. Desktop keeps the default.
+  final bool informationOnly;
 
   @override
   State<AlertModule> createState() => _AlertModuleState();
@@ -130,7 +138,7 @@ class _AlertModuleState extends State<AlertModule> {
           valueListenable: StationEventTracker.instance.currentNiedEvent,
           builder: (context, sourceEvent, child) {
             final provider = context.read<QuakeProvider>();
-            _syncAshfallWindowTimer(provider.unifiedDisplayEvents);
+            _syncAshfallWindowTimer(_displayEvents(provider));
             final showSourceEstimationUi = context
                 .watch<MapStateProvider>()
                 .showEstimatedEpicenter;
@@ -140,7 +148,7 @@ class _AlertModuleState extends State<AlertModule> {
               sourceEvent,
             );
             final unifiedCount =
-                provider.unifiedDisplayEvents.length + sourceUnified.length;
+                _displayEvents(provider).length + sourceUnified.length;
             final bool hasUnified = unifiedCount > 0;
             final Widget alertContent = _buildAlertContent(
               provider,
@@ -157,9 +165,9 @@ class _AlertModuleState extends State<AlertModule> {
 
             final followEew =
                 UiScale.isPhone(context) &&
-                provider.unifiedDisplayEvents.any((event) => event.isEew);
+                _displayEvents(provider).any((event) => event.isEew);
             final pageItemCount = followEew
-                ? provider.unifiedDisplayEvents
+                ? _displayEvents(provider)
                       .where((event) => event.isEew)
                       .length
                 : unifiedCount;
@@ -192,7 +200,7 @@ class _AlertModuleState extends State<AlertModule> {
   }
 
   int _alertUiSignature(QuakeProvider provider) {
-    final unifiedEvents = provider.unifiedDisplayEvents;
+    final unifiedEvents = _displayEvents(provider);
     return Object.hash(
       Object.hashAll(unifiedEvents.map((event) => event.hashCode)),
       provider.currentUnifiedIndex,
@@ -267,7 +275,7 @@ class _AlertModuleState extends State<AlertModule> {
     List<UnifiedQuakeData> sourceUnified,
   ) {
     final hasUnified =
-        provider.unifiedDisplayEvents.isNotEmpty || sourceUnified.isNotEmpty;
+        _displayEvents(provider).isNotEmpty || sourceUnified.isNotEmpty;
 
     if (hasUnified) {
       _syncFlashController(false);
@@ -276,7 +284,7 @@ class _AlertModuleState extends State<AlertModule> {
 
     _stopUnifiedPageTimer();
 
-    final event = provider.currentEvent;
+    final event = widget.informationOnly ? null : provider.currentEvent;
     final warningCount = provider.activeWarningCount;
     final isShowingTempInfo = provider.isShowingTempInfo;
     final isShowingInfoEvent = provider.isShowingInfoEvent;
@@ -393,12 +401,20 @@ class _AlertModuleState extends State<AlertModule> {
     }
   }
 
+  List<UnifiedQuakeData> _displayEvents(QuakeProvider provider) =>
+      widget.informationOnly
+      ? [
+          for (final event in provider.unifiedDisplayEvents)
+            if (!event.isEew) event,
+        ]
+      : provider.unifiedDisplayEvents;
+
   List<UnifiedQuakeData> _sourceUnifiedEvents(
     QuakeProvider provider,
     bool enabled,
     SeismicActiveEvent? nied,
   ) {
-    if (!enabled) return const [];
+    if (!enabled || widget.informationOnly) return const [];
     final replay = ReplaySourceEstimation.instance;
     final useReplay =
         provider.historyReplay.active &&
@@ -904,7 +920,7 @@ class _AlertModuleState extends State<AlertModule> {
     List<UnifiedQuakeData> sourceUnified,
   ) {
     final events = [
-      for (final event in provider.unifiedDisplayEvents)
+      for (final event in _displayEvents(provider))
         provider.associatedJmaInformationFor(event),
       ...sourceUnified,
     ];
@@ -1059,7 +1075,7 @@ class _AlertModuleState extends State<AlertModule> {
         StationEventTracker.instance.currentNiedEvent.value,
       );
       final count =
-          context.read<QuakeProvider>().unifiedDisplayEvents.length +
+          _displayEvents(context.read<QuakeProvider>()).length +
           sourceUnified.length;
       final nextPageCount = _unifiedPageCount(count);
       if (nextPageCount <= 1) {

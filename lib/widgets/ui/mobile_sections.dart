@@ -176,10 +176,14 @@ class MobileSeismicOverlays extends StatelessWidget {
     required this.stations,
     required this.sidebar,
     required this.events,
+    this.topInset = 74,
   });
   final Widget stations;
   final Widget sidebar;
   final Widget events;
+
+  /// Space below the safe area for the switchers above the overlays.
+  final double topInset;
 
   Widget _buildSidebar(double width, double height) {
     const scale = .85;
@@ -200,7 +204,7 @@ class MobileSeismicOverlays extends StatelessWidget {
     return Padding(
       padding: EdgeInsets.fromLTRB(
         12,
-        MediaQuery.paddingOf(context).top + 74,
+        MediaQuery.paddingOf(context).top + topInset,
         12,
         MediaQuery.paddingOf(context).bottom + 12,
       ),
@@ -261,11 +265,15 @@ class MobileEventListLayout extends StatefulWidget {
     required this.divider,
     required this.list,
     required this.actions,
+    this.initiallyExpanded = false,
   });
   final Widget alert;
   final Widget divider;
   final Widget list;
   final Widget actions;
+
+  /// Opens the list once on first layout (the information view).
+  final bool initiallyExpanded;
 
   @override
   State<MobileEventListLayout> createState() => _MobileEventListLayoutState();
@@ -274,6 +282,16 @@ class MobileEventListLayout extends StatefulWidget {
 class _MobileEventListLayoutState extends State<MobileEventListLayout> {
   double _listHeight = 0;
   final _metrics = _EventListMetrics();
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.initiallyExpanded) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _resize(math.min(260, _metrics.maxListHeight));
+      });
+    }
+  }
 
   void _resize(double value) => setState(() {
     _listHeight = value.clamp(0.0, _metrics.maxListHeight);

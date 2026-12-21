@@ -69,7 +69,7 @@ jobs:
           sed -i.bak 's#https://pub.flutter-io.cn#https://pub.dev#' pubspec.lock
           flutter pub get --enforce-lockfile
       - name: State layer tests
-        run: flutter test --no-pub test/state
+        run: flutter test --no-pub test/state test/widgets
       - name: Build APK
         # Release is signed with the debug key (see android/app/build.gradle.kts),
         # so the APK installs directly on a test device.
