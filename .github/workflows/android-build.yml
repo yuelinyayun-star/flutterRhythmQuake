@@ -1,0 +1,95 @@
+name: Flutter Android build
+
+on:
+  push:
+    branches:
+      - mobile-redesign
+      - 'claude/**'
+  pull_request:
+    branches:
+      - mobile-redesign
+  workflow_dispatch:
+    inputs:
+      edition:
+        description: Build edition
+        required: true
+        default: public
+        type: choice
+        options:
+          - public
+          - personal
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      EDITION: ${{ inputs.edition || 'public' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Flutter 3.47.7
+        run: |
+          git clone --depth 1 --branch 3.47.7 \
+            https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Install Rust Android targets
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add armv7-linux-androideabi aarch64-linux-android x86_64-linux-android
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            build/rust-android/cargo
+          key: rust-android-${{ hashFiles('native/station_core/Cargo.lock') }}
+          restore-keys: rust-android-
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-
+      - name: Resolve dependencies
+        run: flutter pub get
+      - name: Build APK
+        # Release is signed with the debug key (see android/app/build.gradle.kts),
+        # so the APK installs directly on a test device.
+        run: flutter build apk --release "--dart-define=RQ_EDITION=$EDITION"
+      - name: Verify Rust backend in APK
+        run: |
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          for abi in armeabi-v7a arm64-v8a x86_64; do
+            size=$(unzip -l "$apk" "lib/$abi/librq_station_core.so" | awk 'NR==4{print $1}')
+            if [ -z "$size" ] || [ "$size" -eq 0 ]; then
+              echo "::error::APK is missing librq_station_core.so for $abi"; exit 1
+            fi
+            echo "$abi: librq_station_core.so $size bytes"
+          done
+      - name: Name APK
+        run: |
+          version=$(sed -n 's/^version:[[:space:]]*\([0-9.]*\)+\([0-9]*\).*/\1.\2/p' pubspec.yaml)
+          short=$(git rev-parse --short HEAD)
+          mkdir -p build/installer
+          out="build/installer/RhythmQuake_${version}_${EDITION}_${short}.apk"
+          cp build/app/outputs/flutter-apk/app-release.apk "$out"
+          (cd build/installer && sha256sum "$(basename "$out")" > "$(basename "$out").sha256")
+      - name: Save APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: rhythmquake-android-${{ env.EDITION }}
+          path: build/installer/
+          if-no-files-found: error
+          retention-days: 14

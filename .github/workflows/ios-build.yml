@@ -1,0 +1,48 @@
+name: Flutter iOS build (unsigned)
+
+# Compile check only. Without an Apple developer account the app cannot be
+# signed, so this build cannot be installed on an iPhone.
+# The Rust station core is not loaded on iOS (StationCoreLibrary.supported is
+# Windows/Android only), so no Rust cross-compilation happens here.
+
+on:
+  push:
+    branches:
+      - mobile-redesign
+      - 'claude/**'
+  pull_request:
+    branches:
+      - mobile-redesign
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Flutter 3.47.7
+        run: |
+          git clone --depth 1 --branch 3.47.7 \
+            https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Resolve dependencies
+        run: flutter pub get
+      - name: Build iOS (no codesign)
+        run: flutter build ios --release --no-codesign --dart-define=RQ_EDITION=public
+      - name: Save unsigned Runner.app
+        run: |
+          cd build/ios/iphoneos
+          zip -qry Runner-unsigned.zip Runner.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rhythmquake-ios-unsigned
+          path: build/ios/iphoneos/Runner-unsigned.zip
+          retention-days: 7
