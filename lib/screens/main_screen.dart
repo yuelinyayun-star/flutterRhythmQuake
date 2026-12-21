@@ -37,6 +37,7 @@ import '../widgets/ui/volcano_sidebar_panel.dart';
 import '../widgets/ui/local_eew_sidebar_panel.dart';
 import '../widgets/ui/ui_runtime_flags.dart';
 import '../widgets/ui/ui_scale.dart';
+import '../mobile/shell/alert_tab_linker.dart';
 import '../mobile/shell/mobile_shell.dart';
 import '../mobile/live/live_overlay.dart';
 import '../mobile/reports/report_actions.dart';
@@ -646,32 +647,35 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
       children: [
         if (isPhone)
           MobileFeedScope(
-            builder: (context) => MobileShell(
+            builder: (context) => AlertTabLinker(
               controller: _mobileShell,
-              reportsBadge: context.read<ReportFeedModel>().unread,
-              live: mapPage,
-              reportsBuilder: (_) => ReportsPage(
-                actions: MobileReportActions.app(_mobileShell),
+              child: MobileShell(
+                controller: _mobileShell,
+                reportsBadge: context.read<ReportFeedModel>().unread,
+                live: mapPage,
+                reportsBuilder: (_) => ReportsPage(
+                  actions: MobileReportActions.app(_mobileShell),
+                ),
+                weather: _buildPhoneWeather(context),
+                weatherMapVisible: _mobileWeatherMapOpen,
+                onWeatherMapBack: () =>
+                    setState(() => _mobileWeatherMapOpen = false),
+                onTabChanged: (tab) {
+                  setState(() {
+                    _mobileTab = tab;
+                    _mobileWeatherMapOpen = false;
+                    if (tab == MobileTab.live || tab == MobileTab.weather) {
+                      _mobileMapViewport = tab == MobileTab.weather
+                          ? MapViewport.weather
+                          : MapViewport.seismic;
+                    }
+                  });
+                  _syncMobileMapViewport();
+                  _syncLocalWeatherActivity();
+                },
+                settingsBuilder: (onBack) =>
+                    SettingsPage(onBack: onBack, contentTopInset: 8),
               ),
-              weather: _buildPhoneWeather(context),
-              weatherMapVisible: _mobileWeatherMapOpen,
-              onWeatherMapBack: () =>
-                  setState(() => _mobileWeatherMapOpen = false),
-              onTabChanged: (tab) {
-                setState(() {
-                  _mobileTab = tab;
-                  _mobileWeatherMapOpen = false;
-                  if (tab == MobileTab.live || tab == MobileTab.weather) {
-                    _mobileMapViewport = tab == MobileTab.weather
-                        ? MapViewport.weather
-                        : MapViewport.seismic;
-                  }
-                });
-                _syncMobileMapViewport();
-                _syncLocalWeatherActivity();
-              },
-              settingsBuilder: (onBack) =>
-                  SettingsPage(onBack: onBack, contentTopInset: 8),
             ),
           )
         else

@@ -46,6 +46,7 @@ import 'system_voice_prompt.dart';
 import 'obs_automation_presets_page.dart';
 import 'external_subtitle_host.dart';
 import 'mobile_eew_card_host.dart';
+import '../../mobile/shell/alert_tab_linker.dart';
 import 'ui_runtime_flags.dart';
 import 'ui_scale.dart';
 import 'unified_carousel_settings.dart';
@@ -3189,6 +3190,10 @@ class _SettingsPageState extends State<SettingsPage>
                 focus: focus,
               ),
         ),
+        if (UiScale.isPhone(context)) ...[
+          const SizedBox(height: 20),
+          const AlertAutoSwitchSettingTile(),
+        ],
         if (isMobile) ...[
           const SizedBox(height: 20),
           _buildBackgroundNotificationSettings(),
