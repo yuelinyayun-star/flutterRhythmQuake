@@ -38,6 +38,8 @@ import '../widgets/ui/local_eew_sidebar_panel.dart';
 import '../widgets/ui/ui_runtime_flags.dart';
 import '../widgets/ui/ui_scale.dart';
 import '../mobile/shell/mobile_shell.dart';
+import '../mobile/reports/report_actions.dart';
+import '../mobile/reports/reports_page.dart';
 import '../mobile/state/mobile_feed_scope.dart';
 import '../widgets/ui/mobile_sections.dart';
 import '../widgets/ui/mobile_weather_home.dart';
@@ -649,10 +651,8 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
               controller: _mobileShell,
               reportsBadge: context.read<ReportFeedModel>().unread,
               live: mapPage,
-              // Interim: the existing list, until the reports tab lands.
-              reportsBuilder: (_) => const ColoredBox(
-                color: Color(0xFF020208),
-                child: SafeArea(child: EqlistPanel(embedded: true)),
+              reportsBuilder: (_) => ReportsPage(
+                actions: MobileReportActions.app(_mobileShell),
               ),
               weather: _buildPhoneWeather(context),
               weatherMapVisible: _mobileWeatherMapOpen,
