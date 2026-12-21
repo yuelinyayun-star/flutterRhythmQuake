@@ -43,6 +43,7 @@ import '../widgets/ui/mobile_eew_card_host.dart' show mobileEewLocalIntensity;
 import '../widgets/ui/mobile_eew_live_card.dart' show mobileEewSCountdown;
 import '../state/active_alerts_selector.dart';
 import '../state/seismic_feed.dart';
+import '../state/other_information.dart';
 import '../widgets/ui/mobile_weather_home.dart';
 import '../widgets/ui/desktop_weather_home.dart';
 import '../widgets/ui/weather_home_bento.dart';
@@ -85,6 +86,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
   late final MapController _mapController;
   NotificationService? _notificationService;
   SeismicFeed? _seismicFeed;
+  OtherInformationList? _otherInformation;
 
   StationSummaryData _stationData = StationSummaryData();
   final ValueNotifier<StationSummaryData> _stationDataNotifier =
@@ -416,6 +418,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
   @override
   void dispose() {
     _seismicFeed?.dispose();
+    _otherInformation?.dispose();
     _advisoryLifecycle?.dispose();
     RuntimeRenderingProbe.unbind(this);
     UiRuntimeFlags.tsunamiSidebarVisibleNotifier.removeListener(
@@ -599,7 +602,11 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
                   children: [
                     const AlertModule(),
                     SizedBox(height: _s(12, context)),
-                    const Expanded(child: EqlistPanel()),
+                    Expanded(
+                      child: EqlistPanel(
+                        otherInformation: _otherInformationList(context),
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -699,6 +706,12 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
     );
   }
 
+  OtherInformationList _otherInformationList(BuildContext context) =>
+      _otherInformation ??= OtherInformationList(
+        megaquake: _jmaMegaquakeService.activeNotifier,
+        quake: context.read<QuakeProvider>(),
+      );
+
   SeismicFeed _phoneSeismicFeed(BuildContext context) {
     return _seismicFeed ??= () {
       final quake = context.read<QuakeProvider>();
@@ -707,6 +720,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
         map: context.read<MapStateProvider>(),
         shake: StationEventTracker.instance.currentNiedEvent,
         localIntensity: mobileEewLocalIntensity,
+        otherInformation: _otherInformationList(context),
         selector: nativeActiveAlertSelector(
           localIntensity: mobileEewLocalIntensity,
           sCountdown: (event) => mobileEewSCountdown(quake, event),
@@ -759,7 +773,10 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
             layoutBuilder: (content, strip) => MobileEventListLayout(
               alert: content,
               divider: strip,
-              list: const EqlistPanel(embedded: true),
+              list: EqlistPanel(
+                embedded: true,
+                otherInformation: _otherInformationList(context),
+              ),
               actions: const SizedBox.shrink(),
               initiallyExpanded: true,
             ),

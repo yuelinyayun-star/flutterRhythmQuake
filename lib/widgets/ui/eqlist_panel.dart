@@ -24,6 +24,9 @@ import '../../utils/cwa_location.dart';
 import 'package:intl/intl.dart';
 import 'ui_scale.dart';
 import 'event_render_page.dart';
+import 'other_information_list.dart';
+import '../../state/other_information.dart';
+import 'package:flutter/foundation.dart' show ValueListenable;
 
 /// 地震列表面板组件
 ///
@@ -44,7 +47,14 @@ import 'event_render_page.dart';
 class EqlistPanel extends StatefulWidget {
   final bool embedded;
 
-  const EqlistPanel({super.key, this.embedded = false});
+  /// "Other information" rows shown above the list (megaquake, volcano).
+  final ValueListenable<List<OtherInformationItem>>? otherInformation;
+
+  const EqlistPanel({
+    super.key,
+    this.embedded = false,
+    this.otherInformation,
+  });
 
   @override
   State<EqlistPanel> createState() => _EqlistPanelState();
@@ -270,6 +280,12 @@ class _EqlistPanelState extends State<EqlistPanel> {
                                         sourceBuckets,
                                         scale,
                                       ),
+                                      if (widget.otherInformation
+                                          case final other?)
+                                        OtherInformationStrip(
+                                          items: other,
+                                          scale: scale,
+                                        ),
                                       if (items.isEmpty && tsunami.isEmpty)
                                         _buildEmpty(context, scale, panelWidth)
                                       else

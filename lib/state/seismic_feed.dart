@@ -11,6 +11,7 @@ import '../providers/map_state_provider.dart';
 import '../providers/quake_provider.dart';
 import 'active_alerts.dart';
 import 'earthquake_information.dart';
+import 'other_information.dart';
 import 'seismic_view_controller.dart';
 import 'shake_detection_state.dart';
 import 'tsunami_state.dart';
@@ -36,6 +37,7 @@ class SeismicFeed extends ChangeNotifier {
     required this._map,
     required this._shake,
     required this.localIntensity,
+    this.otherInformation,
     ActiveAlertSelector? selector,
     SeismicViewSettings settings = const SeismicViewSettings(),
     DateTime Function()? clock,
@@ -51,6 +53,8 @@ class SeismicFeed extends ChangeNotifier {
     _quake.historyListenable.addListener(_onHistory);
     _map.addListener(_onMap);
     _shake.addListener(_onShake);
+    otherInformation?.addListener(_onOther);
+    _seenOther.addAll(otherInformation?.value.map((i) => i.signature) ?? []);
     _syncAlerts();
     _information.update(_quake.unifiedEvents);
     _syncTsunami(notify: false);
@@ -67,6 +71,9 @@ class SeismicFeed extends ChangeNotifier {
   final DateTime Function() _clock;
   final double? Function(UnifiedQuakeData event) localIntensity;
   final ShakeLevel shakeThreshold;
+
+  /// Megaquake / volcano bulletins (rule 17: badge on the information view).
+  final ValueListenable<List<OtherInformationItem>>? otherInformation;
   final SeismicViewController controller;
 
   final ActiveAlertsTracker _alerts;
@@ -74,8 +81,7 @@ class SeismicFeed extends ChangeNotifier {
   final _selected = SelectedEarthquake();
   final _tsunami = TsunamiTracker();
   final _shakeTracker = ShakeDetectionTracker();
-  final _seenVolcano = <String>{};
-  bool _volcanoPrimed = false;
+  final _seenOther = <String>{};
   Map<ActiveAlertKey, UnifiedQuakeData> _previousAlerts = const {};
   int? _revision;
   Timer? _timer;
@@ -147,7 +153,6 @@ class SeismicFeed extends ChangeNotifier {
         changed = true;
       }
     }
-    if (_syncVolcano()) changed = true;
     controller.tick(world);
     _afterViewChange();
     if (_syncSelection()) changed = true;
@@ -174,18 +179,14 @@ class SeismicFeed extends ChangeNotifier {
     return hasNew || upgrade || !identical(before, snapshot);
   }
 
-  bool _syncVolcano() {
-    var changed = false;
-    for (final event in _quake.unifiedEvents) {
-      if (!event.isVolcanoEvent) continue;
-      final id = '${event.source}:${event.eventId}:${event.reportNumText}';
-      if (_seenVolcano.add(id) && _volcanoPrimed) {
-        controller.onOtherInformation();
-        changed = true;
-      }
+  void _onOther() {
+    var fresh = false;
+    for (final item in otherInformation!.value) {
+      if (_seenOther.add(item.signature) && !item.canceled) fresh = true;
     }
-    _volcanoPrimed = true;
-    return changed;
+    if (!fresh) return;
+    controller.onOtherInformation();
+    notifyListeners();
   }
 
   void _onTsunami() {
@@ -312,6 +313,7 @@ class SeismicFeed extends ChangeNotifier {
     _quake.historyListenable.removeListener(_onHistory);
     _map.removeListener(_onMap);
     _shake.removeListener(_onShake);
+    otherInformation?.removeListener(_onOther);
     super.dispose();
   }
 }
