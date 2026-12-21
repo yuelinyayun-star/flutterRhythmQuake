@@ -122,9 +122,6 @@ void main() {
       MobileNotificationChannel.emergencyAlert.darwinDetails.interruptionLevel,
       InterruptionLevel.timeSensitive,
     );
-    expect(
-      MobileNotificationChannel.values.map((c) => c.id).toSet().length,
-      4,
-    );
+    expect(MobileNotificationChannel.values.map((c) => c.id).toSet().length, 4);
   });
 }

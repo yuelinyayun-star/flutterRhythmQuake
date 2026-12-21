@@ -86,7 +86,7 @@ class ReportDetailPage extends StatelessWidget {
       if (v.time.isNotEmpty) ('时间', v.time),
       if (e.magnitude >= 0) ('震级', 'M${e.magnitude.toStringAsFixed(1)}'),
       if (e.depthText.isNotEmpty)
-        ('深度', e.depthText)
+        ('深度', e.depthText.replaceFirst(_depthLabel, ''))
       else if (e.depth >= 0)
         ('深度', '${e.depth.toStringAsFixed(0)} km'),
       if (e.lat != null && e.lng != null)
@@ -114,7 +114,9 @@ class ReportDetailPage extends StatelessWidget {
           children: [for (final (k, val) in facts) _FactRow(k, val)],
         ),
       ),
-      if (v.detail.isNotEmpty) ...[
+      // For earthquakes the summary line only repeats magnitude and depth.
+      if (v.detail.isNotEmpty &&
+          !(e.magnitude >= 0 && v.detail.startsWith('M'))) ...[
         const SizedBox(height: 12),
         _Section(
           title: '说明',
@@ -153,6 +155,8 @@ class ReportDetailPage extends StatelessWidget {
     ];
   }
 }
+
+final _depthLabel = RegExp(r'^(?:深度|深さ)\s*[:：]?\s*');
 
 class _Header extends StatelessWidget {
   const _Header({required this.report, required this.data});
