@@ -92,4 +92,3 @@ JmaTsunamiListGroup tsunami(String key, String grade, {bool pinned = true}) =>
       'regionCount': 1,
       'rows': const [],
     });
-

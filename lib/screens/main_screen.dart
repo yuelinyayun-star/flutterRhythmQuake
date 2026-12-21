@@ -38,6 +38,7 @@ import '../widgets/ui/local_eew_sidebar_panel.dart';
 import '../widgets/ui/ui_runtime_flags.dart';
 import '../widgets/ui/ui_scale.dart';
 import '../mobile/shell/mobile_shell.dart';
+import '../mobile/live/live_overlay.dart';
 import '../mobile/reports/report_actions.dart';
 import '../mobile/reports/reports_page.dart';
 import '../mobile/state/mobile_feed_scope.dart';
@@ -514,8 +515,6 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
               ),
             ),
 
-            if (isPhone && _mobileTab == MobileTab.live)
-              const SourceDashboard(mobile: true),
 
             // 2. 顶部状态栏
             if (desktopSeismic)
@@ -708,30 +707,16 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
   }
 
   List<Widget> _buildPhoneOverlays(BuildContext context) {
+    final provider = context.read<QuakeProvider>();
     return [
       Positioned.fill(
-        child: MobileSeismicOverlays(
-          stations: Tooltip(
-            message: '数据源状态',
-            child: GestureDetector(
-              onTap: () => showDialog<void>(
-                context: context,
-                builder: (context) => Dialog(
-                  backgroundColor: const Color(0xDD141416),
-                  child: SizedBox(
-                    height: MediaQuery.sizeOf(context).height * .6,
-                    child: _buildPhoneStatusTab(context, (v) => v),
-                  ),
-                ),
-              ),
-              child: ValueListenableBuilder<StationSummaryData>(
-                valueListenable: _stationDataNotifier,
-                builder: (context, data, _) =>
-                    StationDashboard(data: data, phoneMode: true),
-              ),
-            ),
+        child: LiveOverlay(
+          stations: ValueListenableBuilder<StationSummaryData>(
+            valueListenable: _stationDataNotifier,
+            builder: (context, data, _) =>
+                StationDashboard(data: data, phoneMode: true),
           ),
-          sidebar: ValueListenableBuilder<StationSummaryData>(
+          infoPanelBuilder: (_) => ValueListenableBuilder<StationSummaryData>(
             valueListenable: _stationDataNotifier,
             builder: (context, data, _) =>
                 ValueListenableBuilder<JmaLpgmBulletin?>(
@@ -743,14 +728,23 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
                       ),
                 ),
           ),
-          events: AlertModule(
-            layoutBuilder: (content, strip) => MobileEventListLayout(
-              alert: content,
-              divider: strip,
-              list: const EqlistPanel(embedded: true),
-              actions: _buildPhoneActions(context),
+          onOpenSources: () => showDialog<void>(
+            context: context,
+            builder: (context) => Dialog(
+              backgroundColor: const Color(0xDD141416),
+              child: SizedBox(
+                height: MediaQuery.sizeOf(context).height * .6,
+                child: _buildPhoneStatusTab(context, (v) => v),
+              ),
             ),
           ),
+          onRecenter: () =>
+              context.read<MapStateProvider>().moveToSystemDefaultView(),
+          onOpenHistory: () => _scaffoldKey.currentState?.openDrawer(),
+          sourceRevision: provider.sourceStatusListenable,
+          connectedSources: () => provider.sourceStatuses.values
+              .where((status) => status == SourceStatus.connected)
+              .length,
         ),
       ),
     ];

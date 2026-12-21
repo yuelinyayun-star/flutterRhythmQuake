@@ -31,9 +31,7 @@ void main() {
     home: MobileFeedScope(
       source: source,
       builder: (_) => ReportsPage(
-        actions: MobileReportActions(
-          showOnMap: (_, r) => shown.add(r.key),
-        ),
+        actions: MobileReportActions(showOnMap: (_, r) => shown.add(r.key)),
       ),
     ),
   );
