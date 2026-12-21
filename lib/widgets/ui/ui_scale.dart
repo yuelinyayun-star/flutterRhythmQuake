@@ -69,11 +69,13 @@ class UiScale {
   static double compact(BuildContext context) =>
       factor(context, refWidth: compactRefWidth, min: 0.7);
 
-  /// Width-only scale for right-side panels: keep the original compact
-  /// baseline at 1280px, never shrink below 1.0, grow on wider windows.
+  // Keep the three station columns readable on narrow desktops. At the
+  // main design width both the panel and its contents stop growing.
   static double sidePanelWidthScale(BuildContext context) {
-    final width = MediaQuery.sizeOf(context).width;
-    return (width / compactRefWidth).clamp(1.0, 2.0).toDouble();
+    if (isPhone(context)) {
+      return factor(context, refWidth: compactRefWidth, min: 1, max: 2);
+    }
+    return (main(context) * mainRefWidth / compactRefWidth).clamp(1.0, 2.0);
   }
 
   static double sidePanelWidth(BuildContext context, double value) {
@@ -96,6 +98,6 @@ class UiScale {
   }
 
   static double sc(BuildContext context, double value) {
-    return value * compact(context);
+    return value * (isPhone(context) ? compact(context) : main(context));
   }
 }

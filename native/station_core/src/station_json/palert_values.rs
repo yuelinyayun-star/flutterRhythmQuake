@@ -89,7 +89,7 @@ fn number(tree: &Tree, node: Node, text: &mut Vec<u16>, ascii: &mut Vec<u8>) -> 
     std::str::from_utf8(ascii).ok()?.parse().ok()
 }
 
-fn field(tree: &Tree, id: Option<u32>, name: &[u8]) -> Option<u32> {
+pub(super) fn field(tree: &Tree, id: Option<u32>, name: &[u8]) -> Option<u32> {
     let node = tree.nodes[*id.as_ref()? as usize];
     if node.tag != 7 {
         return None;

@@ -1,25 +1,33 @@
 import 'package:flutter/foundation.dart';
+
 import '../core/background_api.dart';
 import '../core/background_station_connection.dart';
 import '../core/mobile_weather_layers.dart';
+import 'native_background_api_policy.dart';
 
 /// Only explicitly supported station settings can bypass a full source reload.
 /// Unknown settings still take the existing full reload path.
 class BackgroundSourceReloadPlan {
   BackgroundSourceReloadPlan(
     Map<String, Object> before,
-    Map<String, Object> after,
-  ) {
+    Map<String, Object> after, {
+    @visibleForTesting bool? useNativePolicy,
+  }) {
+    if (useNativePolicy ?? nativeBackgroundReloadSupported) {
+      final mask = nativeBackgroundReloadMask(before, after);
+      requiresFullReload = (mask & 64) != 0;
+      for (final (index, station) in _stationOrder.indexed) {
+        if ((mask & (1 << index)) != 0) stations.add(station);
+      }
+      return;
+    }
     for (final key in {...before.keys, ...after.keys}) {
       if (runtimeKeys.contains(key) || visibilityConnectionKeys.contains(key)) {
         continue;
       }
       final left = before[key];
       final right = after[key];
-      final equal = left is List && right is List
-          ? listEquals(left, right)
-          : left == right;
-      if (equal) continue;
+      if (_equal(left, right)) continue;
       final station = stationKeys[key];
       if (station == null) {
         requiresFullReload = true;
@@ -28,6 +36,17 @@ class BackgroundSourceReloadPlan {
       }
     }
   }
+
+  static const _stationOrder = [
+    'nied',
+    'kma',
+    'snet',
+    'trem',
+    'seisjs',
+    'palert',
+  ];
+  static bool _equal(Object? left, Object? right) =>
+      left is List && right is List ? listEquals(left, right) : left == right;
 
   bool requiresFullReload = false;
   final Set<String> stations = {};

@@ -89,6 +89,10 @@ dependencies:
   iirjdart: ^0.1.0
 
 dependency_overrides:
+  flutter_secure_storage_web:
+    path: vendor/flutter_secure_storage_web
+  geolocator:
+    path: vendor/geolocator
   maplibre_web:
     path: third_party/maplibre_web_rq
   maplibre_native:

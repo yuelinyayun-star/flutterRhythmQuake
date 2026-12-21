@@ -1,4 +1,10 @@
 import 'source_http_client.dart';
+import 'native_jma_megaquake_lifecycle.dart'
+    if (dart.library.io) 'native_jma_megaquake_lifecycle_io.dart'
+    if (dart.library.js_interop) 'native_jma_megaquake_lifecycle_web.dart';
+import 'native_jma_megaquake_http.dart'
+    if (dart.library.io) 'native_jma_megaquake_http_io.dart'
+    if (dart.library.js_interop) 'native_jma_megaquake_http_web.dart';
 import 'dart:async';
 import 'dart:convert';
 
@@ -6,6 +12,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../../models/jma_megaquake_advisory.dart';
+import '../live_display_time.dart';
 
 /// Polls the JMA eqvol Atom feed for Nankai Trough and
 /// Hokkaido/Sanriku subsequent-earthquake advisories.
@@ -16,7 +23,7 @@ import '../../models/jma_megaquake_advisory.dart';
 /// - VYSE52 南海トラフ地震関連解説情報（定例）
 /// - VYSE60 北海道・三陸沖後発地震注意情報
 class JmaMegaquakeAdvisoryService {
-  JmaMegaquakeAdvisoryService({http.Client? client, DateTime Function()? now})
+  JmaMegaquakeAdvisoryService({http.Client? client, DateTime Function()? now, this.nativeLifecycleForTest, this.nativeHttpForTest})
     : _client = client ?? createSourceHttpClient(),
       _ownsClient = client == null,
       _now = now ?? DateTime.now;
@@ -33,6 +40,55 @@ class JmaMegaquakeAdvisoryService {
   final http.Client _client;
   final bool _ownsClient;
   final DateTime Function() _now;
+  final bool? nativeLifecycleForTest;
+  final bool? nativeHttpForTest;
+  bool get _nativeHttp => NativeJmaMegaquakeHttp.supported &&
+      (nativeHttpForTest ?? NativeJmaMegaquakeHttp.selected);
+  bool get _nativeLifecycle => NativeJmaMegaquakeLifecycle.supported &&
+      (nativeLifecycleForTest ??
+          (_nativeHttp || NativeJmaMegaquakeLifecycle.selectedByBuild));
+  String? _nativeLifecycleError;
+  String? get nativeLifecycleError => _nativeLifecycleError;
+
+  bool _lifecycleReady() {
+    if (!_nativeLifecycle && !_nativeHttp) return true;
+    try {
+      if (_nativeLifecycle) NativeJmaMegaquakeLifecycle.requireAbi();
+      if (_nativeHttp) NativeJmaMegaquakeHttp.requireAbi();
+      _nativeLifecycleError = null;
+      return true;
+    } on StateError catch (e) {
+      _nativeLifecycleError = e.message;
+      debugPrint(_nativeLifecycleError);
+      return false;
+    }
+  }
+  int _keywordWire(JmaMegaquakeKeyword keyword) => switch(keyword) {
+    JmaMegaquakeKeyword.investigating => 0,
+    JmaMegaquakeKeyword.megaquakeWarning => 1,
+    JmaMegaquakeKeyword.megaquakeAdvisory => 2,
+    JmaMegaquakeKeyword.investigationEnded => 3,
+    JmaMegaquakeKeyword.extraCommentary => 4,
+    JmaMegaquakeKeyword.routineCommentary => 5,
+    JmaMegaquakeKeyword.subsequentQuakeWatch => 6,
+    JmaMegaquakeKeyword.unknown => 7,
+  };
+  int _priority(JmaMegaquakeKeyword keyword) => _nativeLifecycle
+      ? NativeJmaMegaquakeLifecycle.rule(3,_keywordWire(keyword))
+      : jmaMegaquakePriority(keyword);
+  bool _mergeCommentary(JmaMegaquakeAdvisory incoming,JmaMegaquakeAdvisory existing) {
+    if (_nativeLifecycle) {
+      return NativeJmaMegaquakeLifecycle.rule(2,
+        incoming.family == JmaMegaquakeFamily.nankai ? 1 : 0,
+        incoming.telegramCode == 'VYSE51' ? 1 : 0,
+        _keywordWire(existing.keyword)) == 1;
+    }
+    return incoming.family == JmaMegaquakeFamily.nankai &&
+        incoming.telegramCode == 'VYSE51' &&
+        (existing.keyword == JmaMegaquakeKeyword.megaquakeWarning ||
+            existing.keyword == JmaMegaquakeKeyword.megaquakeAdvisory ||
+            existing.keyword == JmaMegaquakeKeyword.investigating);
+  }
   final ValueNotifier<List<JmaMegaquakeAdvisory>> activeNotifier =
       ValueNotifier<List<JmaMegaquakeAdvisory>>(const []);
   final Map<JmaMegaquakeFamily, JmaMegaquakeAdvisory> _byFamily = {};
@@ -46,10 +102,12 @@ class JmaMegaquakeAdvisoryService {
   List<JmaMegaquakeAdvisory> get active => activeNotifier.value;
 
   void recheckExpiry() {
+    if (!_lifecycleReady()) return;
     if (!_expireIfNeeded()) _scheduleExpiry();
   }
 
   void start({Duration interval = refreshInterval}) {
+    if (!_lifecycleReady()) return;
     if (_started) {
       if (active.isEmpty) unawaited(fetchNow());
       return;
@@ -75,33 +133,38 @@ class JmaMegaquakeAdvisoryService {
   }
 
   Future<void> fetchNow() async {
+    if (!_lifecycleReady()) return;
     if (_fetching) return;
     _fetching = true;
     try {
       final response = await _client
           .get(Uri.parse(feedUrl), headers: _headers)
-          .timeout(const Duration(seconds: 15));
-      if (response.statusCode != 200) {
+          .timeout(_httpTimeout());
+      if (!_httpAccepted(response.statusCode)) {
         debugPrint('JMA megaquake feed HTTP ${response.statusCode}');
         _expireIfNeeded();
         return;
       }
 
-      final entries = _parseFeedEntries(
-        utf8.decode(response.bodyBytes, allowMalformed: true),
-      ).where(_isTargetEntry).toList();
-      entries.sort((left, right) {
+      final xml = utf8.decode(response.bodyBytes, allowMalformed: true);
+      final entries = _nativeHttp
+          ? _nativeFeed(xml, sort: true)
+          : _parseFeedEntries(xml).where(_isTargetEntry).toList();
+      if (!_nativeHttp) entries.sort((left, right) {
         final leftTime = left.updated ?? DateTime.fromMillisecondsSinceEpoch(0);
         final rightTime =
             right.updated ?? DateTime.fromMillisecondsSinceEpoch(0);
         return rightTime.compareTo(leftTime);
       });
 
-      for (final entry in entries.take(12)) {
+      final cap = _nativeLifecycle ? NativeJmaMegaquakeLifecycle.rule(5,0) : 12;
+      for (final entry in entries.take(cap)) {
         if (_seenIds.contains(entry.id)) continue;
         final advisory = await _fetchDetail(entry);
         _seenIds.add(entry.id);
-        if (_seenIds.length > 200) {
+        if (_nativeLifecycle
+            ? NativeJmaMegaquakeLifecycle.rule(4,_seenIds.length) == 1
+            : _seenIds.length > 200) {
           _seenIds.remove(_seenIds.first);
         }
         if (advisory == null) continue;
@@ -122,6 +185,10 @@ class JmaMegaquakeAdvisoryService {
     String detailUrl = '',
     String telegramHint = '',
   }) {
+    if (_nativeHttp) {
+      NativeJmaMegaquakeHttp.requireAbi();
+      return _nativeDetail(xml, id, detailUrl, telegramHint);
+    }
     return _parseDetailXml(
       xml,
       id: id,
@@ -132,6 +199,10 @@ class JmaMegaquakeAdvisoryService {
 
   @visibleForTesting
   List<String> targetEntryIdsForTesting(String xml) {
+    if (_nativeHttp) {
+      NativeJmaMegaquakeHttp.requireAbi();
+      return _nativeFeed(xml, sort: false).map((entry) => entry.id).toList();
+    }
     return _parseFeedEntries(
       xml,
     ).where(_isTargetEntry).map((entry) => entry.id).toList();
@@ -139,12 +210,14 @@ class JmaMegaquakeAdvisoryService {
 
   @visibleForTesting
   void ingestForTesting(JmaMegaquakeAdvisory advisory) {
+    if (!_lifecycleReady()) return;
     _ingest(advisory);
     _expireIfNeeded();
   }
 
   /// 接收 Android 前台服务已经完成请求和过期判断的结果。
   void ingestExternal(List<JmaMegaquakeAdvisory> advisories) {
+    if (!_lifecycleReady()) return;
     _byFamily.clear();
     for (final advisory in advisories) {
       if (_isActive(advisory)) _byFamily[advisory.family] = advisory;
@@ -242,17 +315,74 @@ class JmaMegaquakeAdvisoryService {
     try {
       final response = await _client
           .get(url, headers: _headers)
-          .timeout(const Duration(seconds: 15));
-      if (response.statusCode != 200) return null;
+          .timeout(_httpTimeout());
+      if (!_httpAccepted(response.statusCode)) return null;
+      final xml = utf8.decode(response.bodyBytes, allowMalformed: true);
+      if (_nativeHttp) {
+        return _nativeDetail(xml, entry.id, url.toString(), entry.title,
+            fromFeed: true);
+      }
       return _parseDetailXml(
-        utf8.decode(response.bodyBytes, allowMalformed: true),
-        id: entry.id,
-        detailUrl: url.toString(),
+        xml, id: entry.id, detailUrl: url.toString(),
         telegramHint: _telegramCodeFrom(entry.id, url.toString(), entry.title),
       );
     } catch (_) {
       return null;
     }
+  }
+
+  Duration _httpTimeout() {
+    if (!_nativeHttp) return const Duration(seconds: 15);
+    final result = NativeJmaMegaquakeHttp.command('http', const {}) as Map;
+    return Duration(seconds: result['timeoutSeconds'] as int);
+  }
+
+  bool _httpAccepted(int status) {
+    if (!_nativeHttp) return status == 200;
+    return (NativeJmaMegaquakeHttp.command('http', {'status':status}) as Map)
+        ['admitted'] as bool;
+  }
+
+  List<_FeedEntry> _nativeFeed(String xml, {required bool sort}) {
+    final wire = NativeJmaMegaquakeHttp.command('feed', {'xml':xml}) as List;
+    final rows = [
+      for (final row in wire.cast<Map<String,dynamic>>())
+        _FeedEntry(
+          id:row['id'] as String,
+          link:Uri.tryParse(row['href'] as String),
+          title:row['title'] as String,
+          updated:_date(row['updated'] as String),
+          content:row['content'] as String,
+        ),
+    ];
+    final order = NativeJmaMegaquakeHttp.command('feedOrder', {
+      'sort':sort,
+      'rows': [
+        for (final row in rows)
+          {
+            'id':row.id,'url':row.link.toString(),'title':row.title,
+            'content':row.content,'micros':row.updated?.microsecondsSinceEpoch,
+          },
+      ],
+    }) as List;
+    return [for(final i in order.cast<int>()) rows[i]];
+  }
+
+  JmaMegaquakeAdvisory? _nativeDetail(String xml, String id, String url,
+      String hint, {bool fromFeed = false}) {
+    final raw = NativeJmaMegaquakeHttp.command('detail', {
+      'xml':xml,'id':id,'detailUrl':url,'hint':hint,'fromFeed':fromFeed,
+    }) as Map?;
+    if (raw == null) return null;
+    // DateTime.tryParse and local wall time are host transport normalization.
+    // Classification, duration kind and all product fields came from Rust.
+    final report = _date(raw['reportDate'] as String);
+    final ttl = liveDisplayLifetime(LiveDisplayLifetime.values[raw['ttlKind'] as int]);
+    return JmaMegaquakeAdvisory.fromMap({
+      ...raw,
+      'reportTime':report?.toIso8601String(),
+      'expiresAt':report?.add(ttl).toIso8601String(),
+    });
   }
 
   JmaMegaquakeAdvisory? _parseDetailXml(
@@ -364,11 +494,7 @@ class JmaMegaquakeAdvisoryService {
     final existing = _byFamily[advisory.family];
     if (existing != null &&
         _isActive(existing) &&
-        advisory.family == JmaMegaquakeFamily.nankai &&
-        advisory.telegramCode == 'VYSE51' &&
-        (existing.keyword == JmaMegaquakeKeyword.megaquakeWarning ||
-            existing.keyword == JmaMegaquakeKeyword.megaquakeAdvisory ||
-            existing.keyword == JmaMegaquakeKeyword.investigating)) {
+        _mergeCommentary(advisory,existing)) {
       _byFamily[advisory.family] = existing.copyWith(
         id: advisory.id,
         telegramCode: advisory.telegramCode,
@@ -401,8 +527,8 @@ class JmaMegaquakeAdvisoryService {
     }
     if (existing != null &&
         _isActive(existing) &&
-        jmaMegaquakePriority(advisory.keyword) <
-            jmaMegaquakePriority(existing.keyword)) {
+        _priority(advisory.keyword) <
+            _priority(existing.keyword)) {
       return;
     }
 
@@ -458,12 +584,16 @@ class JmaMegaquakeAdvisoryService {
     for (final advisory in _byFamily.values) {
       final expiresAt = advisory.expiresAt;
       if (expiresAt == null) continue;
-      if (soonest == null || expiresAt.isBefore(soonest)) {
+      if (soonest == null || (_nativeLifecycle
+          ? NativeJmaMegaquakeLifecycle.rule(7,soonest.microsecondsSinceEpoch,expiresAt.microsecondsSinceEpoch)==1
+          : expiresAt.isBefore(soonest))) {
         soonest = expiresAt;
       }
     }
     if (soonest == null) return;
-    final delay = soonest.toUtc().difference(_now().toUtc());
+    final delay = _nativeLifecycle
+        ? Duration(microseconds:NativeJmaMegaquakeLifecycle.rule(6,_now().microsecondsSinceEpoch,soonest.microsecondsSinceEpoch))
+        : soonest.toUtc().difference(_now().toUtc());
     if (delay <= Duration.zero) {
       _expireIfNeeded();
       return;
@@ -474,9 +604,9 @@ class JmaMegaquakeAdvisoryService {
   List<JmaMegaquakeAdvisory> _sortedActive() {
     final items = _byFamily.values.where(_isActive).toList()
       ..sort((left, right) {
-        final priority = jmaMegaquakePriority(
+        final priority = _priority(
           right.keyword,
-        ).compareTo(jmaMegaquakePriority(left.keyword));
+        ).compareTo(_priority(left.keyword));
         if (priority != 0) return priority;
         final leftTime =
             left.reportTime ?? DateTime.fromMillisecondsSinceEpoch(0);
@@ -487,8 +617,13 @@ class JmaMegaquakeAdvisoryService {
     return List<JmaMegaquakeAdvisory>.unmodifiable(items);
   }
 
-  bool _isActive(JmaMegaquakeAdvisory advisory) =>
-      advisory.isActive(now: _now());
+  bool _isActive(JmaMegaquakeAdvisory advisory) {
+    final now = _now();
+    if (!_nativeLifecycle) return advisory.isActive(now:now);
+    final expiry = advisory.expiresAt;
+    return NativeJmaMegaquakeLifecycle.rule(0,(advisory.isCanceled?1:0)|(expiry==null?0:2),
+      expiry?.microsecondsSinceEpoch??0,now.microsecondsSinceEpoch)==1;
+  }
 
   bool _reportTimeIsCurrent(
     JmaMegaquakeAdvisory incoming,
@@ -496,6 +631,10 @@ class JmaMegaquakeAdvisoryService {
   ) {
     final incomingTime = incoming.reportTime;
     final existingTime = existing.reportTime;
+    if (_nativeLifecycle) {
+      return NativeJmaMegaquakeLifecycle.rule(1,incomingTime==null||existingTime==null?0:1,
+        incomingTime?.microsecondsSinceEpoch??0,existingTime?.microsecondsSinceEpoch??0)==1;
+    }
     if (incomingTime == null || existingTime == null) return true;
     return !incomingTime.toUtc().isBefore(existingTime.toUtc());
   }

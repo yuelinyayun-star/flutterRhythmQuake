@@ -20,6 +20,16 @@ class _ControlsState extends State<MobileWeatherPlaybackControls> {
     listenable: widget.controller,
     builder: (context, _) {
       final c = widget.controller, n = c.entries.length;
+      if (!c.schedulerAvailable) {
+        return Padding(
+          key: const ValueKey('weather-playback-unavailable'),
+          padding: const EdgeInsets.only(top: 8),
+          child: Text(
+            c.unavailableReason ?? '实况回放不可用',
+            style: const TextStyle(color: Colors.orangeAccent, fontSize: 11),
+          ),
+        );
+      }
       if (!c.supported)
         return const Padding(
           padding: EdgeInsets.only(top: 8),

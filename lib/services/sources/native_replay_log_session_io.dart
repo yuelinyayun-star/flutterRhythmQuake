@@ -3,7 +3,9 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:isolate';
 import 'dart:typed_data';
+
 import 'package:ffi/ffi.dart';
+
 import 'native_station_core_library_io.dart';
 
 /// Thin archive command bridge. The native owner retains all records/GIFs,
@@ -31,6 +33,31 @@ final class NativeReplayLogSession implements Finalizable {
   static final _archiveAvailable = StationCoreLibrary.library.providesSymbol(
     'rq_replay_open',
   );
+  static bool get supportsDetectionSourceV1 => supported && _detectionSourceV1;
+  static final _detectionSourceV1 = StationCoreLibrary.library.providesSymbol(
+    'rq_replay_detection_source_v1',
+  );
+  static bool get supportsFrameSourceV1 => supported && _frameSourceV1;
+  static final _frameSourceV1 = StationCoreLibrary.library.providesSymbol(
+    'rq_replay_frame_source_v1',
+  );
+  static bool get supportsEpicenterSourceV1 => supported && _epicenterSourceV1;
+  static final _epicenterSourceV1 = StationCoreLibrary.library.providesSymbol(
+    'rq_replay_epicenter_source_v1',
+  );
+  static bool get supportsSourceTriggerV1 => supported && _sourceTriggerV1;
+  static final _sourceTriggerV1 = StationCoreLibrary.library.providesSymbol(
+    'rq_replay_source_trigger_policy_v1',
+  );
+  static final _sourceTriggerPolicy = StationCoreLibrary.library.lookupFunction<
+    Uint32 Function(Uint32), int Function(int)
+  >('rq_replay_source_trigger_policy_v1');
+  static int sourceTriggerPlan(bool automatic, bool recording) =>
+      _sourceTriggerPolicy((automatic ? 1 : 0) | (recording ? 2 : 0));
+  static bool get supportsCivilNamesV1 => supported && _civilNamesV1;
+  static final _civilNamesV1 = StationCoreLibrary.library.providesSymbol(
+    'rq_replay_civil_names_v1',
+  );
   static final _bindings = _Bindings();
   static final _finalizer = NativeFinalizer(_bindings.finalizer);
   static final _portFinalizer = Finalizer<RawReceivePort>(
@@ -47,13 +74,15 @@ final class NativeReplayLogSession implements Finalizable {
 
   void start({
     required String sessionStart,
-    required String stamp,
+    String? stamp,
+    List<int>? civilStamp,
     required String outputDirectory,
     required bool writeToDisk,
   }) {
     command(1, {
       'session_start': sessionStart,
-      'stamp': stamp,
+      'stamp': ?stamp,
+      'civil': ?civilStamp,
       'out_dir': outputDirectory,
       'write_to_disk': writeToDisk,
     });
@@ -116,13 +145,13 @@ final class NativeReplayLogSession implements Finalizable {
   }
 
   Map<String, dynamic> refreshStatus() {
-    final status = _query(false);
+    final status = _query(0);
     _acceptStatus(Map<String, dynamic>.from(status as Map));
     return _status;
   }
 
   List<Map<String, dynamic>> readRecords() {
-    final result = _query(true);
+    final result = _query(1);
     if (result is! List) {
       throw StateError('Archive records unavailable: $result');
     }
@@ -131,11 +160,20 @@ final class NativeReplayLogSession implements Finalizable {
         .toList(growable: false);
   }
 
-  Object? _query(bool records) {
+  /// Only a Windows Debug replay worker with an active temp archive supplies
+  /// a generation ticket. Reading it is a lifecycle barrier, not a frame path.
+  Map<String, int>? debugNiedArchiveTicket() {
+    final epoch = _query(2);
+    return epoch is int && epoch > 0
+        ? {'owner': _id, 'generation': epoch}
+        : null;
+  }
+
+  Object? _query(int part) {
     if (_disposed) throw StateError('Archive session is disposed');
     return using((arena) {
       final length = arena<UintPtr>(), owner = arena<Pointer<Void>>();
-      final pointer = _bindings.query(_id, records ? 1 : 0, length, owner);
+      final pointer = _bindings.query(_id, part, length, owner);
       if (pointer == nullptr) throw StateError('Archive query failed');
       try {
         return jsonDecode(utf8.decode(pointer.asTypedList(length.value)));

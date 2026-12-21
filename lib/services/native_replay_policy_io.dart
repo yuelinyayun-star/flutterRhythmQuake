@@ -1,3 +1,4 @@
+import 'dart:io' show Platform;
 import 'dart:convert';
 import 'dart:ffi';
 import 'package:ffi/ffi.dart';
@@ -7,6 +8,7 @@ import 'sources/native_station_core_library_io.dart';
 /// A bounded borrowed-input command; native errors are never replaced by Dart
 /// policy on supported platforms. No native report/session survives this call.
 abstract final class NativeReplayPolicy {
+  static bool get windowsHost => Platform.isWindows;
   static bool get supported => StationCoreLibrary.supported;
   static final _api = _Bindings();
   static int get calls => _api.calls();

@@ -8,6 +8,7 @@ import '../../core/seedlink_station_style.dart';
 import '../../core/seedlink_activity.dart';
 import 'fdsn_source_catalog.dart';
 import 'fdsn_http_client.dart';
+import 'native_fdsn_station_api.dart';
 
 class FdsnStation {
   static const motionRetention = Duration(minutes: 3);
@@ -156,9 +157,16 @@ class FdsnStationService {
   // Coordinates come from the matched channel epoch at the official metadata
   // owner. The displayed source remains the SeedLink relay selected by the user.
   void acceptChannelStation(FdsnStation station) {
-    if (!_running ||
-        station.source != endpoint.name ||
-        _stationCodes.contains(station.code)) {
+    final sameSource = station.source == endpoint.name;
+    final alreadyKnown = _stationCodes.contains(station.code);
+    if (NativeFdsnStationApi.selected
+        ? !NativeFdsnStationApi.gate(
+            1,
+            _bit(_running),
+            _bit(sameSource),
+            _bit(alreadyKnown),
+          )
+        : !_running || !sameSource || alreadyKnown) {
       return;
     }
     _supplementalStations[station.code] = station;
@@ -194,6 +202,7 @@ class FdsnStationService {
     Duration refreshInterval = const Duration(hours: 12),
   }) async {
     if (_running) return;
+    if (NativeFdsnStationApi.selected) NativeFdsnStationApi.requireAbi();
     _running = true;
     final generation = ++_runGeneration;
     _client = createFdsnHttpClient();
@@ -209,8 +218,18 @@ class FdsnStationService {
 
   Future<void> _refresh(int generation) async {
     final client = _client;
-    if (!_isCurrentRun(generation) || client == null) return;
-    if (_loadingGeneration == generation) return;
+    final current = _isCurrentRun(generation);
+    final loading = _loadingGeneration == generation;
+    if ((NativeFdsnStationApi.selected
+            ? !NativeFdsnStationApi.gate(
+                1,
+                _bit(current),
+                _bit(client != null),
+                _bit(loading),
+              )
+            : !current || loading) ||
+        client == null)
+      return;
     _loadingGeneration = generation;
     onStatusChanged?.call(false);
     try {
@@ -226,16 +245,22 @@ class FdsnStationService {
           .timeout(const Duration(seconds: 20));
       if (!_isCurrentRun(generation) || !identical(client, _client)) return;
 
-      if (response.statusCode != 200) {
+      if (NativeFdsnStationApi.selected
+          ? !NativeFdsnStationApi.gate(2, response.statusCode)
+          : response.statusCode != 200) {
         throw Exception('HTTP ${response.statusCode}');
       }
 
-      final stations = await compute(_parseStationText, (
-        utf8.decode(response.bodyBytes),
-        endpoint.name,
-      ));
+      final stations = await compute(
+        NativeFdsnStationApi.selected
+            ? _parseNativeStationText
+            : _parseStationText,
+        (utf8.decode(response.bodyBytes), endpoint.name),
+      );
       if (!_isCurrentRun(generation) || !identical(client, _client)) return;
-      if (stations.isEmpty) {
+      if (NativeFdsnStationApi.selected
+          ? !NativeFdsnStationApi.gate(3, stations.length)
+          : stations.isEmpty) {
         throw const FormatException('Empty station catalogue');
       }
       _stationCodes = stations.map((s) => s.code).toSet();
@@ -284,8 +309,11 @@ class FdsnStationService {
     onStatusChanged?.call(false);
   }
 
-  bool _isCurrentRun(int generation) =>
-      _running && _runGeneration == generation;
+  static int _bit(bool value) => value ? 1 : 0;
+
+  bool _isCurrentRun(int generation) => NativeFdsnStationApi.selected
+      ? NativeFdsnStationApi.gate(0, _bit(_running), _runGeneration, generation)
+      : _running && _runGeneration == generation;
 
   void dispose() {
     stop();
@@ -294,6 +322,28 @@ class FdsnStationService {
 
   Uri _buildUri() {
     final base = Uri.parse(endpoint.stationUrl);
+    if (NativeFdsnStationApi.selected) {
+      final rows = NativeFdsnStationApi.transform(
+        0,
+        jsonEncode([
+          [
+            for (final entry in base.queryParameters.entries)
+              [entry.key, entry.value],
+          ],
+          [
+            for (final entry in endpoint.query.entries)
+              [entry.key, entry.value],
+          ],
+          DateTime.now().toUtc().toIso8601String(),
+        ]),
+      );
+      return base.replace(
+        queryParameters: {
+          for (final row in rows)
+            (row as List<dynamic>)[0] as String: row[1] as String,
+        },
+      );
+    }
     final query = <String, String>{
       'level': 'station',
       'format': 'text',
@@ -302,6 +352,30 @@ class FdsnStationService {
       ...endpoint.query,
     };
     return base.replace(queryParameters: {...base.queryParameters, ...query});
+  }
+
+  static List<FdsnStation> _parseNativeStationText((String, String) input) {
+    final rows = NativeFdsnStationApi.transform(1, input.$1);
+    DateTime? date(dynamic value) => value == null
+        ? null
+        : DateTime.fromMicrosecondsSinceEpoch(value as int, isUtc: true);
+    FdsnStation station(List<dynamic> row) => FdsnStation(
+      network: row[0] as String,
+      station: row[1] as String,
+      location: '',
+      coordinate: LatLng(
+        double.parse(row[2] as String),
+        double.parse(row[3] as String),
+      ),
+      elevation: row[4] == null ? null : double.parse(row[4] as String),
+      siteName: row[5] as String,
+      startTime: date(row[6]),
+      endTime: date(row[7]),
+      source: input.$2,
+    );
+    return rows
+        .map((row) => station(row as List<dynamic>))
+        .toList(growable: false);
   }
 
   static List<FdsnStation> _parseStationText((String, String) input) {

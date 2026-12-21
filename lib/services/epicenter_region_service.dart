@@ -23,6 +23,9 @@ class EpicenterRegionService {
 
   bool get isLoaded => _nativeLoaded || _resolver != null;
 
+  /// Snapshot of the existing resolver state for the native WHEWS FE lookup.
+  bool get nativeLookupReady => _nativeLoaded;
+
   Future<void> load({AssetBundle? bundle}) {
     if (isLoaded) return Future.value();
     return _loading ??= _load(bundle).whenComplete(() => _loading = null);

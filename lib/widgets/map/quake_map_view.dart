@@ -31,6 +31,9 @@ import 'vector_basemap_gpu_overlays.dart';
 import 'cut17_tsunami_native_markers.dart' show TsunamiNativeMarkerLayer, TsunamiNativeSprite;
 
 import 'background_map_graphics.dart';
+import 'map_fdsn_motion_cache.dart';
+import 'map_overlay_service_sync_coordinator.dart';
+import 'map_provider_binding_coordinator.dart';
 
 import 'package:flutter/foundation.dart'
     show
@@ -286,6 +289,42 @@ class QuakeMapView extends StatefulWidget {
   final ValueChanged<Map<String, DateTime?>>? onWeatherFrameTimes;
   final ValueNotifier<WeatherPlaybackFrame?>? weatherPlayback;
 
+  @visibleForTesting
+  static Map<String, Object?>? debugDiagnosticsFor(State state) {
+    if (state is! _QuakeMapViewState) return null;
+    final bindings = state._providerBindings.diagnostics;
+    final sync = state._overlayServiceSync.diagnostics;
+    return <String, Object?>{
+      'quakeProviderBindCount': bindings.quakeProviderBindCount,
+      'quakeProviderUnbindCount': bindings.quakeProviderUnbindCount,
+      'mapStateBindCount': bindings.mapStateBindCount,
+      'mapStateUnbindCount': bindings.mapStateUnbindCount,
+      'backgroundBindCount': bindings.backgroundBindCount,
+      'backgroundUnbindCount': bindings.backgroundUnbindCount,
+      'totalActiveListeners': bindings.totalActiveListeners,
+      'bindingsDisposed': bindings.disposed,
+      'overlaySyncAppliedCount': sync.appliedCount,
+      'overlaySyncSkippedCount': sync.skippedNoOpCount,
+      'cameraPolicyQueueCount': state._cameraPolicyQueueCount,
+      'cameraPolicyCoalescedCount': state._cameraPolicyCoalescedCount,
+      'buildCount': state._buildCount,
+      'blinkClockActive': state._blinkClockLease != null,
+      'fdsnCacheLength': state._fdsnMotionCache.length,
+      'fdsnCacheEvictedCount': state._fdsnMotionCache.evictedCount,
+      'selectedWeatherAlertId': state._selectedWeatherAlert.value?.id,
+    };
+  }
+
+  @visibleForTesting
+  static void debugSetSelectedWeatherAlert(
+    State state,
+    WeatherAlertMapItem? item,
+  ) {
+    if (state is _QuakeMapViewState) {
+      state._selectedWeatherAlert.value = item;
+    }
+  }
+
   /// NIED 鏁版嵁婧愬垏鎹㈤€氱煡鍣?
 
   static final ValueNotifier<String> niedSourceNotifier = ValueNotifier(
@@ -455,7 +494,8 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   String _snetSource = 'msil';
 
   /// 当前地图上选中的气象预警条目（驱动 WeatherAlertMapLayer 弹窗）
-  WeatherAlertMapItem? _selectedWeatherAlert;
+  final ValueNotifier<WeatherAlertMapItem?> _selectedWeatherAlert =
+      ValueNotifier<WeatherAlertMapItem?>(null);
   DateTime? _popupClosedAt;
 
   /// KMA 监测服务实例
@@ -650,9 +690,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   String _lastForegroundFdsnConfig = '';
   final Map<String, FdsnMotionSample> _pendingFdsnMotionSamples = {};
   final Map<String, FdsnMotionSample> _pendingFdsnMeasuredSamples = {};
-  final Map<String, FdsnMotionSample> _latestFdsnMotionSamples = {};
-  final Map<String, DateTime> _latestFdsnMotionReceivedAt = {};
-  final Map<String, DateTime> _lastFdsnUiUpdateAt = {};
+  final MapFdsnMotionCache _fdsnMotionCache = MapFdsnMotionCache();
   Timer? _fdsnMotionFlushTimer;
   Timer? _fdsnMotionRestartTimer;
 
@@ -667,7 +705,10 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   /// EEW 鏍囪闂儊鐘舵€?
 
   bool get _blinkOn => _blinkNotifier.value;
-  Timer? _blinkTimer;
+  EventAnimationLease? _blinkClockLease;
+  int _cameraPolicyQueueCount = 0;
+  int _cameraPolicyCoalescedCount = 0;
+  int _buildCount = 0;
   EventAnimationLease? _waveAutoZoomClockLease;
   LatLng? _preferredViewCenter;
   double? _preferredDefaultZoom;
@@ -944,7 +985,9 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   }
 
   MapStateProvider? _mapStateProvider;
-  bool _providerCallbacksBound = false;
+  late final MapProviderBindingCoordinator _providerBindings;
+  final MapOverlayServiceSyncCoordinator _overlayServiceSync =
+      MapOverlayServiceSyncCoordinator();
   bool _mapDataServicesStarted = false;
   // 初始设为 true，保证第一次 _resumeMapDataServices 会真正启动数据源。
   // 进入后台时 _pauseMapDataServices 会将其置回 true，回到前台再恢复。
@@ -993,9 +1036,23 @@ class _QuakeMapViewState extends State<QuakeMapView> {
 
   /// 鍒濆鍖栫姸鎬?  ///
   /// 鍚姩鎵€鏈夌洃娴嬫湇鍔″苟璁㈤槄鏁版嵁娴併€?  @override
-  @override
   void initState() {
     super.initState();
+    _providerBindings = MapProviderBindingCoordinator(
+      onStationReplayChanged: _onStationReplayChanged,
+      onQuakeProviderChanged: _onQuakeProviderChanged,
+      onTyphoonListenableChanged: _onTyphoonListenableChanged,
+      onMapStateChanged: _onMapStateChanged,
+      onAllEventsExpired: () {
+        if (!mounted) return;
+        _queueCameraPolicyRefresh(force: false);
+      },
+      onWireStatusCallbacks: _wireStatusCallbacksFor,
+      onUnwireStatusCallbacks: _unwireStatusCallbacks,
+      onQuakeProviderBound: (provider) {
+        _lastTyphoonUpdateRevision = provider.typhoonUpdateRevision;
+      },
+    );
     widget.weatherPlayback?.addListener(_onWeatherPlaybackChanged);
     unawaited(_loadCencIrCameraGeography());
     _loadCameraDefaults();
@@ -1243,10 +1300,12 @@ class _QuakeMapViewState extends State<QuakeMapView> {
       _emitStationSummary(changed: const {'seisjs'});
     });
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
       _startMapDataServices();
     });
     if (BackgroundService().isBackgroundHandlingEnabled) {
-      BackgroundService().mapUiVisibility.addListener(
+      _providerBindings.bindMapUiVisibility(
+        BackgroundService().mapUiVisibility,
         _onMapUiVisibilityChanged,
       );
     }
@@ -1258,7 +1317,8 @@ class _QuakeMapViewState extends State<QuakeMapView> {
         BackgroundService().mapUiVisibility.value,
       );
     }
-    BackgroundService().connectionHostingNotifier.addListener(
+    _providerBindings.bindConnectionHosting(
+      BackgroundService().connectionHostingNotifier,
       _onConnectionHostingChanged,
     );
   }
@@ -2013,6 +2073,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     _cancelStaggeredStartupTimers();
     if (_backgroundPaused) return;
     _backgroundPaused = true;
+    _overlayServiceSync.invalidateAll();
     _kmaService.disconnect();
     _seisjsService.disconnect();
     _pAlertService.stop();
@@ -2915,14 +2976,18 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   @override
   void didUpdateWidget(covariant QuakeMapView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (_syncProviderBindings()) {
+      _syncActivityTimers();
+      _syncAllOverlayServices();
+    }
     if (oldWidget.weatherPlayback != widget.weatherPlayback) {
       oldWidget.weatherPlayback?.removeListener(_onWeatherPlaybackChanged);
       widget.weatherPlayback?.addListener(_onWeatherPlaybackChanged);
     }
     if (widget.weatherOnly && !oldWidget.weatherOnly) {
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => _publishWeatherFrameTimes(),
-      );
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _publishWeatherFrameTimes();
+      });
     }
   }
 
@@ -3469,9 +3534,9 @@ class _QuakeMapViewState extends State<QuakeMapView> {
         if (!enabled) {
           // 图层关闭时清除选中状态
           ChinaWeatherAlertMapService().stop();
-          if (_selectedWeatherAlert != null) {
+          if (_selectedWeatherAlert.value != null) {
             WidgetsBinding.instance.addPostFrameCallback((_) {
-              if (mounted) setState(() => _selectedWeatherAlert = null);
+              if (mounted) _selectedWeatherAlert.value = null;
             });
           }
           return const SizedBox.shrink();
@@ -3483,14 +3548,19 @@ class _QuakeMapViewState extends State<QuakeMapView> {
           valueListenable: ChinaWeatherAlertMapService.alertItemsNotifier,
           builder: (context, alerts, child) {
             if (alerts.isEmpty) return const SizedBox.shrink();
-            return WeatherAlertMapLayer(
-              key: _weatherAlertLayerKey,
-              alerts: alerts,
-              selectedAlert: _selectedWeatherAlert,
-              onDismiss: () {
-                _weatherAlertPickRevision++;
-                _popupClosedAt = DateTime.now();
-                setState(() => _selectedWeatherAlert = null);
+            return ValueListenableBuilder<WeatherAlertMapItem?>(
+              valueListenable: _selectedWeatherAlert,
+              builder: (context, selectedAlert, _) {
+                return WeatherAlertMapLayer(
+                  key: _weatherAlertLayerKey,
+                  alerts: alerts,
+                  selectedAlert: selectedAlert,
+                  onDismiss: () {
+                    _weatherAlertPickRevision++;
+                    _popupClosedAt = DateTime.now();
+                    _selectedWeatherAlert.value = null;
+                  },
+                );
               },
             );
           },
@@ -4029,13 +4099,13 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     );
   }
 
-  void _tickBlinkState(Timer timer) {
+  void _tickBlinkFromClock() {
     if (!mounted) return;
     if (!_needsBlinkRepaint) {
       _syncBlinkTimer();
       return;
     }
-    _blinkNotifier.value = timer.tick.isEven;
+    _blinkNotifier.value = EventAnimationClock.instance.blink2Fps.value.isEven;
   }
 
   void _syncActivityTimers() {
@@ -4047,14 +4117,19 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   void _syncBlinkTimer() {
     final shouldRun = _needsBlinkRepaint;
     if (shouldRun) {
-      _blinkTimer ??= Timer.periodic(
-        const Duration(milliseconds: 500),
-        _tickBlinkState,
-      );
+      if (_blinkClockLease == null) {
+        EventAnimationClock.instance.blink2Fps.addListener(_tickBlinkFromClock);
+        _blinkClockLease = EventAnimationClock.instance.acquire();
+      }
       return;
     }
-    _blinkTimer?.cancel();
-    _blinkTimer = null;
+    if (_blinkClockLease != null) {
+      EventAnimationClock.instance.blink2Fps.removeListener(
+        _tickBlinkFromClock,
+      );
+      _blinkClockLease?.dispose();
+      _blinkClockLease = null;
+    }
     if (!_blinkOn) {
       _blinkNotifier.value = true;
     }
@@ -4101,6 +4176,8 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   }
 
   void _onQuakeProviderChanged() {
+    if (!mounted) return;
+    var needCameraRefresh = false;
     final productKey = Object.hash(
       identityHashCode(_quakeProvider?.cencIrData),
       identityHashCode(_quakeProvider?.shakeMapFrame),
@@ -4108,7 +4185,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     );
     if (_lastHistoryProductCameraKey != productKey) {
       _lastHistoryProductCameraKey = productKey;
-      _queueCameraPolicyRefresh();
+      needCameraRefresh = true;
     }
     if (_stationReplayActive != _lastStationReplayActive) {
       _onStationReplayChanged();
@@ -4116,12 +4193,15 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     _syncActivityTimers();
     _syncVolcanoMapServiceWithOverlay();
     if (PAlertSourceState.events.value.isNotEmpty) {
-      _queueCameraPolicyRefresh();
+      needCameraRefresh = true;
     }
     final provider = _quakeProvider;
     if (provider != null &&
         _lastCameraCarouselIndex != provider.currentUnifiedIndex) {
       _lastCameraCarouselIndex = provider.currentUnifiedIndex;
+      needCameraRefresh = true;
+    }
+    if (needCameraRefresh) {
       _queueCameraPolicyRefresh();
     }
   }
@@ -4156,31 +4236,27 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     return false;
   }
 
+  bool _syncProviderBindings() {
+    final provider = context.read<QuakeProvider>();
+    final mapState = context.read<MapStateProvider>();
+    _quakeProvider = provider;
+    _mapStateProvider = mapState;
+    final quakeChanged = _providerBindings.bindQuakeProvider(provider);
+    final mapStateChanged = _providerBindings.bindMapStateProvider(mapState);
+    if (!quakeChanged && !mapStateChanged) return false;
+    _overlayServiceSync.invalidateAll();
+    return true;
+  }
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    _quakeProvider = context.read<QuakeProvider>();
-    final mapState = context.read<MapStateProvider>();
-    if (_mapStateProvider != mapState) {
-      _mapStateProvider?.removeListener(_onMapStateChanged);
-      _mapStateProvider = mapState;
-      mapState.addListener(_onMapStateChanged);
-    }
-    if (!_providerCallbacksBound) {
-      _quakeProvider!.historyReplay.addListener(_onStationReplayChanged);
-      _quakeProvider!.historyReplay.stationSnapshots.addListener(
-        _onStationReplayChanged,
-      );
-      _quakeProvider?.addListener(_onQuakeProviderChanged);
-      _quakeProvider?.typhoonListenable.addListener(
-        _onTyphoonListenableChanged,
-      );
-      _lastTyphoonUpdateRevision = _quakeProvider?.typhoonUpdateRevision ?? 0;
-      _wireStatusCallbacks();
-      _bindAllEventsExpiredCallback();
-      _providerCallbacksBound = true;
-    }
+    _syncProviderBindings();
     _syncActivityTimers();
+    _syncAllOverlayServices();
+  }
+
+  void _syncAllOverlayServices() {
     _syncVolcanoMapServiceWithOverlay();
     _syncFdsnServicesWithOverlay();
     _syncTyphoonLayerServiceWithOverlay();
@@ -4203,7 +4279,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     if (!sample.hasMeasurement && !sample.active) return;
     _fdsnMotionService.recordDataTime(sample.timestamp);
     final key = '${sample.source}:${sample.code}';
-    final previous = _latestFdsnMotionSamples[key];
+    final previous = _fdsnMotionCache.latestSample(key);
     if (previous != null && sample.timestamp.isBefore(previous.timestamp))
       return;
     if (!sample.hasMeasurement &&
@@ -4232,8 +4308,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
       );
     }
     _pendingFdsnMotionSamples[key] = sample;
-    _latestFdsnMotionSamples[key] = sample;
-    _latestFdsnMotionReceivedAt[key] = DateTime.now();
+    _fdsnMotionCache.recordSample(key, sample, DateTime.now());
     _fdsnMotionFlushTimer ??= Timer(
       const Duration(seconds: 1),
       _flushFdsnMotionSamples,
@@ -4267,8 +4342,9 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     final samples = Map<String, FdsnMotionSample>.from(
       _pendingFdsnMotionSamples,
     );
-    final receivedAt = _latestFdsnMotionReceivedAt;
     _pendingFdsnMotionSamples.clear();
+    final flushNow = DateTime.now();
+    _fdsnMotionCache.pruneExpired(flushNow);
     if (_obsAutomationInputs.hasListeners) {
       for (final sample in _pendingFdsnMeasuredSamples.values) {
         final intensityLevel = sample.intensity?.floor() ?? -1;
@@ -4293,21 +4369,21 @@ class _QuakeMapViewState extends State<QuakeMapView> {
       final sample = entry.value;
       final station = _fdsnStationStore.find(sample.source, sample.code);
       if (station == null) continue;
-      final now = receivedAt[entry.key]!;
+      final now = _fdsnMotionCache.receivedAt(entry.key) ?? flushNow;
       final sameValues =
           station.pga == (sample.pga ?? station.pga) &&
           station.pgv == (sample.pgv ?? station.pgv) &&
           station.intensity == (sample.intensity ?? station.intensity) &&
           (!sample.hasMeasurement || station.sensorType == sample.sensorType) &&
           station.activity == (sample.activity ?? station.activity);
-      final lastUiUpdate = _lastFdsnUiUpdateAt[entry.key];
+      final lastUiUpdate = _fdsnMotionCache.lastUiUpdateAt(entry.key);
       if (sameValues &&
           station.lastMotionUpdate != null &&
           lastUiUpdate != null &&
           now.difference(lastUiUpdate) < const Duration(seconds: 10)) {
         continue;
       }
-      _lastFdsnUiUpdateAt[entry.key] = now;
+      _fdsnMotionCache.markUiUpdated(entry.key, now);
       _fdsnStationStore.update(
         station.copyWith(
           pga: sample.pga,
@@ -4326,12 +4402,12 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   List<FdsnStation> _applyLatestFdsnMotionToStations(
     List<FdsnStation> stations,
   ) {
-    if (_latestFdsnMotionSamples.isEmpty) return stations;
+    if (_fdsnMotionCache.isEmpty) return stations;
     var changed = false;
     final updated = stations
         .map((station) {
           final key = '${station.source}:${station.code}';
-          final sample = _latestFdsnMotionSamples[key];
+          final sample = _fdsnMotionCache.latestSample(key);
           if (sample == null) return station;
           changed = true;
           return station.copyWith(
@@ -4361,15 +4437,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
       mapState?.selectedHistoryEvent,
       product: mapState?.selectedHistoryProduct,
     );
-    _syncFdsnServicesWithOverlay();
-    _syncTyphoonLayerServiceWithOverlay();
-    _syncVolcanoMapServiceWithOverlay();
-    _syncFanRadarServiceWithOverlay();
-    _syncPrecipitationServiceWithOverlay();
-    _syncJmaRadarServiceWithOverlay();
-    _syncJmaSatelliteCloudServiceWithOverlay();
-    _syncNsmcSatelliteCloudServiceWithOverlay();
-    _syncFanSatelliteCloudServiceWithOverlay();
+    _syncAllOverlayServices();
     _syncWaveAutoZoomTimer();
     if (_nativeNiedPipeline)
       _niedPipeline.setEstimateEnabled(_showNiedEstimatedEpicenter);
@@ -4385,15 +4453,18 @@ class _QuakeMapViewState extends State<QuakeMapView> {
       _clearNiedSourceDisplayState();
       _clearPAlertSourceEstimation();
     }
+    var needCameraRefresh = false;
+    var forceCameraRefresh = false;
     if (!_lastCanAutoFollow && canAutoFollow) {
       _informationCameraGroups.leave();
-      _queueCameraPolicyRefresh(force: false);
+      needCameraRefresh = true;
     }
     _lastCanAutoFollow = canAutoFollow;
     if (mapState != null &&
         !mapState.isGestureAutoFollowPaused &&
         _cameraPolicyForce) {
-      _queueCameraPolicyRefresh(force: true);
+      needCameraRefresh = true;
+      forceCameraRefresh = true;
     }
     if (_lastSelectedHistoryCameraKey != selectedHistoryCameraKey) {
       _lastSelectedHistoryCameraKey = selectedHistoryCameraKey;
@@ -4403,11 +4474,14 @@ class _QuakeMapViewState extends State<QuakeMapView> {
         product:
             mapState?.selectedHistoryProduct ?? HistoryMapProduct.earthquake,
       );
-      _queueCameraPolicyRefresh(force: false);
+      needCameraRefresh = true;
     }
     if (!_initialCameraPolicyApplied && mapState?.mapController != null) {
       _initialCameraPolicyApplied = true;
-      _queueCameraPolicyRefresh(force: false);
+      needCameraRefresh = true;
+    }
+    if (needCameraRefresh) {
+      _queueCameraPolicyRefresh(force: forceCameraRefresh);
     }
   }
 
@@ -4445,69 +4519,91 @@ class _QuakeMapViewState extends State<QuakeMapView> {
 
   void _syncFdsnServicesWithOverlay() {
     if (_nativeFdsnPipeline && _backgroundPaused) return;
-    if (!_fdsnSeedLinkEnabled) {
-      _stopFdsnServices(clearStations: true);
-      _lastForegroundFdsnConfig = '';
-      return;
-    }
     final mapState = _mapStateProvider;
-    final enabledSources = FdsnSourceCatalog.enabledSources(
-      (key) => mapState?.isOverlayEnabled(key) == true,
+    final enabledSources = _fdsnSeedLinkEnabled
+        ? FdsnSourceCatalog.enabledSources(
+            (key) => mapState?.isOverlayEnabled(key) == true,
+          )
+        : const <String>{};
+    final sortedSources = enabledSources.toList()..sort();
+    final hosted =
+        BackgroundService().isAndroidConnectionHostedByForegroundService;
+    final snapshot = (
+      _fdsnSeedLinkEnabled,
+      hosted,
+      sortedSources.join('|'),
+      QuakeMapView.fdsnStationLimitNotifier.value,
     );
-    if (enabledSources.isNotEmpty) {
-      if (BackgroundService().isAndroidConnectionHostedByForegroundService) {
-        _stopFdsnServices(clearStations: false);
-        final config = enabledSources.toList()..sort();
-        final signature = config.join('|');
-        if (_lastForegroundFdsnConfig != signature) {
-          _lastForegroundFdsnConfig = signature;
-          unawaited(BackgroundService().requestSourceReload());
-        }
+    _overlayServiceSync.syncIfChanged(MapOverlayServiceKey.fdsn, snapshot, () {
+      if (!_fdsnSeedLinkEnabled) {
+        _stopFdsnServices(clearStations: true);
+        _lastForegroundFdsnConfig = '';
         return;
       }
-      _lastForegroundFdsnConfig = '';
-      _startFdsnServices(enabledSources);
-    } else {
-      _stopFdsnServices(clearStations: true);
-      if (BackgroundService().isAndroidConnectionHostedByForegroundService) {
-        _lastForegroundFdsnConfig = 'none';
-        unawaited(BackgroundService().requestSourceReload());
+      if (enabledSources.isNotEmpty) {
+        if (hosted) {
+          _stopFdsnServices(clearStations: false);
+          final signature = sortedSources.join('|');
+          if (_lastForegroundFdsnConfig != signature) {
+            _lastForegroundFdsnConfig = signature;
+            unawaited(BackgroundService().requestSourceReload());
+          }
+          return;
+        }
+        _lastForegroundFdsnConfig = '';
+        _startFdsnServices(enabledSources);
+      } else {
+        _stopFdsnServices(clearStations: true);
+        if (hosted) {
+          _lastForegroundFdsnConfig = 'none';
+          unawaited(BackgroundService().requestSourceReload());
+        }
       }
-    }
+    });
   }
 
   void _syncVolcanoMapServiceWithOverlay() {
-    if (_backgroundPaused) {
-      _volcanoMapService.stop();
-      return;
-    }
     final mapState = _mapStateProvider;
     final overlayEnabled =
         mapState != null && mapState.isOverlayEnabled('volcanoLayer');
     final hasVolcanoEvent =
         _quakeProvider?.unifiedEvents.any((event) => event.isVolcanoEvent) ==
         true;
-    if (BackgroundService().isAndroidConnectionHostedByForegroundService) {
-      if (overlayEnabled && !_foregroundHostedOverlayKeys.contains('volcano')) {
-        _foregroundHostedOverlayKeys.add('volcano');
-        unawaited(BackgroundService().requestSourceReload());
-      } else if (!overlayEnabled) {
-        _foregroundHostedOverlayKeys.remove('volcano');
+    final hosted =
+        BackgroundService().isAndroidConnectionHostedByForegroundService;
+    final snapshot = (
+      _backgroundPaused,
+      overlayEnabled,
+      hasVolcanoEvent,
+      hosted,
+    );
+    _overlayServiceSync.syncIfChanged(MapOverlayServiceKey.volcano, snapshot, () {
+      if (_backgroundPaused) {
+        _volcanoMapService.stop();
+        return;
       }
-      // The host supplies overlay snapshots; hidden-layer event badges still
-      // need standing warnings, without restarting all background sources.
-      if (hasVolcanoEvent && !overlayEnabled) {
+      if (hosted) {
+        if (overlayEnabled && !_foregroundHostedOverlayKeys.contains('volcano')) {
+          _foregroundHostedOverlayKeys.add('volcano');
+          unawaited(BackgroundService().requestSourceReload());
+        } else if (!overlayEnabled) {
+          _foregroundHostedOverlayKeys.remove('volcano');
+        }
+        // The host supplies overlay snapshots; hidden-layer event badges still
+        // need standing warnings, without restarting all background sources.
+        if (hasVolcanoEvent && !overlayEnabled) {
+          _volcanoMapService.start();
+        } else {
+          _volcanoMapService.stop();
+        }
+        return;
+      }
+      if (overlayEnabled || hasVolcanoEvent) {
         _volcanoMapService.start();
       } else {
         _volcanoMapService.stop();
       }
-      return;
-    }
-    if (overlayEnabled || hasVolcanoEvent) {
-      _volcanoMapService.start();
-    } else {
-      _volcanoMapService.stop();
-    }
+    });
   }
 
   List<JmaVolcanoSite> _volcanoSitesForEvents(List<UnifiedQuakeData> events) {
@@ -4572,110 +4668,149 @@ class _QuakeMapViewState extends State<QuakeMapView> {
 
   void _syncTyphoonLayerServiceWithOverlay() {
     final mapState = _mapStateProvider;
-    if (mapState == null) return;
-    _quakeProvider?.setTyphoonLayerEnabled(
-      mapState.isOverlayEnabled('typhoonLayer'),
-    );
+    final provider = _quakeProvider;
+    if (mapState == null || provider == null) return;
+    final enabled = mapState.isOverlayEnabled('typhoonLayer');
+    final snapshot = (enabled, identityHashCode(provider));
+    _overlayServiceSync.syncIfChanged(MapOverlayServiceKey.typhoon, snapshot, () {
+      provider.setTyphoonLayerEnabled(enabled);
+    });
   }
 
   void _syncFanRadarServiceWithOverlay() {
     final mapState = _mapStateProvider;
     final shouldRun =
         mapState != null && mapState.isOverlayEnabled('radarChinaLayer');
-    if (BackgroundService().isAndroidConnectionHostedByForegroundService) {
-      _fanRadarService.stop(clear: false);
-      if (shouldRun && !_foregroundHostedOverlayKeys.contains('fanRadar')) {
-        _foregroundHostedOverlayKeys.add('fanRadar');
-        _requestHostedWeatherSourceSync();
-      } else if (!shouldRun) {
-        _foregroundHostedOverlayKeys.remove('fanRadar');
-        _latestFanRadarFrame = null;
-        _notifyLayer(_fanRadarLayerRevision);
+    final hosted =
+        BackgroundService().isAndroidConnectionHostedByForegroundService;
+    final snapshot = (shouldRun, hosted);
+    _overlayServiceSync.syncIfChanged(MapOverlayServiceKey.fanRadar, snapshot, () {
+      if (hosted) {
+        _fanRadarService.stop(clear: false);
+        if (shouldRun && !_foregroundHostedOverlayKeys.contains('fanRadar')) {
+          _foregroundHostedOverlayKeys.add('fanRadar');
+          _requestHostedWeatherSourceSync();
+        } else if (!shouldRun) {
+          _foregroundHostedOverlayKeys.remove('fanRadar');
+          if (_latestFanRadarFrame != null) {
+            _latestFanRadarFrame = null;
+            _notifyLayer(_fanRadarLayerRevision);
+          }
+        }
+        return;
       }
-      return;
-    }
-    if (shouldRun) {
-      _fanRadarService.start(interval: FanRadarService.refreshInterval);
-    } else {
-      _fanRadarService.stop(clear: true);
-    }
+      if (shouldRun) {
+        _fanRadarService.start(interval: FanRadarService.refreshInterval);
+      } else {
+        _fanRadarService.stop(clear: true);
+      }
+    });
   }
 
   void _syncPrecipitationServiceWithOverlay() {
     final shouldRun =
         _mapStateProvider?.isOverlayEnabled('precipitationChinaLayer') == true;
-    if (BackgroundService().isAndroidConnectionHostedByForegroundService) {
-      _precipitationService.stop(clear: false);
-      if (shouldRun &&
-          !_foregroundHostedOverlayKeys.contains('cmaPrecipitation')) {
-        _foregroundHostedOverlayKeys.add('cmaPrecipitation');
-        _requestHostedWeatherSourceSync();
-      } else if (!shouldRun) {
-        _foregroundHostedOverlayKeys.remove('cmaPrecipitation');
-        _latestPrecipitationFrame = null;
-        _notifyLayer(_precipitationLayerRevision);
-      }
-      return;
-    }
-    if (shouldRun) {
-      _precipitationService.start(
-        interval: FanRadarService.precipitationRefreshInterval,
-      );
-    } else {
-      _precipitationService.stop(clear: true);
-    }
+    final hosted =
+        BackgroundService().isAndroidConnectionHostedByForegroundService;
+    final snapshot = (shouldRun, hosted);
+    _overlayServiceSync.syncIfChanged(
+      MapOverlayServiceKey.precipitation,
+      snapshot,
+      () {
+        if (hosted) {
+          _precipitationService.stop(clear: false);
+          if (shouldRun &&
+              !_foregroundHostedOverlayKeys.contains('cmaPrecipitation')) {
+            _foregroundHostedOverlayKeys.add('cmaPrecipitation');
+            _requestHostedWeatherSourceSync();
+          } else if (!shouldRun) {
+            _foregroundHostedOverlayKeys.remove('cmaPrecipitation');
+            if (_latestPrecipitationFrame != null) {
+              _latestPrecipitationFrame = null;
+              _notifyLayer(_precipitationLayerRevision);
+            }
+          }
+          return;
+        }
+        if (shouldRun) {
+          _precipitationService.start(
+            interval: FanRadarService.precipitationRefreshInterval,
+          );
+        } else {
+          _precipitationService.stop(clear: true);
+        }
+      },
+    );
   }
 
   void _syncJmaRadarServiceWithOverlay() {
     final mapState = _mapStateProvider;
     final shouldRun =
         mapState != null && mapState.isOverlayEnabled('jmaRadarLayer');
-    if (BackgroundService().isAndroidConnectionHostedByForegroundService) {
-      _jmaRadarService.stop(clear: false);
-      if (shouldRun && !_foregroundHostedOverlayKeys.contains('jmaRadar')) {
-        _foregroundHostedOverlayKeys.add('jmaRadar');
-        _requestHostedWeatherSourceSync();
-      } else if (!shouldRun) {
-        _foregroundHostedOverlayKeys.remove('jmaRadar');
-        _latestJmaRadarFrame = null;
-        _notifyLayer(_jmaRadarLayerRevision);
+    final hosted =
+        BackgroundService().isAndroidConnectionHostedByForegroundService;
+    final snapshot = (shouldRun, hosted);
+    _overlayServiceSync.syncIfChanged(MapOverlayServiceKey.jmaRadar, snapshot, () {
+      if (hosted) {
+        _jmaRadarService.stop(clear: false);
+        if (shouldRun && !_foregroundHostedOverlayKeys.contains('jmaRadar')) {
+          _foregroundHostedOverlayKeys.add('jmaRadar');
+          _requestHostedWeatherSourceSync();
+        } else if (!shouldRun) {
+          _foregroundHostedOverlayKeys.remove('jmaRadar');
+          if (_latestJmaRadarFrame != null) {
+            _latestJmaRadarFrame = null;
+            _notifyLayer(_jmaRadarLayerRevision);
+          }
+        }
+        return;
       }
-      return;
-    }
-    if (shouldRun) {
-      _jmaRadarService.start(interval: JmaRadarService.refreshInterval);
-    } else {
-      _jmaRadarService.stop(clear: true);
-    }
+      if (shouldRun) {
+        _jmaRadarService.start(interval: JmaRadarService.refreshInterval);
+      } else {
+        _jmaRadarService.stop(clear: true);
+      }
+    });
   }
 
   void _syncJmaSatelliteCloudServiceWithOverlay() {
     final mapState = _mapStateProvider;
     final shouldRun =
         mapState != null && mapState.isOverlayEnabled('jmaSatelliteCloudLayer');
-    if (BackgroundService().isAndroidConnectionHostedByForegroundService) {
-      _jmaSatelliteCloudService.stop(clear: false);
-      if (shouldRun &&
-          !_foregroundHostedOverlayKeys.contains('jmaSatelliteCloud')) {
-        _foregroundHostedOverlayKeys.add('jmaSatelliteCloud');
-        BackgroundService().syncSatelliteCloudLayers();
-      } else if (!shouldRun) {
-        if (_foregroundHostedOverlayKeys.remove('jmaSatelliteCloud')) {
-          BackgroundService().syncSatelliteCloudLayers();
+    final hosted =
+        BackgroundService().isAndroidConnectionHostedByForegroundService;
+    final snapshot = (shouldRun, hosted);
+    _overlayServiceSync.syncIfChanged(
+      MapOverlayServiceKey.jmaSatelliteCloud,
+      snapshot,
+      () {
+        if (hosted) {
+          _jmaSatelliteCloudService.stop(clear: false);
+          if (shouldRun &&
+              !_foregroundHostedOverlayKeys.contains('jmaSatelliteCloud')) {
+            _foregroundHostedOverlayKeys.add('jmaSatelliteCloud');
+            BackgroundService().syncSatelliteCloudLayers();
+          } else if (!shouldRun) {
+            if (_foregroundHostedOverlayKeys.remove('jmaSatelliteCloud')) {
+              BackgroundService().syncSatelliteCloudLayers();
+            }
+            if (_latestJmaSatelliteCloudFrame != null) {
+              _latestJmaSatelliteCloudFrame = null;
+              _notifyLayer(_jmaSatelliteCloudLayerRevision);
+            }
+          }
+          return;
         }
-        _latestJmaSatelliteCloudFrame = null;
-        _notifyLayer(_jmaSatelliteCloudLayerRevision);
-      }
-      return;
-    }
-    _foregroundHostedOverlayKeys.remove('jmaSatelliteCloud');
-    if (shouldRun) {
-      _jmaSatelliteCloudService.start(
-        interval: JmaSatelliteCloudService.refreshInterval,
-      );
-    } else {
-      _jmaSatelliteCloudService.stop(clear: true);
-    }
+        _foregroundHostedOverlayKeys.remove('jmaSatelliteCloud');
+        if (shouldRun) {
+          _jmaSatelliteCloudService.start(
+            interval: JmaSatelliteCloudService.refreshInterval,
+          );
+        } else {
+          _jmaSatelliteCloudService.stop(clear: true);
+        }
+      },
+    );
   }
 
   void _syncNsmcSatelliteCloudServiceWithOverlay() {
@@ -4683,52 +4818,77 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     final shouldRun =
         mapState != null &&
         mapState.isOverlayEnabled('nsmcSatelliteCloudLayer');
-    if (BackgroundService().isAndroidConnectionHostedByForegroundService) {
-      _nsmcSatelliteCloudService.stop(clear: false);
-      if (shouldRun &&
-          !_foregroundHostedOverlayKeys.contains('nsmcSatelliteCloud')) {
-        _foregroundHostedOverlayKeys.add('nsmcSatelliteCloud');
-        BackgroundService().syncSatelliteCloudLayers();
-      } else if (!shouldRun) {
-        if (_foregroundHostedOverlayKeys.remove('nsmcSatelliteCloud')) {
-          BackgroundService().syncSatelliteCloudLayers();
+    final hosted =
+        BackgroundService().isAndroidConnectionHostedByForegroundService;
+    final snapshot = (shouldRun, hosted);
+    _overlayServiceSync.syncIfChanged(
+      MapOverlayServiceKey.nsmcSatelliteCloud,
+      snapshot,
+      () {
+        if (hosted) {
+          _nsmcSatelliteCloudService.stop(clear: false);
+          if (shouldRun &&
+              !_foregroundHostedOverlayKeys.contains('nsmcSatelliteCloud')) {
+            _foregroundHostedOverlayKeys.add('nsmcSatelliteCloud');
+            BackgroundService().syncSatelliteCloudLayers();
+          } else if (!shouldRun) {
+            if (_foregroundHostedOverlayKeys.remove('nsmcSatelliteCloud')) {
+              BackgroundService().syncSatelliteCloudLayers();
+            }
+            if (_latestNsmcSatelliteCloudFrame != null) {
+              _latestNsmcSatelliteCloudFrame = null;
+              _notifyLayer(_nsmcSatelliteCloudLayerRevision);
+            }
+          }
+          return;
         }
-        _latestNsmcSatelliteCloudFrame = null;
-        _notifyLayer(_nsmcSatelliteCloudLayerRevision);
-      }
-      return;
-    }
-    _foregroundHostedOverlayKeys.remove('nsmcSatelliteCloud');
-    if (shouldRun) {
-      _nsmcSatelliteCloudService.start(
-        interval: NsmcSatelliteCloudService.refreshInterval,
-      );
-    } else {
-      _nsmcSatelliteCloudService.stop(clear: true);
-    }
+        _foregroundHostedOverlayKeys.remove('nsmcSatelliteCloud');
+        if (shouldRun) {
+          _nsmcSatelliteCloudService.start(
+            interval: NsmcSatelliteCloudService.refreshInterval,
+          );
+        } else {
+          _nsmcSatelliteCloudService.stop(clear: true);
+        }
+      },
+    );
   }
 
   void _syncFanSatelliteCloudServiceWithOverlay() {
     final mapState = _mapStateProvider;
     final shouldRun =
         mapState != null && mapState.isOverlayEnabled('satelliteCloudLayer');
-    if (BackgroundService().isAndroidConnectionHostedByForegroundService) {
-      _fanSatelliteCloudService.stop(clear: false);
-      if (shouldRun && !_foregroundHostedOverlayKeys.contains('fanSatellite')) {
-        _foregroundHostedOverlayKeys.add('fanSatellite');
-        _requestHostedWeatherSourceSync();
-      } else if (!shouldRun) {
-        _foregroundHostedOverlayKeys.remove('fanSatellite');
-        _latestFanSatelliteCloudFrame = null;
-        _notifyLayer(_fanSatelliteCloudLayerRevision);
-      }
-      return;
-    }
-    if (shouldRun) {
-      _fanSatelliteCloudService.start(interval: const Duration(minutes: 30));
-    } else {
-      _fanSatelliteCloudService.stop(clear: true);
-    }
+    final hosted =
+        BackgroundService().isAndroidConnectionHostedByForegroundService;
+    final snapshot = (shouldRun, hosted);
+    _overlayServiceSync.syncIfChanged(
+      MapOverlayServiceKey.fanSatelliteCloud,
+      snapshot,
+      () {
+        if (hosted) {
+          _fanSatelliteCloudService.stop(clear: false);
+          if (shouldRun &&
+              !_foregroundHostedOverlayKeys.contains('fanSatellite')) {
+            _foregroundHostedOverlayKeys.add('fanSatellite');
+            _requestHostedWeatherSourceSync();
+          } else if (!shouldRun) {
+            _foregroundHostedOverlayKeys.remove('fanSatellite');
+            if (_latestFanSatelliteCloudFrame != null) {
+              _latestFanSatelliteCloudFrame = null;
+              _notifyLayer(_fanSatelliteCloudLayerRevision);
+            }
+          }
+          return;
+        }
+        if (shouldRun) {
+          _fanSatelliteCloudService.start(
+            interval: const Duration(minutes: 30),
+          );
+        } else {
+          _fanSatelliteCloudService.stop(clear: true);
+        }
+      },
+    );
   }
 
   void _refreshFanSatelliteCloudOnTyphoonUpdate() {
@@ -4795,6 +4955,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
       } else {
         _fdsnStationSubscriptions.remove(source)?.cancel();
         service.stop();
+        _fdsnMotionCache.removeSource(source);
         if (_fdsnStationStore.removeSource(source)) {
           _notifyLayer(_fdsnLayerRevision);
         }
@@ -4861,9 +5022,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     _fdsnMotionFlushTimer = null;
     _pendingFdsnMotionSamples.clear();
     if (clearStations) {
-      _latestFdsnMotionSamples.clear();
-      _latestFdsnMotionReceivedAt.clear();
-      _lastFdsnUiUpdateAt.clear();
+      _fdsnMotionCache.clear();
     }
     _pendingFdsnMeasuredSamples.clear();
     _fdsnMotionService.disconnect(
@@ -4883,16 +5042,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
 
   /// 缁戝畾鎵€鏈変簨浠惰繃鏈熷洖璋?
 
-  void _bindAllEventsExpiredCallback() {
-    final provider = _quakeProvider;
-    if (provider == null) return;
-    provider.onAllEventsExpired = () {
-      if (!mounted) return;
-      // Align with kanameishi: expire triggers a normal auto-policy refresh.
-      // It is not a forced default reset; manual lock still wins.
-      _queueCameraPolicyRefresh(force: false);
-    };
-  }
+
 
   /// 澶勭悊鏂伴璀︿簨浠?  ///
   /// 单预警：定位到震中，zoom=6.0
@@ -5837,11 +5987,18 @@ class _QuakeMapViewState extends State<QuakeMapView> {
 
   void _queueCameraPolicyRefresh({bool force = false}) {
     if (!mounted) return;
-    _syncWaveAutoZoomTimer();
     _cameraPolicyForce = _cameraPolicyForce || force;
-    if (!(_mapStateProvider?.isSeismicViewportVisible ?? true)) return;
-    if (_cameraPolicyQueued) return;
+    if (!(_mapStateProvider?.isSeismicViewportVisible ?? true)) {
+      _syncWaveAutoZoomTimer();
+      return;
+    }
+    if (_cameraPolicyQueued) {
+      _cameraPolicyCoalescedCount++;
+      return;
+    }
+    _syncWaveAutoZoomTimer();
     _cameraPolicyQueued = true;
+    _cameraPolicyQueueCount++;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _cameraPolicyQueued = false;
       if (!mounted) return;
@@ -5949,6 +6106,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
 
     final mapEvents = provider.unifiedMapEvents;
     final eewEvents = _unifiedEewMapEvents(provider);
+
     final desktop = !UiScale.isPhone(context);
     if (eewEvents.isNotEmpty ||
         mapState.isHistoryEventSelected ||
@@ -6742,13 +6900,23 @@ class _QuakeMapViewState extends State<QuakeMapView> {
 
   /// 杩炴帴鐘舵€佸洖璋冪粦瀹?  ///
   /// 灏嗗悇鐩戞祴鏈嶅姟鐨勭姸鎬佸彉鍖栧洖璋冪粦瀹氬埌 QuakeProvider銆?  /// 褰撴湇鍔¤繛鎺ユ垨鏂紑鏃讹紝鏇存柊鍏ㄥ眬鐘舵€併€?
-  void _wireStatusCallbacks() {
-    final provider = _quakeProvider;
-    if (provider == null) return;
+  void _unwireStatusCallbacks() {
+    _lmoniService.onStatusChanged = null;
+    _yahooService.onStatusChanged = null;
+    _kmaService.onStatusChanged = null;
+    _cwaService.onStatusChanged = null;
+    _seisjsService.onStatusChanged = null;
+    _snetService.onStatusChanged = null;
+    _pAlertService.onStatusChanged = null;
+  }
+
+  void _wireStatusCallbacksFor(QuakeProvider provider) {
+    bool isActiveProvider() => mounted && identical(_quakeProvider, provider);
+
     void updateNiedStatus(bool connected) {
-      if (!mounted) return;
+      if (!isActiveProvider()) return;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted) return;
+        if (!isActiveProvider()) return;
         provider.updateSourceStatus(
           'NIED',
           connected ? SourceStatus.connected : SourceStatus.error,
@@ -6773,14 +6941,14 @@ class _QuakeMapViewState extends State<QuakeMapView> {
           ? SourceStatus.connected
           : SourceStatus.error;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
+        if (isActiveProvider()) {
           provider.updateSourceStatus('KMA', status);
         }
       });
     };
     _cwaService.onStatusChanged = (connected) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
+        if (isActiveProvider()) {
           provider.updateSourceStatus(
             'TREM',
             connected ? SourceStatus.connected : SourceStatus.error,
@@ -6790,7 +6958,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     };
     _seisjsService.onStatusChanged = (connected) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
+        if (isActiveProvider()) {
           provider.updateSourceStatus(
             'SeisJS',
             connected ? SourceStatus.connected : SourceStatus.error,
@@ -6801,7 +6969,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     _snetService.onStatusChanged = (connected) {
       if (_usesArraySnet) return;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
+        if (isActiveProvider()) {
           provider.updateSourceStatus(
             'S-net',
             connected ? SourceStatus.connected : SourceStatus.error,
@@ -6811,7 +6979,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     };
     _pAlertService.onStatusChanged = (connected) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
+        if (isActiveProvider()) {
           provider.updateSourceStatus(
             'P-Alert',
             connected
@@ -7803,7 +7971,6 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   /// 閲婃斁璧勬簮
   ///
   /// 鍙栨秷璁㈤槄骞跺仠姝㈡墍鏈夌洃娴嬫湇鍔°€?  @override
-  @override
   void dispose() {
     _releaseNiedAuthority(repaint: false, clearCatalogue: true, reason: 'RQ/niedAuthority.release.dispose');
     _displayExpiryLifecycle?.dispose();
@@ -7820,11 +7987,11 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     if (NiedRealtimePipeline.supported) _niedPipeline.dispose();
     if (FdsnRealtimePipeline.supported) _fdsnPipeline.dispose();
     _niedArrayObservations.dispose();
-    _quakeProvider?.historyReplay.removeListener(_onStationReplayChanged);
-    _quakeProvider?.historyReplay.stationSnapshots.removeListener(
-      _onStationReplayChanged,
-    );
-    _blinkTimer?.cancel();
+    _providerBindings.dispose();
+    _overlayServiceSync.invalidateAll();
+    EventAnimationClock.instance.blink2Fps.removeListener(_tickBlinkFromClock);
+    _blinkClockLease?.dispose();
+    _blinkClockLease = null;
     EventAnimationClock.instance.second1Fps.removeListener(_syncWaveAutoZoom);
     _waveAutoZoomClockLease?.dispose();
     _stopNiedWaveClock();
@@ -7912,15 +8079,10 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     _seisjsSubscription?.cancel();
     _lpgmSnapshotSubscription?.cancel();
     _seisjsService.disconnect();
-    _quakeProvider?.removeListener(_onQuakeProviderChanged);
-    _quakeProvider?.typhoonListenable.removeListener(
-      _onTyphoonListenableChanged,
-    );
-    _mapStateProvider?.removeListener(_onMapStateChanged);
     _preferredEventFocusTimer?.cancel();
     _preferredEventFocusTimer = null;
     _preferredInfoFillRevision.dispose();
-    _stopFdsnServices();
+    _stopFdsnServices(clearStations: true);
     _fanRadarSubscription?.cancel();
     _precipitationSubscription?.cancel();
     _precipitationService.stop(clear: false);
@@ -7943,7 +8105,10 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     _lmoniService.stop();
     NiedMonitorService().stop();
     _yahooService.stop();
-    _snetService.dispose();
+    // SnetService is a process-wide singleton; stop monitoring instead of
+    // permanently closing its StreamController / http.Client on map unmount.
+    _snetService.onDataUpdated = null;
+    _snetService.stopMonitoring();
     _whewsNiedService.dispose();
     _whewsSnetService.dispose();
     _whewsKmaService.dispose();
@@ -7969,25 +8134,22 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     _nsmcSatelliteCloudLayerRevision.dispose();
     _fanSatelliteCloudLayerRevision.dispose();
     _blinkNotifier.dispose();
+    _selectedWeatherAlert.dispose();
     _cancelStaggeredStartupTimers();
     _backgroundMapGraphics.dispose();
     _tileResetController.close();
-    if (BackgroundService().isBackgroundHandlingEnabled) {
-      BackgroundService().mapUiVisibility.removeListener(
-        _onMapUiVisibilityChanged,
-      );
-    }
-    BackgroundService().connectionHostingNotifier.removeListener(
-      _onConnectionHostingChanged,
-    );
     super.dispose();
   }
 
   /// 构建地图视图
   ///
   /// 鎸夊浘灞傞『搴忓彔鍔犳樉绀哄悇鏁版嵁灞傘€?  @override
-  @override
   Widget build(BuildContext context) {
+    // Subscribe only to instance changes. A parent can replace either
+    // provider while reusing exactly the same map widget and GlobalKey.
+    context.select<QuakeProvider, QuakeProvider>((provider) => provider);
+    context.select<MapStateProvider, MapStateProvider>((state) => state);
+    _buildCount++;
     return Stack(
       children: [
         Container(
@@ -8062,9 +8224,11 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                           final offset = tapPosition.relative ?? Offset.zero;
 
                           // 检查是否点击在当前打开的弹窗卡片矩形区域内
+                          final currentSelectedAlert =
+                              _selectedWeatherAlert.value;
                           final cardRect =
                               WeatherAlertMapLayer.getPopupCardRect(
-                                _selectedWeatherAlert,
+                                currentSelectedAlert,
                                 camera,
                               );
                           if (cardRect != null &&
@@ -8082,11 +8246,11 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                             return;
                           }
                           if (hit != null) {
-                            if (hit.id != _selectedWeatherAlert?.id) {
-                              setState(() => _selectedWeatherAlert = hit);
+                            if (hit.id != _selectedWeatherAlert.value?.id) {
+                              _selectedWeatherAlert.value = hit;
                             }
-                          } else if (_selectedWeatherAlert != null) {
-                            setState(() => _selectedWeatherAlert = null);
+                          } else if (_selectedWeatherAlert.value != null) {
+                            _selectedWeatherAlert.value = null;
                           }
                         },
                       );
@@ -8529,7 +8693,10 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                     .where((event) => event.source == 'sasmex')
                     .toList(growable: false);
                 if (sasmexEvents.isNotEmpty) {
-                  allLayers.add(SasmexMapLayer(events: sasmexEvents));
+                  allLayers.add(SasmexMapLayer(
+                    events: sasmexEvents,
+                    nativeMask: provider.nativeWaveDisplay?.sasmexState,
+                  ));
                 }
                 final userPos = LocationService().currentPosition;
                 final userLatLng = userPos != null
@@ -8540,6 +8707,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                     UnifiedEventWaveLayers(
                       events: unifiedEvents,
                       mapEvents: provider.unifiedMapEvents,
+                      nativeWaves: provider.nativeWaveDisplay,
                       userPosition: userLatLng,
                       blinkOn: _blinkNotifier.value,
                       blinkListenable: _blinkNotifier,

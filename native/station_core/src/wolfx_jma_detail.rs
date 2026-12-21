@@ -2,6 +2,9 @@ use crate::unified_event_policy::absolute;
 use serde_json::{json, Value};
 use std::{ptr, slice};
 
+mod feed;
+mod projection;
+
 const MAX_INPUT: usize = 16 * 1024 * 1024;
 
 fn indexed<'a>(items: &'a Value, index: &Value) -> Option<&'a Value> {
@@ -25,7 +28,7 @@ fn report_order(report: &Value) -> (Option<i64>, bool) {
     (published, report["status"] == "cancelled")
 }
 
-fn reports(root: &Value) -> Option<Value> {
+pub(crate) fn reports(root: &Value) -> Option<Value> {
     let mut rows = Vec::new();
     for event in root.get("events")?.as_array()? {
         let Some(event_id) = event["eventId"].as_str().filter(|id| !id.is_empty()) else {

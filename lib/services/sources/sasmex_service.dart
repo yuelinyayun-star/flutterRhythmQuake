@@ -1,11 +1,16 @@
 import 'dart:async';
+
 import 'api_json_decoder.dart';
+
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
+
 import 'source_socket.dart';
+import 'native_sasmex_relay_owner.dart';
+import 'native_sasmex_reports.dart';
 
 import 'base_source.dart';
 import 'sasmex_report_sequence.dart';
@@ -30,9 +35,33 @@ class SasmexService extends BaseSourceService {
   static const _defaultReportText = '第1報';
   static const _reportsPreferenceKey = 'sasmex_report_sequence_v1';
 
-  SasmexService({this.url = defaultUrl});
+  SasmexService({
+    this.url = defaultUrl,
+    this.legacyReportsForTest = false,
+    this.legacyLifecycleForTest = false,
+    this.socketFactoryForTest,
+  });
+
+  @visibleForTesting
+  final bool legacyReportsForTest;
+  @visibleForTesting
+  final bool legacyLifecycleForTest;
+  @visibleForTesting
+  final WebSocketChannel Function(Uri)? socketFactoryForTest;
+
+  void _ensureReportOwner() {
+    if (_reportsDisposed || legacyReportsForTest || !NativeSasmexReports.enabled) {
+      return;
+    }
+    _nativeReports ??= NativeSasmexReports(
+      requireParser: NativeSasmexReports.parserEnabled,
+    );
+  }
 
   final String url;
+  NativeSasmexRelayOwner? _nativeRelay;
+  @visibleForTesting
+  bool get usesNativeRelayForTest => _nativeRelay != null;
   WebSocketChannel? _channel;
   StreamSubscription<dynamic>? _subscription;
   Timer? _reconnectTimer;
@@ -40,7 +69,11 @@ class SasmexService extends BaseSourceService {
   int _generation = 0;
   int _retryCount = 0;
   bool _running = false;
-  final _reports = SasmexReportSequence();
+  late final _reports = SasmexReportSequence();
+  NativeSasmexReports? _nativeReports;
+  @visibleForTesting
+  bool get usesNativeReportsForTest => _nativeReports != null;
+  bool _reportsDisposed = false;
   SharedPreferences? _prefs;
   Future<void>? _reportsLoaded;
   Future<void> _reportsSaved = Future<void>.value();
@@ -50,6 +83,17 @@ class SasmexService extends BaseSourceService {
 
   @override
   void connect() {
+    _ensureReportOwner();
+    if (NativeSasmexRelayOwner.enabled && !legacyLifecycleForTest) {
+      (_nativeRelay ??= NativeSasmexRelayOwner(
+        url: url,
+        prepare: _loadReports,
+        onStatus: (status) => onStatusChanged?.call(status),
+        onMessage: _receivePayload,
+        socketFactory: socketFactoryForTest,
+      )).connect();
+      return;
+    }
     if (_running) return;
     _running = true;
     _retryCount = 0;
@@ -63,7 +107,8 @@ class SasmexService extends BaseSourceService {
     try {
       await _loadReports();
       if (!_running || generation != _generation) return;
-      final channel = connectSourceSocket(Uri.parse(url));
+      final uri = Uri.parse(url);
+      final channel = socketFactoryForTest?.call(uri) ?? connectSourceSocket(uri);
       _channel = channel;
       await channel.ready.timeout(const Duration(seconds: 20));
       if (!_current(channel, generation)) return;
@@ -83,6 +128,10 @@ class SasmexService extends BaseSourceService {
 
   void _receive(WebSocketChannel channel, int generation, dynamic message) {
     if (!_current(channel, generation)) return;
+    _receivePayload(message);
+  }
+
+  void _receivePayload(Object? message) {
     try {
       final decoded = message is String
           ? decodeApiJson(message)
@@ -102,37 +151,63 @@ class SasmexService extends BaseSourceService {
     final prefs = await SharedPreferences.getInstance();
     await prefs.reload(); // Android foreground/background isolates share state.
     _prefs = prefs;
+    if (_reportsDisposed) return;
+    _ensureReportOwner();
     final encoded = prefs.getString(_reportsPreferenceKey);
     if (encoded == null) return;
     try {
-      _reports.restore(encoded);
+      final native = _nativeReports;
+      if (native == null) {
+        _reports.restore(encoded);
+      } else {
+        native.restore(encoded);
+      }
     } catch (error) {
       debugPrint('SASMEX: invalid saved report sequence: $error');
     }
   })();
 
   UnifiedQuakeData? _acceptRelayFrame(Map<String, dynamic> frame) {
-    final decoded = parseRelayFrame(frame);
+    final native = _nativeReports;
+    final decoded = native != null && NativeSasmexReports.parserEnabled
+        ? parseNativeRelayFrame(frame, native)
+        : parseRelayFrame(frame);
     if (decoded == null) return null;
+    if (native != null) {
+      final body = decoded.sourcePayload;
+      if (body == null) return null;
+      final number = native.accept(
+        id: decoded.eventId,
+        time: decoded.reportTime?.millisecondsSinceEpoch,
+        snapshot: decoded.isSnapshot,
+        canonical: SasmexReportSequence.legacyCanonicalBody(body),
+      );
+      if (number == null) return null;
+      final pending = native.takeCheckpoint();
+      if (pending != null) _saveReports(pending);
+      return decoded.copyWith(
+        reportNumText: '第$number報',
+        hasReportSequence: true,
+      );
+    }
     final before = _reports.encode();
     final accepted = _reports.accept(decoded);
     if (accepted == null) return null;
     final encoded = _reports.encode();
-    if (encoded != before) {
-      // Serialize writes so a preceding report cannot overwrite the latest one.
-      _reportsSaved = _reportsSaved
-          .then((_) async {
-            final saved = await _prefs!.setString(
-              _reportsPreferenceKey,
-              encoded,
-            );
-            if (!saved) debugPrint('SASMEX: report sequence was not saved');
-          })
-          .catchError((Object error) {
-            debugPrint('SASMEX: report sequence save failed: $error');
-          });
-    }
+    if (encoded != before) _saveReports(encoded);
     return accepted;
+  }
+
+  void _saveReports(String encoded) {
+    // Serialize writes so a preceding report cannot overwrite the latest one.
+    _reportsSaved = _reportsSaved
+        .then((_) async {
+          final saved = await _prefs!.setString(_reportsPreferenceKey, encoded);
+          if (!saved) debugPrint('SASMEX: report sequence was not saved');
+        })
+        .catchError((Object error) {
+          debugPrint('SASMEX: report sequence save failed: $error');
+        });
   }
 
   @visibleForTesting
@@ -191,6 +266,68 @@ class SasmexService extends BaseSourceService {
       useSourceTimeForExpiry: true,
       arrivedAt: DateTime.now(),
       sourcePayload: snapshotSourcePayload(body),
+    );
+  }
+
+  @visibleForTesting
+  static UnifiedQuakeData? parseNativeRelayFrame(
+    Map<String, dynamic> frame,
+    NativeSasmexReports owner,
+  ) {
+    final parsed = owner.parse(frame);
+    if (parsed == null) return null;
+    DateTime? dateCandidates(List candidates) {
+      for (final candidate in candidates) {
+        try {
+          if (candidate is int) {
+            return DateTime.fromMicrosecondsSinceEpoch(candidate, isUtc: true);
+          }
+          // Only OS-local timezone/DST resolution is delegated for offsetless
+          // civil dates; Rust has already validated their fields and priority.
+          final t = (candidate as List).cast<int>();
+          return DateTime(t[0], t[1], t[2], t[3], t[4], t[5], 0, t[6]).toUtc();
+        } on ArgumentError {
+          // Out-of-range parsed date behaves like DateTime.tryParse null.
+        }
+      }
+      return null;
+    }
+
+    final originTime = dateCandidates(parsed['origins'] as List);
+    if (originTime == null) return null;
+    final coords = parsed['coordinates'] as List?;
+    final lat = (coords?[0] as num?)?.toDouble();
+    final lng = (coords?[1] as num?)?.toDouble();
+    final warning = parsed['warn'] as bool;
+    return UnifiedQuakeData(
+      source: 'sasmex',
+      origin: adapterOrigin,
+      eventId: parsed['id'] as String,
+      isEew: true,
+      timeZone: 0,
+      titleText: displayTitle(severity: warning ? 'severe' : null),
+      reportNumText: _defaultReportText,
+      useShindo: false,
+      maxIntensity: '-',
+      className: warning ? 'red' : 'yellow',
+      hypocenter: catalogDisplayLocation(
+        parsed['location'] as String,
+        lat,
+        lng,
+      ),
+      originTime: originTime,
+      reportTime: dateCandidates(parsed['reports'] as List),
+      lat: lat,
+      lng: lng,
+      isWarn: warning,
+      apiTypeLabel: 'Rhythm',
+      isSnapshot: parsed['snapshot'] as bool,
+      hasReportSequence: false,
+      useSourceTimeForExpiry: true,
+      arrivedAt: DateTime.now(),
+      sourcePayload: snapshotSourcePayload(
+        Map<String, dynamic>.from(frame['Data'] as Map),
+      ),
     );
   }
 
@@ -310,6 +447,11 @@ class SasmexService extends BaseSourceService {
 
   @override
   void disconnect() {
+    final native = _nativeRelay;
+    if (native != null) {
+      native.disconnect();
+      return;
+    }
     _running = false;
     _generation++;
     _reconnectTimer?.cancel();
@@ -321,6 +463,11 @@ class SasmexService extends BaseSourceService {
   @override
   void dispose() {
     disconnect();
+    _nativeRelay?.dispose();
+    _nativeRelay = null;
+    _reportsDisposed = true;
+    _nativeReports?.dispose();
+    _nativeReports = null;
     super.dispose();
   }
 }

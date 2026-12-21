@@ -1,4 +1,6 @@
 import 'source_http_client.dart';
+import 'native_usgs_shakemap_contours.dart'
+    if (dart.library.io) 'native_usgs_shakemap_contours_io.dart';
 import 'dart:async';
 import 'api_json_decoder.dart';
 
@@ -12,7 +14,7 @@ import 'usgs_automatic_product_expiry.dart';
 
 /// Observes the existing USGS catalogue; product updates never emit earthquakes.
 class UsgsShakeMapService extends ChangeNotifier {
-  UsgsShakeMapService({http.Client? client, int Function()? elapsedUs})
+  UsgsShakeMapService({http.Client? client, int Function()? elapsedUs, this.nativeContoursForTest, this.nativeSelectionForTest})
     : _client = client ?? createSourceHttpClient() {
     _autoExpiry = UsgsAutomaticProductExpiry(() {
       _autoFrame = null;
@@ -20,6 +22,12 @@ class UsgsShakeMapService extends ChangeNotifier {
     }, elapsedUs: elapsedUs);
   }
   final http.Client _client;
+  final bool? nativeContoursForTest;
+  final bool? nativeSelectionForTest;
+  bool get _nativeSelection => NativeUsgsShakeMapContours.supported &&
+      (nativeSelectionForTest ?? NativeUsgsShakeMapContours.selectionSelectedByBuild);
+  bool get _nativeContours => NativeUsgsShakeMapContours.supported &&
+      (nativeContoursForTest ?? NativeUsgsShakeMapContours.selectedByBuild);
   final Map<String, QuakeMessage> _events = {};
   final Map<String, int> _summaryVersions = {};
   final Map<String, UsgsShakeMapProduct?> _products = {};
@@ -42,12 +50,15 @@ class UsgsShakeMapService extends ChangeNotifier {
   void recheckAutomaticExpiry() => _autoExpiry.recheck();
 
   bool _passesMagnitudeFilter(QuakeMessage event) =>
-      _magnitudeFilter >= 0 &&
+      _nativeSelection
+      ? NativeUsgsShakeMapContours.magnitudeAllowed(_magnitudeFilter,event.magnitude)
+      : _magnitudeFilter >= 0 &&
       (_magnitudeFilter == 0 || event.magnitude >= _magnitudeFilter);
 
   /// Shares USGS's source setting: zero permits all, negative disables it.
   void setMagnitudeFilter(double threshold) {
     if (_disposed || threshold == _magnitudeFilter) return;
+    if (_nativeSelection) NativeUsgsShakeMapContours.requireSelectionAbi();
     _magnitudeFilter = threshold;
     _hideFilteredFrames();
     final selected = _selected;
@@ -55,6 +66,7 @@ class UsgsShakeMapService extends ChangeNotifier {
         _showSelectedProduct &&
         _passesMagnitudeFilter(_resolve(selected!)) &&
         _manualFrame == null) {
+      if (_nativeContours) NativeUsgsShakeMapContours.requireAbi();
       unawaited(select(selected));
     }
   }
@@ -87,6 +99,8 @@ class UsgsShakeMapService extends ChangeNotifier {
         )
         .toList();
     if (eligible.isEmpty) return;
+    if (_nativeContours) NativeUsgsShakeMapContours.requireAbi();
+    if (_nativeSelection) NativeUsgsShakeMapContours.requireSelectionAbi();
     final baseline = !_primed;
     _primed = true;
     if (baseline) {
@@ -208,7 +222,12 @@ class UsgsShakeMapService extends ChangeNotifier {
     // FAN's USGS ID is properties.code, whereas the official list uses id.
     final matches = _events.values.where(
       (e) =>
-          e.eventId.endsWith(event.eventId) &&
+          _nativeSelection ? NativeUsgsShakeMapContours.compatible(
+            e.eventId,event.eventId,
+            QuakeTime.eventInstantUtc(e).microsecondsSinceEpoch,
+            QuakeTime.eventInstantUtc(event).microsecondsSinceEpoch,
+            e.latitude,event.latitude,e.longitude,event.longitude,
+          ) : e.eventId.endsWith(event.eventId) &&
           QuakeTime.eventInstantUtc(e)
                   .difference(QuakeTime.eventInstantUtc(event))
                   .inMilliseconds
@@ -230,6 +249,8 @@ class UsgsShakeMapService extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    if (_nativeContours) NativeUsgsShakeMapContours.requireAbi();
+    if (_nativeSelection) NativeUsgsShakeMapContours.requireSelectionAbi();
     event = _resolve(event);
     _selected = event;
     if (!_passesMagnitudeFilter(event)) {
@@ -354,7 +375,9 @@ class UsgsShakeMapService extends ChangeNotifier {
       if (_disposed || response.statusCode != 200) return null;
       final raw = decodeApiJsonBytes(response.bodyBytes);
       if (raw is! Map<String, dynamic>) return null;
-      final contours = UsgsMmiContour.parse(raw);
+      final contours = _nativeContours
+          ? NativeUsgsShakeMapContours.parse(raw)
+          : UsgsMmiContour.parse(raw);
       if (_disposed || _products[event.eventId]?.identity != product.identity) {
         return null;
       }

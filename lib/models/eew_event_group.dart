@@ -13,6 +13,27 @@ String historyReportSignature(UnifiedQuakeData report) => sha256
     )
     .toString();
 
+/// Checks whether [report] matches [expectedSignature], preserving backward
+/// compatibility with legacy JMA PLUM archives whose saved summary recorded
+/// `isAssumption: false` before wire `sourcePayload['isPLUM'] == true`
+/// promoted `isAssumption` to `true` on load.
+bool matchesHistoryReportSignature(
+  UnifiedQuakeData report,
+  String expectedSignature,
+) {
+  if (historyReportSignature(report) == expectedSignature) {
+    return true;
+  }
+  if (report.source == 'jmaEew' &&
+      report.isEew &&
+      report.isAssumption &&
+      report.sourcePayload?['isPLUM'] == true) {
+    return historyReportSignature(report.copyWith(isAssumption: false)) ==
+        expectedSignature;
+  }
+  return false;
+}
+
 /// Identity of a saved original body, kept with its lightweight display report.
 class StoredReportPayload {
   StoredReportPayload({

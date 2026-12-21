@@ -5,7 +5,9 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
 
-import 'native_weather_playback_catalog.dart';
+import 'native_weather_playback_catalog.dart'
+    if (dart.library.js_interop) 'native_weather_playback_media_web.dart';
+import 'native_weather_playback_scheduler.dart';
 import 'sources/source_http_client.dart';
 import 'sources/web_source_proxy.dart';
 import 'sources/fan_radar_service.dart';
@@ -22,12 +24,36 @@ class WeatherPlaybackFrame {
 
 /// A display session only: no live service writes and no background subscriptions.
 /// Retains at most three compressed images / 16 MiB; never caches decoded pixels.
+///
+/// Playback scheduling state and admission decisions are owned by Rust
+/// (`NativeWeatherPlaybackScheduler`); Flutter executes only timers, HTTP I/O,
+/// PNG/tile decoding, and UI projection.
 class WeatherPlaybackController extends ChangeNotifier {
   WeatherPlaybackController({
     http.Client? client,
     this.interval = const Duration(milliseconds: 1000),
     this.autoPrepare = true,
-  }) : _client = client ?? createSourceHttpClient();
+    @visibleForTesting
+    NativeWeatherPlaybackScheduler Function()? schedulerFactory,
+  }) : _client = client ?? createSourceHttpClient() {
+    final open = schedulerFactory ?? NativeWeatherPlaybackScheduler.new;
+    try {
+      final scheduler = open();
+      try {
+        if (scheduler.send(const {'op': 'mediaAbi'})['version'] != 1) {
+          throw StateError('Rust weather playback media ABI v1 unavailable');
+        }
+        _scheduler = scheduler;
+      } catch (_) {
+        scheduler.close();
+        rethrow;
+      }
+    } catch (error) {
+      _scheduler = null;
+      _unavailableReason = '实况回放不可用：$error';
+    }
+  }
+
   static const sources = <String, int>{
     'radarChinaLayer': 0,
     'precipitationChinaLayer': 1,
@@ -35,179 +61,257 @@ class WeatherPlaybackController extends ChangeNotifier {
     'jmaSatelliteCloudLayer': 3,
     'nsmcSatelliteCloudLayer': 4,
   };
-  static const _urls = [
-    'https://d1.weather.com.cn/radar_channel/radar/json/radar_list.json?callback=readRadarList',
-    'https://d1.weather.com.cn/radar_channel/prec1h/rainList.json?callback=getPreObs1h',
-    JmaRadarService.targetTimesUrl,
-    JmaSatelliteCloudService.targetTimesUrl,
-    NsmcSatelliteCloudService.targetTimesUrl,
-  ];
+  NativeWeatherPlaybackScheduler? _scheduler;
+  String? _unavailableReason;
+  bool _disposed = false;
   final http.Client _client;
   final Duration interval;
   final bool autoPrepare;
   final frame = ValueNotifier<WeatherPlaybackFrame?>(null);
   final _images = <int, Uint8List>{};
   List<Map<String, dynamic>> entries = const [];
-  String? source, error;
-  int index = 0, _generation = 0, _request = 0;
-  bool loading = false, playing = false, _disposed = false;
-  bool _frameBusy = false;
-  int? _queuedFrame;
   Completer<void>? _cloudReady;
+  Timer? _timer;
+
+  bool get schedulerAvailable => _scheduler != null;
+  String? get unavailableReason => _unavailableReason;
+  String? get source => _scheduler?.source;
+  String? get error => _unavailableReason ?? _scheduler?.error;
+  int get index => _scheduler?.index ?? 0;
+  bool get loading => _scheduler?.loading ?? false;
+  bool get playing => _scheduler?.playing ?? false;
+  bool get isDisposed => _disposed || (_scheduler?.disposed ?? false);
+  bool get supported => _scheduler?.supported ?? false;
+  int get cachedBytes => _images.values.fold(0, (sum, b) => sum + b.length);
+
+  DateTime timeAt(int value) => DateTime.fromMillisecondsSinceEpoch(
+    entries[value]['epochMs'] as int,
+    isUtc: true,
+  );
+
   void _releaseCloudWait() {
     final ready = _cloudReady;
     _cloudReady = null;
     if (ready != null && !ready.isCompleted) ready.complete();
   }
 
-  bool get isDisposed => _disposed;
-  Timer? _timer;
-  bool get supported => sources.containsKey(source);
-  int get cachedBytes => _images.values.fold(0, (sum, b) => sum + b.length);
-  DateTime timeAt(int value) => DateTime.fromMillisecondsSinceEpoch(
-    entries[value]['epochMs'] as int,
-    isUtc: true,
-  );
+  void _cancelTimer() {
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  void _applyActions(Map<String, dynamic> response) {
+    final actions = response['actions'];
+    if (actions is! List) return;
+    for (final raw in actions) {
+      if (raw is! Map) continue;
+      switch (raw['type']) {
+        case 'releaseCloudWait':
+          _releaseCloudWait();
+        case 'cancelTimer':
+          _cancelTimer();
+        case 'clearEntries':
+          entries = const [];
+        case 'clearImages':
+          _images.clear();
+        case 'clearFrame':
+          frame.value = null;
+        case 'notify':
+          if (!isDisposed) notifyListeners();
+        case 'triggerLoad':
+          unawaited(load());
+        case 'runQueuedShow':
+          final queued = (raw['value'] as num?)?.toInt();
+          if (queued != null) unawaited(show(queued));
+        case 'scheduleTimer':
+          _timer = Timer(interval, _onTick);
+      }
+    }
+  }
+
+  Future<void> _onTick() async {
+    final scheduler = _scheduler;
+    if (scheduler == null || _disposed) return;
+    final res = scheduler.send(const {'op': 'tick'});
+    _applyActions(res);
+    if (res['decision'] != 'show') return;
+    final nextIndex = (res['nextIndex'] as num).toInt();
+    await show(nextIndex);
+    _schedule();
+  }
+
   void selectSource(String? key) {
-    if (_disposed || source == key) return;
-    _releaseCloudWait();
-    _queuedFrame = null;
-    _generation++;
-    _request++;
-    pause(notify: false);
-    source = key;
-    entries = const [];
-    _images.clear();
-    index = 0;
-    loading = false;
-    error = null;
-    frame.value = null;
-    notifyListeners();
-    if (autoPrepare && supported) unawaited(load());
+    final scheduler = _scheduler;
+    if (scheduler == null || _disposed) return;
+    final res = scheduler.send({
+      'op': 'selectSource',
+      'key': key,
+      'autoPrepare': autoPrepare,
+    });
+    _applyActions(res);
   }
 
   Future<Uint8List> _get(String url) async {
+    final scheduler = _scheduler!;
+    final plan = scheduler.send({'op': 'httpPlan', 'url': url});
     final response = await _client
         .get(
           sourceUri(Uri.parse(url)),
           headers: sourceHeaders({
             'User-Agent': 'Mozilla/5.0',
-            'Referer': url.contains('weather.com.cn')
-                ? 'https://www.weather.com.cn/'
-                : 'https://www.jma.go.jp/',
+            'Referer': plan['referer'] as String,
           }),
         )
-        .timeout(const Duration(seconds: 25));
-    if (response.statusCode != 200)
-      throw StateError('HTTP ${response.statusCode}');
-    if (response.bodyBytes.length > 16 * 1024 * 1024)
-      throw const FormatException('Image is too large');
-    return response.bodyBytes;
+        .timeout(Duration(seconds: plan['timeoutSeconds'] as int));
+    // Old callers observed HTTP errors before touching body bytes.
+    final status = scheduler.send({'op': 'httpResult', 'status': response.statusCode});
+    if (status['httpError'] case final String error) throw StateError(error);
+    final bytes = response.bodyBytes;
+    final checked = scheduler.send({'op': 'httpResult', 'length': bytes.length});
+    if (checked['formatError'] case final String error) throw FormatException(error);
+    return bytes;
+  }
+
+  bool _isCatalogGenerationCurrent(int generation) {
+    final scheduler = _scheduler;
+    if (scheduler == null || _disposed) return false;
+    return scheduler.send({
+          'op': 'checkCatalogGeneration',
+          'generation': generation,
+        })['accepted'] ==
+        true;
   }
 
   Future<Uint8List?> _loadCatalog(int kind, int generation) async {
-    final url = _urls[kind];
+    final scheduler = _scheduler!;
+    final url = scheduler.send({'op': 'catalogRequest', 'kind': kind})['url'] as String;
     try {
       return await _get(url);
     } on http.ClientException catch (error) {
-      // IOClient exposes Dart's pre-header close as a ClientException.
-      // Retry only this NSMC catalog GET, not image requests or HTTP errors.
-      if (kind != sources['nsmcSatelliteCloudLayer'] ||
-          error.message !=
-              'Connection closed before full header was received') {
-        rethrow;
-      }
-      if (_disposed || generation != _generation) return null;
-      await Future<void>.delayed(const Duration(milliseconds: 300));
-      if (_disposed || generation != _generation) return null;
+      final retry = scheduler.send({
+        'op': 'catalogRetry', 'kind': kind, 'generation': generation,
+        'message': error.message,
+      });
+      if (retry['recognized'] != true) rethrow;
+      final delay = retry['delayMs'] as int;
+      if (delay == 0) return null;
+      await Future<void>.delayed(Duration(milliseconds: delay));
+      if (!_isCatalogGenerationCurrent(generation)) return null;
       return await _get(url);
     }
   }
 
   Future<void> load({bool preload = true}) async {
-    if (_disposed || !supported || loading) return;
-    pause(notify: false);
-    final generation = ++_generation;
-    _request++;
-    _images.clear();
-    entries = const [];
-    frame.value = null;
-    loading = true;
-    error = null;
-    notifyListeners();
+    final scheduler = _scheduler;
+    if (scheduler == null || _disposed) return;
+    final begin = scheduler.send({'op': 'beginLoad', 'preload': preload});
+    _applyActions(begin);
+    if (begin['accepted'] != true) return;
+    final generation = (begin['generation'] as num).toInt();
+    final kind = (begin['kind'] as num).toInt();
     try {
-      final kind = sources[source]!;
       final bytes = await _loadCatalog(kind, generation);
-      if (bytes == null || _disposed || generation != _generation) return;
-      entries = NativeWeatherPlaybackCatalog.parse(kind, bytes);
-      index = entries.isEmpty ? 0 : entries.length - 1;
-      if (entries.isEmpty) error = '上游暂未提供可播放的实况帧';
-      // Preload original radar images without replacing the live display.
-      // Cloud imagery is not prefetched while its source is being reviewed.
-      if (preload && kind < 2) {
-        for (var i = 0; i < entries.length && i < 2; i++) {
-          await _warm(i, generation);
-          if (_disposed || generation != _generation) return;
-        }
+      if (bytes == null || !_isCatalogGenerationCurrent(generation)) return;
+      final parsed = NativeWeatherPlaybackCatalog.parse(kind, bytes);
+      final loaded = scheduler.send({
+        'op': 'catalogLoaded',
+        'generation': generation,
+        'entryCount': parsed.length,
+        'preload': preload,
+      });
+      _applyActions(loaded);
+      if (loaded['accepted'] != true) return;
+      entries = parsed;
+      final warmIndices = (loaded['warmIndices'] as List?) ?? const [];
+      for (final rawIndex in warmIndices) {
+        await _warm((rawIndex as num).toInt(), generation);
+        if (!_isCatalogGenerationCurrent(generation)) return;
       }
+      final done = scheduler.send({
+        'op': 'loadFinished',
+        'generation': generation,
+        'error': null,
+      });
+      _applyActions(done);
     } catch (e) {
-      if (!_disposed && generation == _generation) error = '动画加载失败：$e';
-    } finally {
-      if (!_disposed && generation == _generation) {
-        loading = false;
-        notifyListeners();
-      }
+      final done = scheduler.send({
+        'op': 'loadFinished',
+        'generation': generation,
+        'error': '$e',
+      });
+      _applyActions(done);
     }
   }
 
   Future<void> _warm(int value, int generation) async {
-    if (_disposed ||
-        generation != _generation ||
-        value >= entries.length ||
-        _images.containsKey(value))
+    final scheduler = _scheduler;
+    if (scheduler == null ||
+        _disposed ||
+        _images.containsKey(value) ||
+        value >= entries.length) {
       return;
+    }
+    final pre = scheduler.send({
+      'op': 'acceptWarmFrame',
+      'generation': generation,
+      'index': value,
+    });
+    if (pre['accepted'] != true) return;
     final url = entries[value]['url'];
     if (url is! String) return;
     final bytes = await _get(url);
-    _validatePng(bytes);
-    if (_disposed || generation != _generation) return;
-    _images[value] = bytes;
-    while (_images.length > 3 || cachedBytes > 16 * 1024 * 1024) {
-      _images.remove(_images.keys.first);
-    }
+    _pngDimensions(bytes);
+    final post = scheduler.send({
+      'op': 'acceptWarmFrame',
+      'generation': generation,
+      'index': value,
+    });
+    if (post['accepted'] != true) return;
+    _cacheImage(value, bytes, generation);
+  }
+
+  bool _isShowCurrent(int generation, int request) {
+    final scheduler = _scheduler;
+    if (scheduler == null || _disposed) return false;
+    return scheduler.send({
+          'op': 'checkShowCurrent',
+          'generation': generation,
+          'request': request,
+        })['accepted'] ==
+        true;
   }
 
   Future<void> show(int value) async {
-    if (entries.isEmpty || _disposed) return;
-    if (_frameBusy) {
-      _releaseCloudWait();
-      _queuedFrame = value;
-      _request++;
-      return;
-    }
-    _frameBusy = true;
-    final generation = _generation, request = ++_request, key = source!;
-    final next = value.clamp(0, entries.length - 1),
-        entry = entries[next],
-        time = timeAt(next);
-    loading = true;
-    error = null;
-    notifyListeners();
+    final scheduler = _scheduler;
+    if (scheduler == null || _disposed) return;
+    final begin = scheduler.send({'op': 'beginShow', 'value': value});
+    _applyActions(begin);
+    if (begin['decision'] != 'run') return;
+
+    final generation = (begin['generation'] as num).toInt();
+    final request = (begin['request'] as num).toInt();
+    final next = (begin['index'] as num).toInt();
+    final key = begin['source'] as String;
+    final kind = begin['kind'] as int;
+    final entry = entries[next];
+    final time = timeAt(next);
+    String? failure;
+
     try {
       Object data;
-      if (key == 'jmaRadarLayer') {
+      if (kind == 2) {
         data = JmaRadarFrame(
           basetime: entry['basetime'],
           validtime: entry['validtime'],
           time: time,
         );
-      } else if (key == 'jmaSatelliteCloudLayer') {
+      } else if (kind == 3) {
         data = JmaSatelliteCloudFrame(
           basetime: entry['basetime'],
           validtime: entry['validtime'],
           time: time,
         );
-      } else if (key == 'nsmcSatelliteCloudLayer') {
+      } else if (kind == 4) {
         final ready = Completer<void>();
         _cloudReady = ready;
         data = NsmcSatelliteCloudFrame.tiles(
@@ -217,137 +321,130 @@ class WeatherPlaybackController extends ChangeNotifier {
           },
         );
       } else {
-        var bytes = _images.remove(next);
-        if (bytes == null) {
-          bytes = await _get(entry['url'] as String);
-          if (_disposed || generation != _generation || request != _request)
-            return;
-          _validatePng(bytes);
-        }
-        if (_disposed || generation != _generation || request != _request)
-          return;
-        _images[next] = bytes;
-        while (_images.length > 3 || cachedBytes > 16 * 1024 * 1024) {
-          _images.remove(_images.keys.first);
-        }
-        final radar = key == 'radarChinaLayer',
-            header = ByteData.sublistView(bytes);
+        var bytes = _images[next];
+        if (bytes == null) bytes = await _get(entry['url'] as String);
+        if (!_isShowCurrent(generation, request)) return;
+        final (width, height) = _pngDimensions(bytes);
+        if (!_cacheImage(next, bytes, generation, request)) return;
+        final bounds = scheduler.send(const {'op': 'framePlan'})['bounds'] as List;
         data = FanRadarFrame(
           time: time,
-          southWest: radar
-              ? const LatLng(12.316339, 69.64609)
-              : const LatLng(18, 73),
-          northEast: radar
-              ? const LatLng(54.376029, 140.209411)
-              : const LatLng(55, 136),
-          width: header.getUint32(16),
-          height: header.getUint32(20),
-          imageBytes: bytes,
+          southWest: LatLng((bounds[0] as num).toDouble(), (bounds[1] as num).toDouble()),
+          northEast: LatLng((bounds[2] as num).toDouble(), (bounds[3] as num).toDouble()),
+          width: width, height: height, imageBytes: bytes,
         );
       }
-      if (_disposed || generation != _generation || request != _request) return;
-      index = next;
+
+      final commit = scheduler.send({
+        'op': 'commitShowFrame',
+        'generation': generation,
+        'request': request,
+        'index': next,
+      });
+      _applyActions(commit);
+      if (commit['accepted'] != true) return;
       frame.value = WeatherPlaybackFrame(key, time, data);
-      if (key == 'nsmcSatelliteCloudLayer') {
+      if (commit['waitCloudReady'] == true) {
         final ready = _cloudReady;
-        if (ready != null)
-          await ready.future.timeout(const Duration(seconds: 15));
+        if (ready != null) {
+          await ready.future.timeout(Duration(seconds: commit['cloudWaitSeconds'] as int));
+        }
       }
     } catch (e) {
-      if (!_disposed && generation == _generation && request == _request) {
-        error = '这一帧加载失败：$e';
-        pause(notify: false);
-      }
+      failure = '$e';
     } finally {
-      _frameBusy = false;
-      if (!_disposed && generation == _generation && request == _request) {
-        loading = false;
-        notifyListeners();
-      }
-      final queued = _queuedFrame;
-      _queuedFrame = null;
-      if (!_disposed && queued != null && entries.isNotEmpty)
-        unawaited(show(queued));
+      final finish = scheduler.send({
+        'op': 'finishShow',
+        'generation': generation,
+        'request': request,
+        'error': failure,
+      });
+      _applyActions(finish);
     }
   }
 
-  static void _validatePng(Uint8List b) {
-    const signature = [137, 80, 78, 71, 13, 10, 26, 10];
-    if (b.length < 33 || !listEquals(b.sublist(0, 8), signature))
-      throw const FormatException('Invalid PNG');
-    final h = ByteData.sublistView(b),
-        w = h.getUint32(16),
-        height = h.getUint32(20);
-    if (w == 0 ||
-        height == 0 ||
-        w > 8192 ||
-        height > 8192 ||
-        w * height > 20000000)
-      throw const FormatException('Invalid PNG dimensions');
+  (int, int) _pngDimensions(Uint8List bytes) {
+    final result = _scheduler!.send({
+      'op': 'decodePngHeader',
+      'length': bytes.length,
+      'header': bytes.length >= 24 ? Uint8List.sublistView(bytes, 0, 24) : bytes,
+    });
+    if (result['formatError'] case final String error) throw FormatException(error);
+    return (result['width'] as int, result['height'] as int);
+  }
+
+  bool _cacheImage(int index, Uint8List bytes, int generation, [int? request]) {
+    final result = _scheduler!.send({
+      'op': 'cacheInsert', 'index': index, 'length': bytes.length,
+      'generation': generation, 'request': request,
+    });
+    if (result['accepted'] != true) return false;
+    _images[index] = bytes;
+    for (final index in result['evict'] as List) {
+      _images.remove(index);
+    }
+    return true;
   }
 
   Future<void> toggle() async {
-    if (playing) {
-      pause();
-      return;
+    final scheduler = _scheduler;
+    if (scheduler == null || _disposed) return;
+    var res = scheduler.send(const {'op': 'toggle'});
+    _applyActions(res);
+    if (res['decision'] == 'needLoad') {
+      await load();
+      res = scheduler.send(const {'op': 'startPlaybackAfterLoad'});
+      _applyActions(res);
     }
-    if (loading || !supported) return;
-    if (entries.isEmpty) await load();
-    if (_disposed || entries.length < 2 || error != null) return;
-    playing = true;
-    notifyListeners();
-    await show(index >= entries.length - 1 ? 0 : index);
+    if (res['decision'] != 'play') return;
+    final startIndex = (res['startIndex'] as num).toInt();
+    await show(startIndex);
     _schedule();
   }
 
   void _schedule() {
-    _timer?.cancel();
-    if (!playing || _disposed) return;
-    _timer = Timer(interval, () async {
-      await show((index + 1) % entries.length);
-      _schedule();
-    });
+    final scheduler = _scheduler;
+    if (scheduler == null || _disposed) return;
+    final res = scheduler.send(const {'op': 'scheduleNext'});
+    _applyActions(res);
   }
 
   void pause({bool notify = true}) {
-    if (playing) {
-      _releaseCloudWait();
-      _request++;
-      loading = false;
-    }
-    playing = false;
-    _timer?.cancel();
-    _timer = null;
-    if (notify && !_disposed) notifyListeners();
+    final scheduler = _scheduler;
+    if (scheduler == null || _disposed) return;
+    final res = scheduler.send({'op': 'pause', 'notify': notify});
+    _applyActions(res);
   }
 
   Future<void> seek(int value) async {
-    pause();
+    final scheduler = _scheduler;
+    if (scheduler == null || _disposed) return;
+    final res = scheduler.send({'op': 'seek', 'value': value});
+    _applyActions(res);
     await show(value);
   }
 
   void live() {
-    if (_disposed) return;
-    _releaseCloudWait();
-    _generation++;
-    _request++;
-    _queuedFrame = null;
-    pause(notify: false);
-    loading = false;
-    error = null;
-    frame.value = null;
-    notifyListeners();
+    final scheduler = _scheduler;
+    if (scheduler == null || _disposed) return;
+    final res = scheduler.send(const {'op': 'live'});
+    _applyActions(res);
   }
 
   @override
   void dispose() {
-    _releaseCloudWait();
     _disposed = true;
-    _generation++;
-    _request++;
-    pause(notify: false);
+    final scheduler = _scheduler;
+    if (scheduler != null) {
+      final res = scheduler.send(const {'op': 'dispose'});
+      _applyActions(res);
+      scheduler.close();
+    } else {
+      _releaseCloudWait();
+      _cancelTimer();
+      _images.clear();
+    }
     _client.close();
-    _images.clear();
     frame.dispose();
     super.dispose();
   }

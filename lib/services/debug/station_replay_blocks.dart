@@ -82,7 +82,9 @@ class StationReplayReadCursor {
     }
     final cache = _copies.putIfAbsent(
       original,
-      () => _BlockCache(original.block)..lastReceipt = original.lastReceipt,
+      () =>
+          _BlockCache(original.block, validateModel: original.validateModel)
+            ..lastReceipt = original.lastReceipt,
     );
     for (final old in _current.keys.toList()) {
       if (old.lastReceipt!.isBefore(entry.receivedAt)) {
@@ -114,7 +116,9 @@ class StationReplayReadCursor {
     final generation = _generation;
     final cache = _copies.putIfAbsent(
       original,
-      () => _BlockCache(original.block)..lastReceipt = original.lastReceipt,
+      () =>
+          _BlockCache(original.block, validateModel: original.validateModel)
+            ..lastReceipt = original.lastReceipt,
     );
     for (final old in _current.keys.toList()) {
       if (old.lastReceipt!.isBefore(entry.receivedAt)) {
@@ -170,7 +174,11 @@ class StationReplayFrames extends ListBase<StationHistoryFrame> {
     List<void Function()> release = const [],
   }) : _release = release;
 
-  factory StationReplayFrames.decode(Map archive) {
+  factory StationReplayFrames.decode(
+    Map archive, {
+    List? nativeDirectory,
+    bool validateNativeModel = false,
+  }) {
     final blocks = archive['blocks'];
     if (archive['format'] != format ||
         blocks is! List ||
@@ -182,68 +190,89 @@ class StationReplayFrames extends ListBase<StationHistoryFrame> {
     // Local archives interleave by source. Bound the current working set, and
     // release blocks whose last receipt is behind the playback cursor.
     final current = <_BlockCache, int>{};
-    for (final value in blocks) {
-      if (value is! Map ||
-          value['data'] is! String ||
-          value['sha256'] is! String ||
-          !RegExp(r'^[a-f0-9]{64}$').hasMatch(value['sha256'] as String) ||
-          value['frames'] is! List) {
-        throw const FormatException('Invalid compressed station block');
+
+    void attach(_BlockCache cache, int index, DateTime receipt, String kind) {
+      if (cache.lastReceipt == null || receipt.isAfter(cache.lastReceipt!)) {
+        cache.lastReceipt = receipt;
       }
-      final cache = _BlockCache(value);
-      caches.add(cache);
-      final frames = value['frames'] as List;
-      if (entries.length + frames.length > 1000000) {
-        throw const FormatException('Too many station replay frames');
-      }
-      for (var i = 0; i < frames.length; i++) {
-        final item = frames[i];
-        if (item is! List ||
-            item.length != 2 ||
-            item[0] is! String ||
-            !StationHistoryFrame.kinds.contains(item[1])) {
-          throw const FormatException('Invalid station block index');
-        }
-        final receipt = DateTime.tryParse(item[0] as String);
-        if (receipt == null || !receipt.isUtc) {
-          throw const FormatException('Invalid station block time');
-        }
-        final index = i;
-        if (cache.lastReceipt == null || receipt.isAfter(cache.lastReceipt!)) {
-          cache.lastReceipt = receipt;
-        }
-        entries.add(
-          StationReplayEntry._archived(
-            receipt,
-            item[1] as String,
-            '${value['sha256']}:$index',
-            () {
-              for (final old in current.keys.toList()) {
-                if (old.lastReceipt!.isBefore(receipt)) {
-                  current.remove(old);
-                  old.release();
-                }
+      entries.add(
+        StationReplayEntry._archived(
+          receipt,
+          kind,
+          '${cache.block['sha256']}:$index',
+          () {
+            for (final old in current.keys.toList()) {
+              if (old.lastReceipt!.isBefore(receipt)) {
+                current.remove(old);
+                old.release();
               }
-              current.remove(cache);
-              final decoded = cache.load();
-              current[cache] = cache.expandedBytes;
-              while (current.length > 7 ||
-                  (current.length > 1 &&
-                      current.values.fold<int>(0, (a, b) => a + b) >
-                          32 * 1024 * 1024)) {
-                final oldest = current.keys.first;
-                current.remove(oldest);
-                oldest.release();
-              }
-              return decoded[index];
-            },
-            cache,
-            index,
-          ),
+            }
+            current.remove(cache);
+            final decoded = cache.load();
+            current[cache] = cache.expandedBytes;
+            while (current.length > 7 ||
+                (current.length > 1 &&
+                    current.values.fold<int>(0, (a, b) => a + b) >
+                        32 * 1024 * 1024)) {
+              final oldest = current.keys.first;
+              current.remove(oldest);
+              oldest.release();
+            }
+            return decoded[index];
+          },
+          cache,
+          index,
+        ),
+      );
+    }
+
+    if (nativeDirectory != null) {
+      caches.addAll(
+        blocks.map(
+          (value) =>
+              _BlockCache(value as Map, validateModel: validateNativeModel),
+        ),
+      );
+      for (final row in nativeDirectory.cast<List>()) {
+        attach(
+          caches[row[1] as int],
+          row[2] as int,
+          DateTime.fromMicrosecondsSinceEpoch(row[0] as int, isUtc: true),
+          row[3] as String,
         );
       }
+    } else {
+      for (final value in blocks) {
+        if (value is! Map ||
+            value['data'] is! String ||
+            value['sha256'] is! String ||
+            !RegExp(r'^[a-f0-9]{64}$').hasMatch(value['sha256'] as String) ||
+            value['frames'] is! List) {
+          throw const FormatException('Invalid compressed station block');
+        }
+        final cache = _BlockCache(value);
+        caches.add(cache);
+        final frames = value['frames'] as List;
+        if (entries.length + frames.length > 1000000) {
+          throw const FormatException('Too many station replay frames');
+        }
+        for (var i = 0; i < frames.length; i++) {
+          final item = frames[i];
+          if (item is! List ||
+              item.length != 2 ||
+              item[0] is! String ||
+              !StationHistoryFrame.kinds.contains(item[1])) {
+            throw const FormatException('Invalid station block index');
+          }
+          final receipt = DateTime.tryParse(item[0] as String);
+          if (receipt == null || !receipt.isUtc) {
+            throw const FormatException('Invalid station block time');
+          }
+          attach(cache, i, receipt, item[1] as String);
+        }
+      }
+      entries.sort((a, b) => a.receivedAt.compareTo(b.receivedAt));
     }
-    entries.sort((a, b) => a.receivedAt.compareTo(b.receivedAt));
     return StationReplayFrames(
       entries,
       archive: archive,
@@ -361,7 +390,8 @@ class _BlockCache {
   int _generation = 0;
   DateTime? lastReceipt;
   int expandedBytes = 0;
-  _BlockCache(this.block);
+  final bool validateModel;
+  _BlockCache(this.block, {this.validateModel = false});
   void release() {
     _generation++;
     _frames = null;
@@ -372,7 +402,9 @@ class _BlockCache {
     if (_frames != null) {
       return _frames!;
     }
-    final result = _decodeStationReplayBlock(block);
+    final result = validateModel
+        ? NativeStationReplayBlock.decode(block, validateModel: true)
+        : _decodeStationReplayBlock(block);
     expandedBytes = result.$2;
     return _frames = result.$1;
   }
@@ -387,8 +419,11 @@ class _BlockCache {
     final generation = _generation;
     late final Future<List<StationHistoryFrame>> task;
     task =
-        (NativeStationReplayBlock.supported
-                ? NativeStationReplayBlock.decodeAsync(block)
+        (validateModel || NativeStationReplayBlock.supported
+                ? NativeStationReplayBlock.decodeAsync(
+                    block,
+                    validateModel: validateModel,
+                  )
                 : compute(
                     _decodeStationReplayBlock,
                     block,

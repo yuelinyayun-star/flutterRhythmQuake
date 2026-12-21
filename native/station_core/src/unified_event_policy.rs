@@ -1571,6 +1571,75 @@ pub fn body_cache_key(e: &Value) -> Option<String> {
     }
     Some(fields.join("|"))
 }
+pub(crate) fn cwa_observed_county(name: &str) -> Option<&'static str> {
+    let name = match name {
+        "台北市" => "臺北市",
+        "台中市" => "臺中市",
+        "台南市" => "臺南市",
+        "宜兰县" => "宜蘭縣",
+        "桃园市" => "桃園市",
+        "嘉义市" => "嘉義市",
+        "新竹县" => "新竹縣",
+        "苗栗县" => "苗栗縣",
+        "南投县" => "南投縣",
+        "彰化县" => "彰化縣",
+        "云林县" => "雲林縣",
+        "嘉义县" => "嘉義縣",
+        "屏东县" => "屏東縣",
+        "花莲县" => "花蓮縣",
+        "台东县" => "臺東縣",
+        "澎湖县" => "澎湖縣",
+        "金门县" => "金門縣",
+        "连江县" => "連江縣",
+        _ => name,
+    };
+    const COUNTIES: &[&str] = &[
+        "高雄市",
+        "花蓮縣",
+        "基隆市",
+        "嘉義市",
+        "嘉義縣",
+        "金門縣",
+        "連江縣",
+        "苗栗縣",
+        "南投縣",
+        "澎湖縣",
+        "屏東縣",
+        "臺北市",
+        "臺東縣",
+        "臺南市",
+        "臺中市",
+        "桃園市",
+        "新北市",
+        "新竹市",
+        "新竹縣",
+        "宜蘭縣",
+        "雲林縣",
+        "彰化縣",
+    ];
+    COUNTIES.iter().copied().find(|county| *county == name)
+}
+
+pub(crate) const CWA_OBSERVED_LABELS: &[&str] =
+    &["0", "1", "2", "3", "4", "5-", "5+", "6-", "6+", "7"];
+
+pub(crate) fn cwa_literal_observed_rank(text: &str) -> Option<usize> {
+    let text = text.trim().replace('\u{5f31}', "-").replace(['\u{5f37}', '\u{5f3a}'], "+");
+    if let Some(i) = CWA_OBSERVED_LABELS.iter().position(|&label| label == text) {
+        return Some(i);
+    }
+    let number = text.parse::<f64>().ok()?;
+    if !number.is_finite() || number.fract() != 0.0 || !(0.0..=7.0).contains(&number) {
+        return None;
+    }
+    Some(match number as usize {
+        5 => 5,
+        6 => 7,
+        7 => 9,
+        rank => rank,
+    })
+}
+
 pub fn observed_revision(a: &Value, bv: &Value) -> bool {
     if b(a, "isEew")
         || b(bv, "isEew")
@@ -1602,54 +1671,7 @@ pub fn observed_revision(a: &Value, bv: &Value) -> bool {
             if s(r, "kind") != "observed" {
                 return false;
             }
-            let name = s(r, "name").trim();
-            let name = match name {
-                "台北市" => "臺北市",
-                "台中市" => "臺中市",
-                "台南市" => "臺南市",
-                "宜兰县" => "宜蘭縣",
-                "桃园市" => "桃園市",
-                "嘉义市" => "嘉義市",
-                "新竹县" => "新竹縣",
-                "苗栗县" => "苗栗縣",
-                "南投县" => "南投縣",
-                "彰化县" => "彰化縣",
-                "云林县" => "雲林縣",
-                "嘉义县" => "嘉義縣",
-                "屏东县" => "屏東縣",
-                "花莲县" => "花蓮縣",
-                "台东县" => "臺東縣",
-                "澎湖县" => "澎湖縣",
-                "金门县" => "金門縣",
-                "连江县" => "連江縣",
-                _ => name,
-            };
-            if ![
-                "高雄市",
-                "花蓮縣",
-                "基隆市",
-                "嘉義市",
-                "嘉義縣",
-                "金門縣",
-                "連江縣",
-                "苗栗縣",
-                "南投縣",
-                "澎湖縣",
-                "屏東縣",
-                "臺北市",
-                "臺東縣",
-                "臺南市",
-                "臺中市",
-                "桃園市",
-                "新北市",
-                "新竹市",
-                "新竹縣",
-                "宜蘭縣",
-                "雲林縣",
-                "彰化縣",
-            ]
-            .contains(&name)
-            {
+            if cwa_observed_county(s(r, "name").trim()).is_none() {
                 return false;
             }
             let text = if let Some(t) = r["intensity"].as_str() {
@@ -1657,15 +1679,7 @@ pub fn observed_revision(a: &Value, bv: &Value) -> bool {
             } else {
                 r["intensity"].to_string()
             };
-            let text = text.trim().replace('弱', "-").replace(['強', '强'], "+");
-            [
-                "0", "1", "2", "3", "4", "5-", "5+", "6-", "6+", "7", "5", "6",
-            ]
-            .contains(&text.as_str())
-                || text
-                    .parse::<f64>()
-                    .ok()
-                    .is_some_and(|v| v.is_finite() && v.fract() == 0.0 && (0.0..=7.0).contains(&v))
+            cwa_literal_observed_rank(&text).is_some()
         })
     })
 }

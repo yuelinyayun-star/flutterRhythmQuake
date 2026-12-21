@@ -92,7 +92,13 @@ class _HistoryReplayControlsState extends State<HistoryReplayControls> {
           break;
         }
         if (replay_file.supportsDirectoryReplay && selected.path != null) {
-          packages.add(await replay_file.importReplay(selected.path!));
+          packages.add(
+            await replay_file.importReplay(
+              selected.path!,
+              indexZip: widget.controller.indexReplayZip,
+              indexLegacy: widget.controller.indexLegacyReplay,
+            ),
+          );
           continue;
         }
         if (selected.size > HistoryReplayPackage.maxBytes) {

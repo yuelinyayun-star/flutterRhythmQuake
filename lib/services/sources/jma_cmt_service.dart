@@ -1,5 +1,7 @@
 import 'hosted_cmt_http.dart';
 import 'hosted_aux_parse.dart';
+import 'native_jma_cmt_list.dart'
+    if (dart.library.io) 'native_jma_cmt_list_io.dart';
 import 'dart:async';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
@@ -25,7 +27,35 @@ import 'package:http/http.dart' as http;
 class JmaCmtService {
   static final JmaCmtService _instance = JmaCmtService._internal();
   factory JmaCmtService() => _instance;
-  JmaCmtService._internal();
+  JmaCmtService._internal()
+      : _clientForTest = null, _nativeListForTest = null, _listProjectionForTest = null;
+  @visibleForTesting
+  JmaCmtService.forTesting(this._clientForTest, {bool? nativeList, bool? listProjection})
+      : _nativeListForTest = nativeList, _listProjectionForTest = listProjection;
+
+  final http.Client? _clientForTest;
+  final bool? _nativeListForTest;
+  final bool? _listProjectionForTest;
+  bool get _nativeListProjection => _nativeList ||
+      (NativeJmaCmtList.supported &&
+       (_listProjectionForTest ?? (_nativeListForTest == null && NativeJmaCmtList.listSelectedByBuild)));
+
+  @visibleForTesting
+  (bool, bool) get nativeStagesForTest => (_nativeListProjection, _nativeList);
+  bool get _nativeList => NativeJmaCmtList.supported &&
+      (_nativeListForTest ?? NativeJmaCmtList.selectedByBuild);
+
+  void _requireListAbi() {
+    if (_nativeList) {
+      NativeJmaCmtList.requireAbi();
+    } else if (_nativeListProjection) {
+      NativeJmaCmtList.requireListProjectionAbi();
+    }
+  }
+
+  bool _isCurrent(int generation) => _nativeList
+      ? NativeJmaCmtList.isCurrent(generation, _generation)
+      : generation == _generation;
 
   /// JMA CMT 解リスト（最新 10 个）
   static const String _url =
@@ -42,8 +72,14 @@ class JmaCmtService {
 
   /// 启动轮询（5 分钟一次）
   void start() {
-    if (_timer?.isActive == true) return;
-    _timer = Timer.periodic(const Duration(seconds: 300), (_) => fetch());
+    _requireListAbi();
+    final active = _timer?.isActive == true;
+    final start = _nativeList ? NativeJmaCmtList.plan(0, active ? 1 : 0) == 1 : !active;
+    if (!start) return;
+    final interval = _nativeList
+        ? Duration(milliseconds: NativeJmaCmtList.plan(1, 0))
+        : const Duration(seconds: 300);
+    _timer = Timer.periodic(interval, (_) => fetch());
     fetch();
   }
 
@@ -58,28 +94,33 @@ class JmaCmtService {
   bool get initialized => _initialized;
 
   Future<void> fetch() async {
+    _requireListAbi();
     final generation = _generation;
     try {
-      final (status, result) = await fetchCmtHttp('jmaCmt', Uri.parse(_url),
-          null, _listHttp, timeout: const Duration(seconds: 15),
-          stillCurrent: () => generation == _generation);
-      if (generation != _generation) return;
-      if (status != 200) {
+      final (status, result) = await _request('jmaCmt', Uri.parse(_url),
+          _nativeListProjection ? _nativeListHttp : _listHttp,
+          stillCurrent: () => _isCurrent(generation));
+      if (!_isCurrent(generation)) return;
+      final ok = _nativeList ? NativeJmaCmtList.plan(3, status) == 1 : status == 200;
+      if (!ok) {
         onStatusChanged?.call(false);
         print('JMA CMT HTTP $status');
         return;
       }
       final list = result!;
-      if (generation != _generation) return;
+      if (!_isCurrent(generation)) return;
       final currentDetailPaths = <String>{};
       for (final item in list) {
-        if (generation != _generation) return;
+        if (!_isCurrent(generation)) return;
         final detailPath = item.remove('_detailPath')?.toString() ?? '';
-        if (detailPath.isEmpty) continue;
-        currentDetailPaths.add(detailPath);
         final cached = _detailCache[detailPath];
-        if (cached != null) {
-          item.addAll(cached);
+        final action = _nativeList
+            ? NativeJmaCmtList.detailAction(detailPath.length, cached != null)
+            : detailPath.isEmpty ? 0 : cached != null ? 1 : 2;
+        if (action == 0) continue;
+        currentDetailPaths.add(detailPath);
+        if (action == 1) {
+          item.addAll(cached!);
           continue;
         }
         final detail = await _fetchDetail(detailPath);
@@ -88,22 +129,58 @@ class JmaCmtService {
           item.addAll(detail);
         }
       }
-      _detailCache.removeWhere((path, _) => !currentDetailPaths.contains(path));
-      if (generation != _generation) return;
-      if (list.isNotEmpty) {
+      if (_nativeList) {
+        for (final key in NativeJmaCmtList.evictions(currentDetailPaths, _detailCache.keys)) {
+          _detailCache.remove(key);
+        }
+      } else {
+        _detailCache.removeWhere((path, _) => !currentDetailPaths.contains(path));
+      }
+      if (!_isCurrent(generation)) return;
+      final publish = _nativeList ? NativeJmaCmtList.plan(4, list.length) == 1 : list.isNotEmpty;
+      if (publish) {
         onListUpdated?.call(list);
         _initialized = true;
       }
       onStatusChanged?.call(true);
     } catch (e) {
-      if (generation != _generation) return;
+      if (!_isCurrent(generation)) return;
       print('JMA CMT fetch error: $e');
       onStatusChanged?.call(false);
     }
   }
 
+  Future<(int, T?)> _request<T>(
+    String route,
+    Uri uri,
+    T Function(http.Response, Null) parse, {
+    bool Function()? stillCurrent,
+  }) async {
+    final timeout = _nativeList
+        ? Duration(milliseconds: NativeJmaCmtList.plan(2, 0))
+        : const Duration(seconds: 15);
+    final client = _clientForTest;
+    if (client == null) {
+      return fetchCmtHttp(route, uri, null, parse,
+          timeout: timeout, stillCurrent: stillCurrent);
+    }
+    final response = await client.get(uri).timeout(timeout);
+    if (response.statusCode != 200 || stillCurrent?.call() == false) {
+      return (response.statusCode, null);
+    }
+    return (response.statusCode, parse(response, null));
+  }
+
   static List<Map<String, dynamic>> _listHttp(http.Response r, Null _) => _parseResponse(auxHttpBody(r));
+  static List<Map<String, dynamic>> _nativeListHttp(http.Response r, Null _) =>
+      NativeJmaCmtList.parse(auxResponse(auxHttpBody(r)).body);
   static Map<String, dynamic>? _detailHttp(http.Response r, Null _) => _parseDetailResponse(auxHttpBody(r));
+  static Map<String, dynamic>? _nativeDetailHttp(http.Response r, Null _) =>
+      NativeJmaCmtList.parseDetail(auxResponse(auxHttpBody(r)).body);
+
+  @visibleForTesting
+  Map<String, dynamic>? parseDetailResponseForTest(http.Response response) =>
+      _parseDetailResponse(auxHttpBody(response));
 
   static List<Map<String, dynamic>> _parseResponse(AuxHttpBody raw) =>
       JmaCmtService()._parseHtml(auxResponse(raw).body);
@@ -195,8 +272,9 @@ class JmaCmtService {
   Future<Map<String, dynamic>?> _fetchDetail(String detailPath) async {
     try {
       final uri = Uri.parse(_url).resolve(detailPath);
-      final (_, result) = await fetchCmtHttp('jmaCmtDetail', uri,
-          null, _detailHttp, timeout: const Duration(seconds: 15));
+      final (_, result) = await _request(
+        'jmaCmtDetail', uri, _nativeList ? _nativeDetailHttp : _detailHttp,
+      );
       return result;
     } catch (e) {
       print('JMA CMT detail fetch error: $e');

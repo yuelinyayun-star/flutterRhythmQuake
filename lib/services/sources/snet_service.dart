@@ -1,12 +1,17 @@
 import 'dart:async';
+
 import 'api_json_decoder.dart';
+
 import 'dart:ui' as ui;
+
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
+
 import '../../models/snet_station.dart';
 import 'shindo_color_util.dart';
 import 'station_image_decoder.dart';
+import 'native_snet_station_api.dart';
 
 class SnetService {
   static final SnetService _instance = SnetService._internal();
@@ -17,6 +22,11 @@ class SnetService {
   SnetService.forTesting({required http.Client client}) : _client = client;
 
   final http.Client _client;
+  bool get _rust =>
+      NativeSnetStationApi.selectedByBuild && NativeSnetStationApi.supported;
+  bool _current(int generation) => _rust
+      ? NativeSnetStationApi.decide(0, generation, _generation) == 1
+      : generation == _generation;
 
   static String get _baseUrl => kIsWeb
       ? '${Uri.base.origin}/api/snet'
@@ -246,7 +256,7 @@ class SnetService {
     _isMonitoring = true;
     final generation = _generation;
     await fetchLatestData();
-    if (!_isMonitoring || generation != _generation) return;
+    if (!_isMonitoring || !_current(generation)) return;
     _updateTimer = Timer.periodic(
       Duration(seconds: intervalSeconds),
       (_) => fetchLatestData(),
@@ -265,6 +275,7 @@ class SnetService {
   }
 
   Future<void> fetchLatestData() {
+    if (_rust) NativeSnetStationApi.requireAbi();
     final pending = _fetchFuture;
     if (pending != null) return pending;
     late final Future<void> request;
@@ -279,7 +290,7 @@ class SnetService {
     _initStations();
     try {
       final success = await _fetchAndParseTiles(generation);
-      if (generation != _generation) return;
+      if (!_current(generation)) return;
       if (success) {
         _consecutiveFailures = 0;
         onStatusChanged?.call(true);
@@ -288,31 +299,64 @@ class SnetService {
     } catch (e) {
       debugPrint('[S-net] 数据获取失败: $e');
     }
-    if (generation == _generation) _onFetchFailed();
+    if (_current(generation)) _onFetchFailed();
   }
 
   Future<bool> _fetchAndParseTiles(int generation) async {
     final stopwatch = Stopwatch()..start();
     final times = await _fetchTargetTimes();
-    if (generation != _generation) return false;
+    if (!_current(generation)) return false;
     if (times == null) {
       debugPrint('[S-net] ✗ targetTimes.json 获取失败');
       return false;
     }
     final basetime = times['basetime'] as String;
     final validtime = times['validtime'] as String;
-    if (basetime == _lastBasetime && validtime == _lastValidtime) {
+    if (_rust
+        ? times['decision'] == '2'
+        : basetime == _lastBasetime && validtime == _lastValidtime) {
       return true;
     }
-    final rawRgba = await _downloadAndStitch(basetime, validtime, generation);
-    if (generation != _generation) return false;
-    if (rawRgba == null) {
-      debugPrint('[S-net] ✗ 瓦片下载/拼接失败');
-      return false;
+    final DateTime receivedAt;
+    if (_rust) {
+      final north = await _downloadTile(basetime, validtime, _z, _xMin, _yMin);
+      if (north == null ||
+          north.length < _tileSize * _tileSize * 4 ||
+          !_current(generation))
+        return false;
+      final south = await _downloadTile(basetime, validtime, _z, _xMin, _yMax);
+      if (south == null || !_current(generation)) return false;
+      receivedAt = DateTime.now().toUtc();
+      final stamp = DateTime.now();
+      final xy = Int32List.fromList([
+        for (final s in _stations) ...[s.pixelX, s.pixelY],
+      ]);
+      final projection = NativeSnetStationApi.project(north, south, xy);
+      for (var i = 0; i < _stations.length; i++) {
+        final station = _stations[i];
+        final level = projection[2 * i].toInt();
+        if (level == -2) continue;
+        if (level == -1) {
+          station.isActive = false;
+          continue;
+        }
+        station.level = level;
+        station.shindo = projection[2 * i + 1];
+        station.intensity = station.shindo;
+        station.lastUpdate = stamp;
+        station.isActive = true;
+      }
+    } else {
+      final rawRgba = await _downloadAndStitch(basetime, validtime, generation);
+      if (!_current(generation)) return false;
+      if (rawRgba == null) {
+        debugPrint('[S-net] ✗ 瓦片下载/拼接失败');
+        return false;
+      }
+      receivedAt = DateTime.now().toUtc();
+      stopwatch.reset();
+      _processImageData(rawRgba);
     }
-    final receivedAt = DateTime.now().toUtc();
-    stopwatch.reset();
-    _processImageData(rawRgba);
     _lastBasetime = basetime;
     _lastValidtime = validtime;
     stopwatch.stop();
@@ -356,7 +400,7 @@ class SnetService {
     try {
       for (int y = _yMin; y <= _yMax; y++) {
         for (int x = _xMin; x <= _xMax; x++) {
-          if (generation != _generation) return null;
+          if (!_current(generation)) return null;
           final tileData = await _downloadTile(basetime, validtime, _z, x, y);
           if (tileData == null) {
             debugPrint('[S-net] ✗ tile z=$_z x=$x y=$y 下载失败');
@@ -475,11 +519,14 @@ class SnetService {
 
   void _onFetchFailed() {
     _consecutiveFailures++;
-    if (_consecutiveFailures >= 3) {
+    final basis = _rust
+        ? NativeSnetStationApi.decide(1, _consecutiveFailures)
+        : null;
+    if (basis == null ? _consecutiveFailures >= 3 : (basis & 1) != 0) {
       onStatusChanged?.call(false);
       debugPrint('[S-net] 连续 $_consecutiveFailures 次失败，标记为断开');
     }
-    if (_consecutiveFailures % 10 == 0) {
+    if (basis == null ? _consecutiveFailures % 10 == 0 : (basis & 2) != 0) {
       debugPrint('[S-net] 已累计失败 $_consecutiveFailures 次');
     }
   }
@@ -502,7 +549,7 @@ class SnetService {
     _lastValidtime = null;
     _stations.clear();
     onDataUpdated?.call(_stations);
-    final cleared = List<SnetStation>.empty(growable:true);
+    final cleared = List<SnetStation>.empty(growable: true);
     if (hadObservation) _clearTimes[cleared] = DateTime.now().toUtc();
     _stationController.add(cleared);
   }
@@ -510,7 +557,10 @@ class SnetService {
   /// Accepts a snapshot fetched by the Android foreground connection host.
   /// This only replaces the UI-isolate view; the foreground isolate remains
   /// responsible for the network request and image parsing.
-  void ingestExternalStations(List<SnetStation> stations, {bool notify = true}) {
+  void ingestExternalStations(
+    List<SnetStation> stations, {
+    bool notify = true,
+  }) {
     _stations = List<SnetStation>.from(stations);
     if (notify) onDataUpdated?.call(_stations);
   }

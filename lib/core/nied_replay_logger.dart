@@ -1,7 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
+
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
 import '../services/sources/shake_detection_service.dart';
 import '../services/sources/native_replay_log_session.dart';
 
@@ -29,6 +31,44 @@ class NiedReplayLogger {
   DateTime? _sessionStart;
   NativeReplayLogSession? _native;
   String? _testOutputDirectory;
+  final _niedArchiveLifecycle = ValueNotifier<int>(0);
+
+  /// Debug-only borrowing of this logger's existing writer. Callers neither
+  /// open a session nor choose its destination, and ordinary log paths are
+  /// never exposed to the native NIED fixture.
+  ValueListenable<int> get niedDebugArchiveLifecycle => _niedArchiveLifecycle;
+
+  bool get hasNiedDebugArchiveRoot {
+    final output = _testOutputDirectory;
+    if (!kDebugMode ||
+        !Platform.isWindows ||
+        !NativeReplayLogSession.supported ||
+        !_writeToDisk ||
+        output == null ||
+        externalRecordSink != null ||
+        externalGifSink != null) {
+      return false;
+    }
+    try {
+      final root = Directory.systemTemp
+          .resolveSymbolicLinksSync()
+          .toLowerCase();
+      final dest = Directory(output).resolveSymbolicLinksSync().toLowerCase();
+      final prefix = root.endsWith(Platform.pathSeparator)
+          ? root
+          : '$root${Platform.pathSeparator}';
+      return dest != root && dest.startsWith(prefix);
+    } on FileSystemException {
+      return false;
+    }
+  }
+
+  Map<String, int>? debugNiedArchiveTicket() =>
+      _enabled && hasNiedDebugArchiveRoot
+      ? _native?.debugNiedArchiveTicket()
+      : null;
+
+  void _notifyNiedArchiveLifecycle() => _niedArchiveLifecycle.value++;
 
   NativeReplayLogSession _nativeOwner() => _native ??= NativeReplayLogSession(
     onStatus: (status) {
@@ -57,6 +97,20 @@ class NiedReplayLogger {
   // A background data owner forwards prepared records to the one archive
   // session in the UI host; it never opens a competing archive session.
   void Function(int, Map<String, dynamic>)? externalRecordSink;
+  bool externalDetectionSourceWire = false;
+  static bool get useRustDetectionSource =>
+      Platform.isWindows && NativeReplayLogSession.supportsDetectionSourceV1;
+  bool externalFrameSourceWire = false;
+  static bool get useRustFrameSource =>
+      Platform.isWindows && NativeReplayLogSession.supportsFrameSourceV1;
+  bool externalEpicenterSourceWire = false;
+  static bool get useRustEpicenterSource =>
+      Platform.isWindows && NativeReplayLogSession.supportsEpicenterSourceV1;
+  bool externalTriggerSourceWire = false;
+  static bool get useRustTriggerSource =>
+      Platform.isWindows && NativeReplayLogSession.supportsSourceTriggerV1;
+  static bool get useRustArchiveNames =>
+      Platform.isWindows && NativeReplayLogSession.supportsCivilNamesV1;
   void Function(DateTime, String, Uint8List, String)? externalGifSink;
   void setExternalRecordingEnabled(bool enabled) => _enabled = enabled;
 
@@ -65,6 +119,7 @@ class NiedReplayLogger {
     _appendRecord(type, record);
     _autoSave();
   }
+
   String get archiveBackend => NativeReplayLogSession.supported
       ? 'rust-replay-archive-v1'
       : 'dart-reference';
@@ -100,7 +155,8 @@ class NiedReplayLogger {
         _captureDirPath = null;
         _nativeOwner().start(
           sessionStart: _sessionStart!.toIso8601String(),
-          stamp: _sessionTimestamp(_sessionStart!),
+          stamp: useRustArchiveNames ? null : _sessionTimestamp(_sessionStart!),
+          civilStamp: useRustArchiveNames ? _civilFields(_sessionStart!) : null,
           outputDirectory:
               _testOutputDirectory ??
               '${Platform.environment['USERPROFILE'] ?? '.'}/Desktop',
@@ -111,6 +167,7 @@ class NiedReplayLogger {
         // before reporting disabled. Automatic saving never blocks the UI.
         _nativeOwner().stopSync();
       }
+      _notifyNiedArchiveLifecycle();
       _notifyChanged();
       return;
     }
@@ -139,6 +196,21 @@ class NiedReplayLogger {
     required String stageName,
     Map<String, Object?> metadata = const {},
   }) {
+    if (useRustTriggerSource &&
+        (externalRecordSink == null || externalTriggerSourceWire)) {
+      final action = NativeReplayLogSession.sourceTriggerPlan(
+        _autoSaveOnSourceTrigger,
+        _enabled,
+      );
+      if (action == 0) return;
+      if (action == 2) setEnabled(true);
+      _appendRecord(12, {
+        'source': <Object?>[
+          eventId, observedAt.toIso8601String(), stageName, metadata,
+        ],
+      });
+      return;
+    }
     if (!_autoSaveOnSourceTrigger) return;
     if (!_enabled) {
       setEnabled(true);
@@ -173,7 +245,10 @@ class NiedReplayLogger {
         'jst': jstTime.toIso8601String(),
         'url': gifUrl,
         'layer': layerKey,
-        'fallback_name': '${_compactTimestamp(jstTime)}.$layerKey.gif',
+        if (useRustArchiveNames)
+          'civil': _civilFields(jstTime)
+        else
+          'fallback_name': '${_compactTimestamp(jstTime)}.$layerKey.gif',
       }, bytes);
       return;
     }
@@ -204,6 +279,16 @@ class NiedReplayLogger {
     Map<String, int>? stationLevels,
   }) {
     if (!_enabled) return;
+    if (useRustFrameSource &&
+        (externalRecordSink == null || externalFrameSourceWire)) {
+      _appendRecord(10, {
+        'source': <Object?>[
+          jstTime.toIso8601String(), gifUrl, success, surfaceW, surfaceH,
+          parsedCount, maxRawLevel, stationLevels,
+        ],
+      });
+      return;
+    }
     _appendRecord(2, {
       'type': 'frame',
       'jst': jstTime.toIso8601String(),
@@ -221,6 +306,30 @@ class NiedReplayLogger {
   /// 记录检测结果
   void logDetection(ShakeDetectionSnapshot snapshot) {
     if (!_enabled) return;
+    if (useRustDetectionSource &&
+        (externalRecordSink == null || externalDetectionSourceWire)) {
+      _appendRecord(9, {
+        'source': <Object>[
+          snapshot.stage.index,
+          snapshot.weakCount,
+          snapshot.detectedCount,
+          snapshot.strongCount,
+          snapshot.maxShindo,
+          [
+            for (final s in snapshot.detectedStations)
+              [
+                s.code,
+                s.prefecture,
+                s.level,
+                s.jmaShindo,
+                s.detectState,
+                s.detectReason,
+              ],
+          ],
+        ],
+      });
+      return;
+    }
     _appendRecord(3, {
       'type': 'detection',
       'stage': snapshot.stage.name,
@@ -252,6 +361,13 @@ class NiedReplayLogger {
     int activeStationCount = 0,
   }) {
     if (!_enabled) return;
+    if (useRustEpicenterSource &&
+        (externalRecordSink == null || externalEpicenterSourceWire)) {
+      _appendRecord(11, {
+        'source': <Object?>[lat, lng, confidence, activeStationCount],
+      });
+      return;
+    }
     _appendRecord(4, {
       'type': 'epicenter',
       'lat': lat,
@@ -420,6 +536,10 @@ class NiedReplayLogger {
     }
   }
 
+  static List<int> _civilFields(DateTime value) => [
+    value.year, value.month, value.day, value.hour, value.minute, value.second,
+  ];
+
   String _sessionTimestamp(DateTime value) =>
       '${_compactDate(value)}_'
       '${value.hour.toString().padLeft(2, '0')}'
@@ -461,6 +581,7 @@ class NiedReplayLogger {
     _captureDirPath = null;
     _sessionStart = null;
     _lastAutoSaveCount = 0;
+    _notifyNiedArchiveLifecycle();
     _notifyChanged();
   }
 

@@ -12,6 +12,11 @@ mod palert_state;
 mod replay_block;
 #[path = "seisjs_state.rs"]
 mod seisjs_state;
+#[path = "nied_gif_owner_shadow.rs"]
+mod nied_gif_owner_shadow;
+#[cfg(windows)]
+#[path = "nied_gif_http_fixture.rs"]
+mod nied_gif_http_fixture;
 use crate::live_display_time::SEISJS_STATION_MAX_AGE_MS;
 #[path = "trem_protocol.rs"]
 mod trem_protocol;
@@ -66,10 +71,27 @@ enum Command {
     Settings(Value),
     Close,
 }
+// Bounded, opt-in observation mailbox only for the isolated NIED owner.
+const NIED_PREPARED_QUEUE_LIMIT: usize = 64;
+#[derive(Default)]
+struct NiedPreparedQueue {
+    generation: Option<u64>,
+    pending: VecDeque<Arc<Vec<u8>>>,
+    overflow: bool,
+    #[cfg(all(windows, debug_assertions))]
+    journal: Option<nied_gif_owner_shadow::delivery_journal::Bridge>,
+    #[cfg(all(windows, debug_assertions))]
+    journal_plan: Option<(std::path::PathBuf, u64, crate::replay_log::NiedArchiveProducer, mpsc::Sender<Command>)>,
+    #[cfg(all(windows, debug_assertions))]
+    journal_requested: bool,
+    #[cfg(all(windows, debug_assertions))]
+    retiring_journal: Option<nied_gif_owner_shadow::delivery_journal::Bridge>,
+}
 struct Output {
     events: Vec<Value>,
     delivered_events: Vec<u8>,
     prepared: Option<Arc<Vec<u8>>>,
+    nied_ordered: Option<NiedPreparedQueue>,
     delivered_prepared: Arc<Vec<u8>>,
     original_tree: Arc<Vec<u8>>,
     archive_tree: Arc<Vec<u8>>,
@@ -391,6 +413,7 @@ struct Engine {
     pews_detail: Option<(String, u8, Vec<u8>, String)>,
     palert: palert_state::PAlert,
     seisjs: seisjs_state::SeisJs,
+    nied_gif_shadow: Option<nied_gif_owner_shadow::Shadow>,
     archive_revision: u64,
     next_display: Instant,
     kind: String,
@@ -431,6 +454,7 @@ impl Engine {
             pews_detail: None,
             palert,
             seisjs: seisjs_state::SeisJs::default(),
+            nied_gif_shadow: nied_gif_owner_shadow::Shadow::open(settings),
             archive_revision: 0,
             next_display: Instant::now(),
             kind: settings["kind"].as_str().unwrap_or("kma").into(),
@@ -523,6 +547,41 @@ impl Engine {
         }
     }
     fn input(&mut self, v: &Value, t: i64) -> bool {
+        if let Some(shadow) = &mut self.nied_gif_shadow {
+            use nied_gif_owner_shadow::Update;
+            if !(0..=253_402_300_799_999).contains(&t) {
+                return false;
+            }
+            match shadow.input(v, t) {
+                Some(Update::Frame { stamp }) => {
+                    self.last = Some(stamp);
+                    self.received = Some(t);
+                    self.frames += 1;
+                    self.status("connected");
+                }
+                Some(Update::Seek) => {
+                    self.last = None;
+                    self.received = None;
+                    self.status("connecting");
+                }
+                Some(Update::PhysicalPublish | Update::TransportEffects) => {}
+                Some(Update::PhysicalNoPublish) => return true,
+                Some(Update::FetchFrames { stamp, count }) => {
+                    self.last = Some(stamp);
+                    self.received = Some(t);
+                    self.frames += count;
+                    self.status("connected");
+                }
+                Some(Update::FetchStopped) => {
+                    self.last = None;
+                    self.received = None;
+                    self.status("disconnected");
+                }
+                None => return false,
+            }
+            self.changed = true;
+            return true;
+        }
         if self.kind == "kma_eew" && v["type"] == "pews_binary" {
             let Some(encoded) = v["originalBase64"].as_str() else { return false; };
             let Some(stamp) = v["frameEpochMs"].as_i64() else { return false; };
@@ -990,7 +1049,7 @@ impl Engine {
         self.changed = true;
     }
     fn refresh_grids(&mut self, t: i64) {
-        if matches!(self.kind.as_str(), "seisjs" | "palert") {
+        if matches!(self.kind.as_str(), "seisjs" | "palert") || self.nied_gif_shadow.is_some() {
             return;
         }
         let active: Vec<(f64, f64, i32, f64)> = if self.kind == "kma" {
@@ -1046,6 +1105,17 @@ impl Engine {
         }
     }
     fn snapshot(&self, t: i64) -> Value {
+        if let Some(shadow) = &self.nied_gif_shadow {
+            let mut snapshot = shadow.project();
+            snapshot["kind"] = json!(self.kind);
+            snapshot["source"] = json!("nied");
+            snapshot["status"] = json!(self.status);
+            snapshot["dataTime"] = json!(self.last.map(iso));
+            snapshot["dataTimeMs"] = json!(self.last);
+            snapshot["receivedAt"] = json!(self.received.map(iso));
+            snapshot["frames"] = json!(self.frames);
+            return snapshot;
+        }
         if self.kind == "seisjs" {
             let mut snapshot = self.seisjs.snapshot(t);
             snapshot["kind"] = json!(self.kind);
@@ -1116,6 +1186,102 @@ impl Engine {
         }
         json!({"kind":self.kind,"source":self.source,"stations":rows,"dataTime":self.last.map(iso),"receivedAt":iso(t),"status":self.status,"signature":signature,"automation":automation,"frames":self.frames,"grids":self.grids.iter().map(|&(lat,lon,level)|json!({"center":[lat,lon],"level":level,"points":[[lat-0.495,lon-0.495],[lat+0.495,lon-0.495],[lat+0.495,lon+0.495],[lat-0.495,lon+0.495]]})).collect::<Vec<_>>()})
     }
+    fn publish_ordered_nied(&mut self, s: &Session, mut diagnostic: Value) {
+        let (generation, frames) = self.nied_gif_shadow.as_mut().unwrap().drain_ordered_prepared();
+        let ready = frames.into_iter()
+            .map(|frame| Arc::new(crate::station_json::pack_value(&frame)))
+            .collect::<Vec<_>>();
+        let mut out = s.out.lock().unwrap();
+        let diagnostic_pending = out.prepared.is_some();
+        let queue = out.nied_ordered.as_mut().unwrap();
+        let generation_changed = queue.generation != Some(generation);
+        let was_empty = queue.pending.is_empty() && !diagnostic_pending;
+        if generation_changed {
+            queue.pending.clear();
+            queue.generation = Some(generation);
+            queue.overflow = false;
+        }
+        #[cfg(all(windows, debug_assertions))]
+        if queue.journal_requested || queue.journal.is_some() {
+            if generation_changed {
+                if queue.journal_requested {
+                    queue.retiring_journal = queue.journal.take();
+                } else {
+                    queue.journal = None;
+                }
+                if !queue.journal_requested {
+                    // Existing direct test attachment has ended; publish the
+                    // normal new-generation diagnostic, never old disk frames.
+                    out.prepared = Some(Arc::new(crate::station_json::pack_value(&diagnostic)));
+                    self.changed = false;
+                    drop(out);
+                    let mut object = DartObject { kind:3, value:[1,0,0,0,0] };
+                    unsafe { (s.post)(s.port, &mut object); }
+                    return;
+                }
+            }
+            if queue.journal_requested && queue.journal.is_none() && diagnostic["fetch"]["running"] == true {
+                if let Some((root, epoch, archive, tx)) = queue.journal_plan.take() {
+                    match nied_gif_owner_shadow::delivery_journal::Bridge::open_archive(
+                        root, epoch, Some(archive), move || { let _ = tx.send(Command::Wake); },
+                    ) {
+                        Ok(journal) => queue.journal = Some(journal),
+                        Err(err) => diagnostic["niedJournalError"] = json!(err.to_string()),
+                    }
+                } else {
+                    diagnostic["niedJournalError"] = json!("NIED coordinated source requires a fresh journal lease");
+                }
+            }
+            if let Some(retiring) = queue.retiring_journal.as_mut() {
+                match retiring.poll_stop() {
+                    None => diagnostic["niedJournalStopPending"] = json!(true),
+                    Some(result) => {
+                        queue.retiring_journal = None;
+                        if let Err(error) = result {
+                            diagnostic["niedJournalStopError"] = json!(error);
+                        }
+                    }
+                }
+            }
+            if let Some(journal) = queue.journal.as_mut() {
+                for frame in ready { journal.append(&frame); }
+                journal.drive();
+                if let Some(error) = &journal.error {
+                    diagnostic["niedJournalError"] = json!(error);
+                }
+            }
+            if !diagnostic["niedJournalError"].is_null() {
+                diagnostic["niedObservationDeliveryError"] = json!("nied_prepared_journal_rejected");
+            }
+            out.prepared = Some(Arc::new(crate::station_json::pack_value(&diagnostic)));
+            self.changed = false;
+            drop(out);
+            let mut object = DartObject { kind:3,value:[1,0,0,0,0] };
+            unsafe { (s.post)(s.port, &mut object); }
+            return;
+        }
+        // Never silently discard or replace a station publication as though
+        // it were a normal frame. At the test-only bound report an explicit
+        // delivery failure, retaining the already accepted prefix.
+        if !queue.overflow {
+            if queue.pending.len().saturating_add(ready.len()) > NIED_PREPARED_QUEUE_LIMIT {
+                queue.overflow = true;
+            } else {
+                queue.pending.extend(ready);
+            }
+        }
+        if queue.overflow {
+            diagnostic["niedObservationDeliveryError"] = json!("nied_prepared_queue_overflow");
+        }
+        out.prepared = Some(Arc::new(crate::station_json::pack_value(&diagnostic)));
+        self.changed = false;
+        drop(out);
+        if was_empty || generation_changed {
+            let mut object = DartObject {kind:3,value:[1,0,0,0,0]};
+            unsafe { (s.post)(s.port, &mut object); }
+        }
+    }
+
     fn publish(&mut self, s: &Session, t: i64) {
         if !self.changed && self.signals.is_empty() && self.events.is_empty() {
             return;
@@ -1163,8 +1329,13 @@ impl Engine {
             frame
         };
         if s.prepared_tree {
+            if self.nied_gif_shadow.as_ref().is_some_and(nied_gif_owner_shadow::Shadow::has_ordered_prepared) {
+                self.publish_ordered_nied(s, snapshot);
+                return;
+            }
             let prepared = Arc::new(crate::station_json::pack_value(&snapshot));
-            let archive = if archive_changed {
+            // Shadow traffic must not create an original/archive side channel.
+            let archive = if archive_changed && self.nied_gif_shadow.is_none() {
                 let mut archive = json!({"kind":self.kind,"source":self.source,"dataTime":snapshot["dataTime"],"stations":snapshot["stations"],"receivedAt":snapshot["receivedAt"]});
                 if self.kind == "kma" {
                     for (row, station) in archive["stations"]
@@ -2113,11 +2284,18 @@ impl Runtime {
             };
         }
         let mut testing_clock = now();
+        #[cfg(windows)]
+        let mut nied_http = nied_gif_http_fixture::Fixture::open(&self.settings, self.id, &self.engine);
+        if self.engine.nied_gif_shadow.is_some() {
+            // Publish the initial empty view before this input-driven owner
+            // goes idle on the existing command receiver.
+            self.engine.publish(&self.s, testing_clock);
+        }
         loop {
             let mut clock = if self.testing { testing_clock } else { now() };
             // SeisJS has no fixed-rate business work. Network completions wake
             // immediately; otherwise sleep until expiry, heartbeat or retry.
-            let mut wait = if self.s.source_display_only {
+            let mut wait = if self.s.source_display_only || self.engine.nied_gif_shadow.is_some() {
                 Duration::from_secs(86400)
             } else if self.engine.kind == "seisjs" && !self.testing {
                 let deadline = if self.ws == 0 {
@@ -2159,6 +2337,14 @@ impl Runtime {
                         .saturating_duration_since(Instant::now()),
                 );
             }
+            #[cfg(windows)]
+            if let Some(nied_http) = &nied_http {
+                wait = wait.min(nied_http.wait_for());
+            }
+            #[cfg(all(windows, debug_assertions))]
+            if let Some(deadline) = self.engine.nied_gif_shadow.as_ref().and_then(|n| n.detection_deadline()) {
+                wait = wait.min(deadline.saturating_duration_since(Instant::now()));
+            }
             match self.rx.recv_timeout(wait) {
                 Ok(Command::Close) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 Ok(Command::Input(b, t)) => {
@@ -2166,6 +2352,18 @@ impl Runtime {
                     testing_clock = t;
                     self.engine.expire(t);
                     if let Ok(v) = serde_json::from_slice::<Value>(&b) {
+                        #[cfg(all(windows, debug_assertions))]
+                        if v["type"] == "nied_gif_journal_ack" {
+                            let mut out = self.s.out.lock().unwrap();
+                            let accepted = out.nied_ordered.as_mut()
+                                .and_then(|q| q.journal.as_mut())
+                                .is_some_and(|j| v["epoch"].as_u64().or_else(|| v["generation"].as_u64()).zip(v["sequence"].as_u64())
+                                    .is_some_and(|(g, seq)| j.ack(g, seq)));
+                            if !accepted { self.engine.changed = true; }
+                        } else {
+                            self.engine.input(&v, t);
+                        }
+                        #[cfg(not(all(windows, debug_assertions)))]
                         self.engine.input(&v, t);
                     }
                 }
@@ -2177,7 +2375,7 @@ impl Runtime {
                         self.engine.input(&value, t);
                     }
                 }
-                Ok(Command::Settings(v)) => {
+                Ok(Command::Settings(v)) if self.engine.nied_gif_shadow.is_none() => {
                     if self.engine.source == "pews_local" {
                         if let Some(enabled) = v["pewsStations"].as_bool() {
                             self.pews_station_settings(enabled);
@@ -2199,8 +2397,25 @@ impl Runtime {
             if !self.testing {
                 self.tick(clock);
             }
+            #[cfg(all(windows, debug_assertions))]
+            if self.engine.nied_gif_shadow.as_mut().is_some_and(|n| n.advance_detection(Instant::now())) {
+                self.engine.changed = true;
+            }
+            #[cfg(windows)]
+            if let Some(nied_http) = &mut nied_http {
+                nied_http.pump(&mut self.engine, clock);
+            }
+            #[cfg(all(windows, debug_assertions))]
+            {
+                let mut out = self.s.out.lock().unwrap();
+                if out.nied_ordered.as_mut().is_some_and(|q| q.retiring_journal.is_some() || q.journal.as_mut().is_some_and(|j| j.drive())) {
+                    self.engine.changed = true;
+                }
+            }
             self.engine.publish(&self.s, clock);
         }
+        #[cfg(windows)]
+        drop(nied_http);
         let socket_closed =
             !self.shutdown_failed && (self.ws == 0 || crate::websocket::release_and_wait(self.ws));
         if socket_closed {
@@ -2235,14 +2450,38 @@ pub unsafe extern "C" fn rq_station_runtime_open(
     };
     let testing = settings["testing"] == true;
     let engine = Engine::new(&settings);
+    if engine.kind == nied_gif_owner_shadow::KIND && engine.nied_gif_shadow.is_none() {
+        return 0;
+    }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = mpsc::channel();
+    let mut nied_ordered = engine.nied_gif_shadow.as_ref()
+        .is_some_and(nied_gif_owner_shadow::Shadow::has_ordered_prepared)
+        .then(NiedPreparedQueue::default);
+    if !settings["niedGifJournalRoot"].is_null() {
+        #[cfg(not(all(windows, debug_assertions)))]
+        return 0;
+        #[cfg(all(windows, debug_assertions))]
+        {
+            let Some(q) = nied_ordered.as_mut() else { return 0; };
+            if !testing || settings["niedGifLoopbackHttpShadow"] != true
+                || settings["niedGifDetectionLab"].is_null()
+                || settings["niedGifDetectionArchive"] != true { return 0; }
+            let Some(root) = settings["niedGifJournalRoot"].as_str() else { return 0; };
+            let ticket = &settings["niedArchiveTicket"];
+            let Some((owner, generation)) = ticket["owner"].as_u64().zip(ticket["generation"].as_u64()) else { return 0; };
+            let Some(archive) = crate::replay_log::NiedArchiveProducer::from_ticket(owner, generation) else { return 0; };
+            q.journal_requested = true;
+            q.journal_plan = Some((std::path::PathBuf::from(root), id, archive, tx.clone()));
+        }
+    }
     let s = Arc::new(Session {
         tx,
         out: Mutex::new(Output {
             events: vec![],
             delivered_events: vec![],
             prepared: None,
+            nied_ordered,
             delivered_prepared: Arc::new(vec![]),
             original_tree: Arc::new(vec![]),
             archive_tree: Arc::new(vec![]),
@@ -2391,7 +2630,14 @@ pub unsafe extern "C" fn rq_station_runtime_take(
     let mut out = s.out.lock().unwrap();
     if original >= 10 {
         if original == 10 {
-            let Some(frame) = out.prepared.take() else {
+            let ordered = out.nied_ordered.as_mut().and_then(|queue| {
+                #[cfg(all(windows, debug_assertions))]
+                if let Some(journal) = queue.journal.as_mut() {
+                    return journal.take();
+                }
+                queue.pending.pop_front()
+            });
+            let Some(frame) = ordered.or_else(||out.prepared.take()) else {
                 return ptr::null();
             };
             out.delivered_prepared = frame;

@@ -1,4 +1,6 @@
 #include "flutter_window.h"
+#include "windows_sapi_probe_host.h"
+#include "windows_sapi_control_host.h"
 
 #include <optional>
 
@@ -27,6 +29,8 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  rq_sapi::RegisterProbe(flutter_controller_->engine()->messenger());
+  rq_sapi::RegisterControl(flutter_controller_->engine()->messenger());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   external_subtitle_channel_ =
@@ -76,6 +80,12 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (flutter_controller_ && flutter_controller_->engine()) {
+    // Drop the last engine lease while the engine is still present; Rust
+    // revokes this window's ticket only, including jobs waiting off-thread.
+    flutter_controller_->engine()->messenger()->SetMessageHandler(
+        rq_sapi::kControlChannel, nullptr);
+  }
   external_subtitle_channel_.reset();
   external_subtitle_.reset();
   if (flutter_controller_) {

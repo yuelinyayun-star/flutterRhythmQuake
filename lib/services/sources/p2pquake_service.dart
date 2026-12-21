@@ -53,6 +53,10 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'source_socket.dart';
+import 'native_p2p_jma_merge.dart';
+import 'web_p2p_551_live_stub.dart'
+    if (dart.library.js_interop) 'eqlist/native_jma_catalog_web.dart'
+    show WebP2p551Live, WebP2p552Live;
 
 import '../../models/source_payload.dart';
 import 'base_source.dart';
@@ -77,15 +81,61 @@ import '../../models/source_status.dart';
 /// service.connect();
 /// ```
 class P2PQuakeService extends BaseSourceService {
-  P2PQuakeService({WebSocketChannel Function(Uri)? socketFactory})
-    : _socketFactory =
-          socketFactory ??
-          ((uri) => connectSourceSocket(
-            uri,
-            connectTimeout: const Duration(seconds: 10),
-          ));
+  P2PQuakeService({
+    WebSocketChannel Function(Uri)? socketFactory,
+    this.legacyJmaMergeForTest = false,
+    this.legacyRetryForTest = false,
+    this.legacyIngressForTest = false,
+    this.legacyPointsForTest = false,
+    this.legacyMaximumForTest = false,
+    this.legacyQuakeFieldsForTest = false,
+    this.legacyClockForTest = false,
+    this.legacyTitleForTest = false,
+    this.legacyKeepaliveForTest = false,
+  // Keep the public injection parameter name while storing it privately.
+  // ignore: prefer_initializing_formals
+  }) : _socketFactory = socketFactory;
 
-  final WebSocketChannel Function(Uri) _socketFactory;
+  final WebSocketChannel Function(Uri)? _socketFactory;
+  @visibleForTesting
+  final bool legacyKeepaliveForTest;
+  bool get _nativeKeepalive =>
+      !legacyKeepaliveForTest && NativeP2pJmaMerge.windowsDefault;
+  late final _keepalive = _nativeKeepalive
+      ? NativeP2pKeepalive.policy()
+      : (const Duration(seconds: 10), const Duration(seconds: 10), 'ping');
+
+  @visibleForTesting
+  final bool legacyJmaMergeForTest;
+  @visibleForTesting
+  final bool legacyRetryForTest;
+  @visibleForTesting
+  final bool legacyIngressForTest;
+  @visibleForTesting
+  final bool legacyPointsForTest;
+  @visibleForTesting
+  final bool legacyMaximumForTest;
+  @visibleForTesting
+  final bool legacyQuakeFieldsForTest;
+  @visibleForTesting
+  final bool legacyClockForTest;
+  @visibleForTesting
+  final bool legacyTitleForTest;
+  bool get _nativeTitle =>
+      NativeP2pJmaMerge.windowsDefault && !legacyTitleForTest;
+  bool get _nativeClock =>
+      NativeP2pJmaMerge.windowsDefault && !legacyClockForTest;
+  bool get _nativeQuakeFields =>
+      NativeP2pJmaMerge.windowsDefault && !legacyQuakeFieldsForTest;
+  bool get _nativeMaximum =>
+      NativeP2pJmaMerge.windowsDefault && !legacyMaximumForTest;
+  bool get _nativePoints =>
+      NativeP2pJmaMerge.windowsDefault && !legacyPointsForTest;
+  bool get _nativeIngress =>
+      NativeP2pJmaMerge.windowsDefault && !legacyIngressForTest;
+  bool get _nativeRetry => NativeP2pJmaMerge.windowsDefault && !legacyRetryForTest;
+  bool get _nativeJmaMerge =>
+      NativeP2pJmaMerge.windowsDefault && !legacyJmaMergeForTest;
   StreamSubscription<dynamic>? _subscription;
   int _connectionSerial = 0;
 
@@ -102,11 +152,30 @@ class P2PQuakeService extends BaseSourceService {
   /// P2PQuake API v2 的 WebSocket 端点。
   static const String _wsUrl = 'wss://api.p2pquake.net/v2/ws';
 
-  /// 心跳间隔
-  ///
-  /// 每10秒发送一次 ping 消息以保持连接活跃。
-  /// 这是 P2PQuake 服务器的推荐心跳间隔。
-  static const Duration _pingInterval = Duration(seconds: 10);
+  bool get _webMerge => WebP2p551Live.enabled && !legacyJmaMergeForTest;
+  bool get _webIngress => WebP2p551Live.enabled && !legacyIngressForTest;
+  bool get _webPoints => WebP2p551Live.enabled && !legacyPointsForTest;
+  bool get _webMaximum => WebP2p551Live.enabled && !legacyMaximumForTest;
+  bool get _webQuakeFields => WebP2p551Live.enabled && !legacyQuakeFieldsForTest;
+  bool get _webClock => WebP2p551Live.enabled && !legacyClockForTest;
+  bool get _webTitle => WebP2p551Live.enabled && !legacyTitleForTest;
+  bool _reportedWeb551Unavailable = false;
+
+  bool _checkWeb551() {
+    if (!(_webMerge || _webIngress || _webPoints || _webMaximum ||
+        _webQuakeFields || _webClock || _webTitle)) return true;
+    try {
+      WebP2p551Live.requireAbi();
+      _reportedWeb551Unavailable = false;
+      return true;
+    } on StateError catch (error) {
+      if (!_reportedWeb551Unavailable) {
+        _reportedWeb551Unavailable = true;
+        debugPrint('P2PQuake Web 551 skipped, no Dart fallback: ${error.message}');
+      }
+      return false;
+    }
+  }
 
   /// WebSocket 通道实例
   WebSocketChannel? _channel;
@@ -147,9 +216,22 @@ class P2PQuakeService extends BaseSourceService {
   /// ## 自动重连
   ///
   /// 连接失败或断开后，会自动触发重连机制。
-  /// 重连延迟随失败次数递增，最长30秒。
+  /// 重连延迟随失败次数递增，最长 10 秒。
   @override
-  void connect() async {
+  void connect() {
+    if (_nativeJmaMerge) NativeP2pJmaMerge.requireAbi();
+    if (_nativeRetry) NativeP2pRetry.requireAbi();
+    if (_nativeIngress) NativeP2pIngress.requireAbi();
+    if (_nativePoints) NativeP2pPoints.requireAbi();
+    if (_nativeMaximum) NativeP2pReportMaximum.requireAbi();
+    if (_nativeQuakeFields) NativeP2pQuakeFields.requireAbi();
+    if (_nativeClock) NativeP2pEventClock.requireAbi();
+    if (_nativeTitle) NativeP2pBulletinTitle.requireAbi();
+    if (_nativeKeepalive) _keepalive;
+    unawaited(_connect());
+  }
+
+  Future<void> _connect() async {
     _isManualClose = false;
     final serial = ++_connectionSerial;
     _reconnectTimer?.cancel();
@@ -159,7 +241,9 @@ class P2PQuakeService extends BaseSourceService {
     debugPrint('正在建立 P2PQuake 链路: $_wsUrl (尝试次数: ${_retryCount + 1})');
 
     try {
-      final channel = _socketFactory(Uri.parse(_wsUrl));
+      final uri = Uri.parse(_wsUrl);
+      final channel = _socketFactory?.call(uri) ??
+          connectSourceSocket(uri, connectTimeout: _keepalive.$1);
       _channel = channel;
       _subscription = channel.stream.listen(
         (data) {
@@ -179,12 +263,14 @@ class P2PQuakeService extends BaseSourceService {
         },
         cancelOnError: true,
       );
-      await channel.ready.timeout(const Duration(seconds: 10));
+      await channel.ready.timeout(_keepalive.$1);
       if (!_current(channel, serial)) return;
-      final recovered = _retryCount > 0;
-      _retryCount = 0;
+      final (nextCount, recovered) = _nativeRetry
+          ? NativeP2pRetry.transition(1, _retryCount)
+          : (0, _retryCount > 0 ? 1 : 0);
+      _retryCount = nextCount;
       onStatusChanged?.call(SourceStatus.connected);
-      if (recovered) debugPrint('P2PQuake 链路已恢复正常');
+      if (recovered != 0) debugPrint('P2PQuake 链路已恢复正常');
       _startPing(channel, serial);
     } catch (e) {
       if (_isManualClose || serial != _connectionSerial) return;
@@ -205,7 +291,7 @@ class P2PQuakeService extends BaseSourceService {
     _pingTimer?.cancel();
     _sendPing(channel, serial);
     if (!_current(channel, serial)) return;
-    _pingTimer = Timer.periodic(_pingInterval, (_) {
+    _pingTimer = Timer.periodic(_keepalive.$2, (_) {
       _sendPing(channel, serial);
     });
   }
@@ -225,7 +311,7 @@ class P2PQuakeService extends BaseSourceService {
   void _sendPing(WebSocketChannel channel, int serial) {
     if (!_current(channel, serial)) return;
     try {
-      channel.sink.add('ping');
+      channel.sink.add(_keepalive.$3);
     } catch (_) {
       _handleFailure(serial);
     }
@@ -238,16 +324,13 @@ class P2PQuakeService extends BaseSourceService {
   /// 参数：
   /// - [data]: WebSocket 接收到的原始数据（通常是 JSON 字符串）
   void _handleData(dynamic data) {
-    if (data == 'pong' ||
-        data is List<int> &&
-            data.length == 4 &&
-            data[0] == 112 &&
-            data[1] == 111 &&
-            data[2] == 110 &&
-            data[3] == 103) {
-      return;
-    }
     try {
+      final pong = _nativeIngress
+          ? NativeP2pIngress.isPong(data)
+          : data == 'pong' || data is List<int> &&
+                data.length == 4 &&
+                data[0] == 112 && data[1] == 111 && data[2] == 110 && data[3] == 103;
+      if (pong) return;
       final json = data is List<int>
           ? decodeApiJsonBytes(data)
           : decodeApiJson(data as String);
@@ -280,12 +363,29 @@ class P2PQuakeService extends BaseSourceService {
   /// 参数：
   /// - [json]: 解析后的 JSON 消息对象
   void _dispatchMessage(Map<String, dynamic> json) {
+    if (_nativeIngress) {
+      final route = NativeP2pIngress.route551(
+        json['code']?.toString(),
+        json['issue'] != null,
+        json['earthquake'] != null,
+      );
+      if (route == 1) _handleJmaEqInfo(json);
+      if (route != 0) return;
+      // 552 is intentionally unchanged until P2P-specific retained material
+      // exists; the host does not fall back to deciding a 551 route.
+      if (int.tryParse(json['code']?.toString() ?? '') == 552) {
+        _handleJmaTsunami(json);
+      }
+      return;
+    }
     final int code = json['code'] is int
         ? json['code']
         : int.tryParse(json['code']?.toString() ?? '') ?? 0;
 
     switch (code) {
       case 551:
+        if (!_checkWeb551()) return;
+        if (_webIngress && WebP2p551Live.route(json['issue'] != null, json['earthquake'] != null) != 1) return;
         _handleJmaEqInfo(json);
         return;
       case 552:
@@ -309,11 +409,9 @@ class P2PQuakeService extends BaseSourceService {
   /// - [json]: 完整的地震情报 JSON 数据
   void _handleJmaEqInfo(Map<String, dynamic> json) {
     try {
-      final issue = json['issue'];
-      if (issue == null) return;
-
-      final eq = json['earthquake'];
-      if (eq == null) return;
+      if (!_nativeIngress && !_webIngress && (json['issue'] == null || json['earthquake'] == null)) {
+        return;
+      }
 
       final payload = snapshotSourcePayload(json);
       _emitP2pUnified(_mergeJmaEqInfo(json), payload);
@@ -336,7 +434,12 @@ class P2PQuakeService extends BaseSourceService {
   /// - [json]: 完整的海啸情报 JSON 数据
   void _handleJmaTsunami(Map<String, dynamic> json) {
     final serial = _connectionSerial;
-    unawaited(TsunamiMessage.parseJmaSourceAsync('p2p', json).then((message) {
+    final decoded = WebP2p552Live.enabled
+        ? Future<TsunamiMessage>.sync(
+            () => TsunamiMessage.fromMap(WebP2p552Live.project(json)),
+          )
+        : TsunamiMessage.parseJmaSourceAsync('p2p', json);
+    unawaited(decoded.then((message) {
       if (!_isManualClose && serial == _connectionSerial) emitTsunami(message);
     }).catchError((Object error) {
       debugPrint('P2PQuake 552 海啸情报解析异常: $error');
@@ -363,14 +466,19 @@ class P2PQuakeService extends BaseSourceService {
   ///
   /// ## 重连策略
   /// - 基础延迟: 3秒
-  /// - 递增步长: 每次失败增加5秒
-  /// - 最大延迟: 30秒
+  /// - 递增步长: 每次失败增加 1 秒
+  /// - 最大延迟: 10 秒
   void _scheduleReconnect() {
-    if (_isManualClose) return;
-    if (_reconnectTimer?.isActive ?? false) return;
-
-    _retryCount++;
-    final delay = (_retryCount + 2).clamp(3, 10);
+    final timerActive = _reconnectTimer?.isActive ?? false;
+    final (nextCount, delay) = _nativeRetry
+        ? NativeP2pRetry.transition(
+            0, _retryCount, manualClose: _isManualClose, timerActive: timerActive,
+          )
+        : (_isManualClose || timerActive)
+            ? (_retryCount, 0)
+            : (_retryCount + 1, (_retryCount + 3).clamp(3, 10));
+    _retryCount = nextCount;
+    if (delay == 0) return;
     final serial = _connectionSerial;
 
     _reconnectTimer = Timer(Duration(seconds: delay), () {
@@ -430,7 +538,46 @@ class P2PQuakeService extends BaseSourceService {
     Map<String, dynamic> json,
     Map<String, dynamic> payload,
   ) {
-    final result = QuakeEventAdapter.convert('jmaEqlist', json, 2);
+    final points = (_nativePoints || _nativeMaximum || _webPoints || _webMaximum)
+        ? json['points'] as List? : null;
+    final comments = json['comments'];
+    final earthquake = json['earthquake'];
+    final issue = json['issue'];
+    final useNativeMaximum = _webMaximum || _nativeMaximum;
+    final useNativeQuake = _webQuakeFields || _nativeQuakeFields;
+    final useNativeClock = _webClock || _nativeClock;
+    final useNativeTitle = _webTitle || _nativeTitle;
+    final result = QuakeEventAdapter.convert(
+      'jmaEqlist', json, 2,
+      p2pWarnArea: _webPoints
+          ? WebP2p551Live.points(points)
+          : _nativePoints ? NativeP2pPoints.warnArea(points) : null,
+      p2pMaximum: !useNativeMaximum ? null : (_webMaximum
+          ? WebP2p551Live.maximum : NativeP2pReportMaximum.project)(
+        (earthquake as Map?)?['maxScale'],
+        (issue as Map?)?['type'] as String?,
+        points,
+      ),
+      p2pQuakeFields: !useNativeQuake ? null : (_webQuakeFields
+          ? WebP2p551Live.quake : NativeP2pQuakeFields.project)(
+        (earthquake as Map?)?['hypocenter'],
+        (issue as Map?)?['type'] as String?,
+      ),
+      p2pClock: !useNativeClock ? null : (_webClock
+          ? WebP2p551Live.clock : NativeP2pEventClock.project)(
+        earthquakeClock: (earthquake as Map?)?['time'] as String?,
+        issueClock: (issue as Map?)?['time'] as String?,
+        issueId: (issue as Map?)?['eventId'],
+        outerId: json['_id'],
+      ),
+      p2pTitle: !useNativeTitle ? null : (_webTitle
+          ? WebP2p551Live.title : NativeP2pBulletinTitle.project)(
+        (issue as Map?)?['type'] as String?,
+        comments is Map ? comments['freeFormComment'] : null,
+        comments is Map ? comments['forecast'] : null,
+        (earthquake as Map?)?['freeFormComment'],
+      ),
+    );
     if (result != null) emitUnified(result.copyWith(sourcePayload: payload));
   }
 
@@ -438,14 +585,26 @@ class P2PQuakeService extends BaseSourceService {
     final earthquake = json['earthquake'];
     if (earthquake is! Map<String, dynamic>) return json;
 
-    final key = earthquake['time']?.toString().trim();
-    if (key == null || key.isEmpty) return json;
-
+    final timeText = earthquake['time']?.toString();
+    final String? key;
+    if (_webMerge || _nativeJmaMerge) {
+      final units = (_webMerge ? WebP2p551Live.merge : NativeP2pJmaMerge.project)({'op': 'key', 'time': timeText?.codeUnits});
+      key = units == null ? null : String.fromCharCodes((units as List).cast<int>());
+    } else {
+      final trimmed = timeText?.trim();
+      key = trimmed == null || trimmed.isEmpty ? null : trimmed;
+    }
+    if (key == null) return json;
     final previous = _jmaEqInfoStateByTime[key];
+    final plan = (_webMerge || _nativeJmaMerge) ? _nativeMergePlan(json, earthquake, previous) : null;
     if (previous == null) {
       final stored = _deepCopyMap(json);
       _jmaEqInfoStateByTime[key] = stored;
-      _trimJmaEqInfoState();
+      if (plan == null) {
+        _trimJmaEqInfoState();
+      } else if (plan['evictIndex'] case final int index) {
+        _jmaEqInfoStateByTime.remove(_jmaEqInfoStateByTime.keys.elementAt(index));
+      }
       return stored;
     }
 
@@ -466,35 +625,64 @@ class P2PQuakeService extends BaseSourceService {
       final currentHypocenter = currentEq['hypocenter'];
       final previousHypocenter = previousEq['hypocenter'];
       if (currentHypocenter is Map<String, dynamic>) {
-        if (_hasValidHypocenter(currentHypocenter)) {
-          mergedEq['hypocenter'] = currentHypocenter;
-        } else if (previousHypocenter is Map<String, dynamic>) {
-          mergedEq['hypocenter'] = previousHypocenter;
-        }
+        final keepPrevious = plan == null
+            ? !_hasValidHypocenter(currentHypocenter) &&
+                previousHypocenter is Map<String, dynamic>
+            : plan['previousHypocenter'] == true;
+        if (keepPrevious) mergedEq['hypocenter'] = previousHypocenter;
       }
 
-      if (!_hasValidMaxScale(currentEq['maxScale']) &&
-          _hasValidMaxScale(previousEq['maxScale'])) {
-        mergedEq['maxScale'] = previousEq['maxScale'];
-      }
-      if (issueType == 'Destination' &&
-          _hasValidMaxScale(previousEq['maxScale'])) {
-        mergedEq['maxScale'] = previousEq['maxScale'];
-      }
+      final keepPreviousScale = plan == null
+          ? (!_hasValidMaxScale(currentEq['maxScale']) || issueType == 'Destination') &&
+              _hasValidMaxScale(previousEq['maxScale'])
+          : plan['previousScale'] == true;
+      if (keepPreviousScale) mergedEq['maxScale'] = previousEq['maxScale'];
 
       merged['earthquake'] = mergedEq;
     }
 
     final currentPoints = current['points'];
     final previousPoints = previous['points'];
-    if (previousPoints is List &&
-        (issueType == 'Destination' ||
-            (currentPoints is List && currentPoints.isEmpty))) {
+    final keepPreviousPoints = plan == null
+        ? previousPoints is List &&
+            (issueType == 'Destination' || (currentPoints is List && currentPoints.isEmpty))
+        : plan['previousPoints'] == true;
+    if (keepPreviousPoints) {
       merged['points'] = previousPoints;
     }
 
     _jmaEqInfoStateByTime[key] = merged;
     return merged;
+  }
+
+  Map<dynamic, dynamic> _nativeMergePlan(
+    Map<String, dynamic> current,
+    Map<String, dynamic> earthquake,
+    Map<String, dynamic>? previous,
+  ) {
+    List<int>? text(Object? v) => v?.toString().codeUnits;
+    final issue = current['issue'];
+    final issueType = issue is Map<String, dynamic> ? issue['type'] : null;
+    final oldEq = previous?['earthquake'];
+    final old = oldEq is Map<String, dynamic> ? oldEq : null;
+    final hypo = earthquake['hypocenter'];
+    final points = current['points'];
+    return (_webMerge ? WebP2p551Live.merge : NativeP2pJmaMerge.project)({
+      'op': 'plan',
+      'hasPrevious': previous != null,
+      'count': _jmaEqInfoStateByTime.length,
+      'issueType': text(issueType),
+      'previousScale': text(old?['maxScale']),
+      'currentScale': text(earthquake['maxScale']),
+      'previousHypocenterIsMap': old?['hypocenter'] is Map<String, dynamic>,
+      'currentHypocenter': hypo is Map<String, dynamic> ? {
+        'name': text(hypo['name']),
+        'latitude': text(hypo['latitude']),
+        'longitude': text(hypo['longitude']),
+      } : null,
+      'previousPointsIsList': previous?['points'] is List,
+      'currentPointsIsEmptyList': points is List && points.isEmpty,
+    }) as Map;
   }
 
   Map<String, dynamic> _deepCopyMap(Map<String, dynamic> value) {

@@ -280,6 +280,8 @@ class TsunamiMessage {
 
   DateTime? get displayUntilUtc => _times.displayUntil;
 
+  DateTime? get explicitExpiryInstantUtc => _parseSourceTimeUtc(expires, timeZone);
+
   bool isDisplayableAt(DateTime now) {
     final deadline = displayUntilUtc;
     if (deadline != null && !deadline.isAfter(now.toUtc())) return false;

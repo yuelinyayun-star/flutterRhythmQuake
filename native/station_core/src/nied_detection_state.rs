@@ -18,6 +18,9 @@ static SESSIONS: AtomicU64 = AtomicU64::new(0);
 static WORKERS: AtomicU64 = AtomicU64::new(0);
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 const ROW: usize = 8;
+#[cfg(all(windows, debug_assertions))]
+#[path = "nied_gif_detection_lab.rs"]
+pub(crate) mod gif_lab;
 #[repr(C)]
 struct DartObject {
     kind: i32,

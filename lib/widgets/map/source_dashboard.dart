@@ -125,7 +125,7 @@ class _SourceDashboardState extends State<SourceDashboard> {
     super.dispose();
   }
 
-  double _scale(BuildContext c) => widget.mobile ? 1 : UiScale.compact(c);
+  double _scale(BuildContext c) => widget.mobile ? 1 : UiScale.main(c);
 
   double _s(double v, BuildContext c) => v * _scale(c);
 

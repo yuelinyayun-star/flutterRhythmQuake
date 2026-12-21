@@ -342,3 +342,7 @@ impl BucketPolicy {
         json!({"indices":result,"notifications":notifications+1})
     }
 }
+
+#[cfg(target_arch = "wasm32")]
+#[path = "web_catalogue_projection.rs"]
+mod web_catalogue_projection;

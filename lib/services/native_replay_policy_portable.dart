@@ -3,6 +3,7 @@ import 'quake_event_adapter.dart';
 
 /// Only for platforms without the Windows native backend (including web).
 abstract final class NativeReplayPolicy {
+  static bool get windowsHost => false;
   static bool get supported => false;
   static int get calls => 0;
   static int get outputs => 0;

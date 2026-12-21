@@ -7,6 +7,7 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:maplibre/maplibre.dart' as ml;
 
+import '../../models/native_wave_frame.dart';
 import '../../models/quake_message.dart';
 import '../../models/sasmex_map_geometry.dart';
 import '../../core/calculator.dart';
@@ -40,6 +41,10 @@ class QuakeWaveLayer extends StatefulWidget {
   final bool showCrosshair;
   final bool showEpicenterLabel;
 
+  /// Supplied only by the native event subscription. The renderer never
+  /// asks for time or re-evaluates a travel table when this is present.
+  final NativeWaveFrame? nativeFrame;
+
   /// Optional historical display clock; leaves the source event unchanged.
   final DateTime Function()? displayClock;
 
@@ -50,6 +55,7 @@ class QuakeWaveLayer extends StatefulWidget {
     this.userPosition,
     this.colorMode = SWaveColorMode.alert,
     this.frameRate = 4,
+    this.nativeFrame,
     this.blinkOn = true,
     this.blinkListenable,
     this.pWaveColor,
@@ -103,11 +109,15 @@ class _QuakeWaveLayerState extends State<QuakeWaveLayer> {
   @override
   void didUpdateWidget(covariant QuakeWaveLayer oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.showWaves != widget.showWaves ||
+    final clockChanged =
+        (oldWidget.nativeFrame == null) != (widget.nativeFrame == null);
+    if (clockChanged ||
+        oldWidget.showWaves != widget.showWaves ||
         oldWidget.frameRate != widget.frameRate) {
       _syncClock();
     }
-    if (oldWidget.event != widget.event ||
+    if (clockChanged ||
+        oldWidget.event != widget.event ||
         oldWidget.showWaves != widget.showWaves) {
       _ensureTravelTimes();
     }
@@ -117,7 +127,8 @@ class _QuakeWaveLayerState extends State<QuakeWaveLayer> {
         oldWidget.colorMode != widget.colorMode ||
         oldWidget.pWaveColor != widget.pWaveColor ||
         oldWidget.sWaveColor != widget.sWaveColor ||
-        oldWidget.displayClock != widget.displayClock) {
+        oldWidget.displayClock != widget.displayClock ||
+        oldWidget.nativeFrame != widget.nativeFrame) {
       _syncGpuWaves();
     }
   }
@@ -140,7 +151,9 @@ class _QuakeWaveLayerState extends State<QuakeWaveLayer> {
   void _ensureTravelTimes() {
     final travelTimes = TravelTimeService();
     travelTimes.loadedListenable.removeListener(_onTravelTimesLoaded);
-    if (!widget.showWaves || widget.event.source == QuakeSourceType.sasmex) {
+    if (widget.nativeFrame != null ||
+        !widget.showWaves ||
+        widget.event.source == QuakeSourceType.sasmex) {
       return;
     }
     if (travelTimes.isLoaded) return;
@@ -165,7 +178,7 @@ class _QuakeWaveLayerState extends State<QuakeWaveLayer> {
   void _syncClock() {
     _gpuWaveClock?.removeListener(_onGpuWaveTick);
     _gpuWaveClock = null;
-    if (widget.showWaves) {
+    if (widget.showWaves && widget.nativeFrame == null) {
       _clockLease ??= EventAnimationClock.instance.acquire();
       final listenable = EventAnimationClock.instance.listenableForFrameRate(
         widget.frameRate,
@@ -231,16 +244,22 @@ class _QuakeWaveLayerState extends State<QuakeWaveLayer> {
       return;
     }
     final event = widget.event;
-    final normalizedOrigin = QuakeTime.normalizedOriginLocal(event);
-    final currentTime = widget.displayClock?.call() ?? NtpService().now;
-    final elapsed = QuakeCalculator.getElapsedSeconds(
-      normalizedOrigin,
-      currentTime,
-    );
-
-    final radii = elapsed >= 0
-        ? _computeWaveRadiiKm(event, elapsed, _tableLoadFailed)
-        : (pRadiusKm: 0.0, sRadiusKm: 0.0);
+    final native = widget.nativeFrame;
+    final bool started;
+    final ({double pRadiusKm, double sRadiusKm}) radii;
+    if (native != null) {
+      started = native.started;
+      radii = (pRadiusKm: native.pRadiusKm, sRadiusKm: native.sRadiusKm);
+    } else {
+      final elapsed = QuakeCalculator.getElapsedSeconds(
+        QuakeTime.normalizedOriginLocal(event),
+        widget.displayClock?.call() ?? NtpService().now,
+      );
+      started = elapsed >= 0;
+      radii = started
+          ? _computeWaveRadiiKm(event, elapsed, _tableLoadFailed)
+          : (pRadiusKm: 0.0, sRadiusKm: 0.0);
+    }
     double renderableRadius(double km) =>
         km > 0 && km <= WavePainter._maxRadius2 ? km : 0;
     final frame = (
@@ -251,7 +270,7 @@ class _QuakeWaveLayerState extends State<QuakeWaveLayer> {
       maxRadius: _calcMaxWaveRadiusForEvent(event),
       pColor: widget.pWaveColor ?? Colors.white,
       sColor: widget.sWaveColor ?? _sWaveColorForEvent(event, widget.colorMode),
-      user: elapsed >= 0 ? widget.userPosition : null,
+      user: started ? widget.userPosition : null,
     );
     if (frame == _uploadedWaveFrame) return;
 
@@ -411,20 +430,13 @@ class _QuakeWaveLayerState extends State<QuakeWaveLayer> {
   ) {
     final tts = TravelTimeService();
     if (event.source == QuakeSourceType.sasmex) {
-      if (event.isCanceled ||
-          SasmexMapAnimation.cameraRadiusKm(elapsed, severe: event.isWarn) <=
-              0) {
-        return (pRadiusKm: 0, sRadiusKm: 0);
-      }
-      final animation = SasmexMapAnimation(
-        LatLng(event.latitude, event.longitude),
-        elapsed,
-        event.isWarn,
-      );
-      return (
-        pRadiusKm: animation.pRadiusMeters / 1000.0,
-        sRadiusKm: animation.sRadiusMeters / 1000.0,
-      );
+      return SasmexMapAnimation.waveRadiiAt(
+            LatLng(event.latitude, event.longitude),
+            elapsed,
+            severe: event.isWarn,
+            cancelled: event.isCanceled,
+          ) ??
+          (pRadiusKm: 0, sRadiusKm: 0);
     }
     if (tts.isLoaded) {
       var pInfo = tts.calcWaveDistance('jma2001', true, event.depth, elapsed);
@@ -649,7 +661,7 @@ class _QuakeWaveLayerState extends State<QuakeWaveLayer> {
     return Builder(
       builder: (innerContext) {
         final camera = MapCamera.of(innerContext);
-        final waveRepaint = includeWaves
+        final waveRepaint = includeWaves && widget.nativeFrame == null
             ? EventAnimationClock.instance.listenableForFrameRate(
                 widget.frameRate,
               )
@@ -669,6 +681,7 @@ class _QuakeWaveLayerState extends State<QuakeWaveLayer> {
               showCrosshair: includeMarker && widget.showCrosshair,
               showEpicenterLabel: includeMarker && widget.showEpicenterLabel,
               displayClock: widget.displayClock,
+              nativeFrame: widget.nativeFrame,
               allowEstimate: _tableLoadFailed,
               repaint: waveRepaint,
             ),
@@ -739,6 +752,7 @@ class WavePainter extends CustomPainter {
   final DateTime Function()? displayClock;
 
   final bool allowEstimate;
+  final NativeWaveFrame? nativeFrame;
 
   static const double _maxRadius1 = 2000;
   static const double _maxRadius2 = 10000;
@@ -757,6 +771,7 @@ class WavePainter extends CustomPainter {
     this.showEpicenterLabel = true,
     this.displayClock,
     this.allowEstimate = true,
+    this.nativeFrame,
     Listenable? repaint,
   }) : super(
          repaint: blinkListenable == null
@@ -790,12 +805,13 @@ class WavePainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final normalizedOrigin = QuakeTime.normalizedOriginLocal(event);
-    final currentTime = displayClock?.call() ?? NtpService().now;
-    final double elapsed = QuakeCalculator.getElapsedSeconds(
-      normalizedOrigin,
-      currentTime,
-    );
+    final native = nativeFrame;
+    final elapsed = showWaves && native == null
+        ? QuakeCalculator.getElapsedSeconds(
+            QuakeTime.normalizedOriginLocal(event),
+            displayClock?.call() ?? NtpService().now,
+          )
+        : null;
 
     final isValidHypo = QuakeCalculator.isUsableMapCoordinate(
       event.latitude,
@@ -816,45 +832,40 @@ class WavePainter extends CustomPainter {
       return;
     }
 
-    if (!showWaves || elapsed < 0) {
+    if (!showWaves || !(native?.started ?? (elapsed! >= 0))) {
       _drawEpicenter(canvas, centerPos);
       return;
     }
 
-    final tts = TravelTimeService();
     final maxWaveRadius = _calcMaxWaveRadius();
 
     double pRadiusKm = 0;
     double sRadiusKm = 0;
 
-    if (event.source == QuakeSourceType.sasmex) {
-      if (event.isCanceled ||
-          SasmexMapAnimation.cameraRadiusKm(elapsed, severe: event.isWarn) <=
-              0) {
+    if (native != null) {
+      pRadiusKm = native.pRadiusKm;
+      sRadiusKm = native.sRadiusKm;
+    } else if (event.source == QuakeSourceType.sasmex) {
+      final radii = SasmexMapAnimation.waveRadiiAt(
+        centerLatLng,
+        elapsed!,
+        severe: event.isWarn,
+        cancelled: event.isCanceled,
+      );
+      if (radii == null) {
         _drawEpicenter(canvas, centerPos);
         return;
       }
-      final animation = SasmexMapAnimation(centerLatLng, elapsed, event.isWarn);
-      pRadiusKm = animation.pRadiusMeters / 1000;
-      sRadiusKm = animation.sRadiusMeters / 1000;
-    } else if (tts.isLoaded) {
-      var pInfo = tts.calcWaveDistance('jma2001', true, event.depth, elapsed);
-      if (pInfo.radius > _maxRadius1) {
-        pInfo = tts.calcWaveDistance('jb', true, event.depth, elapsed);
-      }
-      pRadiusKm = pInfo.radius;
-
-      var sInfo = tts.calcWaveDistance('jma2001', false, event.depth, elapsed);
-      if (sInfo.radius > _maxRadius1) {
-        sInfo = tts.calcWaveDistance('jb', false, event.depth, elapsed);
-      }
-      sRadiusKm = sInfo.radius;
-    } else if (allowEstimate) {
-      final depthFactor = event.depth > 0
-          ? (1.0 - (event.depth / 700) * 0.15).clamp(0.85, 1.0)
-          : 1.0;
-      pRadiusKm = elapsed * QuakeCalculator.pWaveSpeed * depthFactor;
-      sRadiusKm = elapsed * QuakeCalculator.sWaveSpeed * depthFactor;
+      pRadiusKm = radii.pRadiusKm;
+      sRadiusKm = radii.sRadiusKm;
+    } else {
+      final radii = _QuakeWaveLayerState._computeWaveRadiiKm(
+        event,
+        elapsed!,
+        allowEstimate,
+      );
+      pRadiusKm = radii.pRadiusKm;
+      sRadiusKm = radii.sRadiusKm;
     }
 
     final double pRadiusPx = _getPixelRadius(pRadiusKm, centerLatLng.latitude);
@@ -998,7 +1009,7 @@ class WavePainter extends CustomPainter {
   void _drawUserLocationIndicator(
     Canvas canvas,
     LatLng epicenter,
-    double elapsed,
+    double? elapsed,
     Size size,
   ) {
     final rawUserLatLng = userPosition!;
@@ -1012,6 +1023,19 @@ class WavePainter extends CustomPainter {
       return;
     }
 
+    final progress = nativeFrame != null
+        ? nativeFrame!.progress
+        : _legacyProgress(epicenter, rawUserLatLng, elapsed!);
+    if (progress == null) return;
+    final (pProgress, sProgress) = progress;
+    _drawReceiverProgress(canvas, epicenter, userPos, pProgress, sProgress);
+  }
+
+  (double, double)? _legacyProgress(
+    LatLng epicenter,
+    LatLng rawUserLatLng,
+    double elapsed,
+  ) {
     final distanceKm = QuakeCalculator.haversineDistance(
       epicenter.latitude,
       epicenter.longitude,
@@ -1019,7 +1043,7 @@ class WavePainter extends CustomPainter {
       rawUserLatLng.longitude,
     );
 
-    if (distanceKm <= 0) return;
+    if (distanceKm <= 0) return null;
 
     final tts = TravelTimeService();
     double pArrivalTime;
@@ -1057,6 +1081,16 @@ class WavePainter extends CustomPainter {
         ? 1.0
         : (elapsed / sArrivalTime).clamp(0.0, 1.0);
 
+    return (pProgress, sProgress);
+  }
+
+  void _drawReceiverProgress(
+    Canvas canvas,
+    LatLng epicenter,
+    Offset userPos,
+    double pProgress,
+    double sProgress,
+  ) {
     final sColor = _getSWaveColor();
 
     final outerGlow = Paint()
@@ -1238,6 +1272,7 @@ class WavePainter extends CustomPainter {
     return oldDelegate.event != event ||
         oldDelegate.camera != camera ||
         oldDelegate.displayClock != displayClock ||
+        oldDelegate.nativeFrame != nativeFrame ||
         oldDelegate.userPosition != userPosition ||
         oldDelegate.colorMode != colorMode ||
         oldDelegate.blinkOn != blinkOn ||

@@ -35,9 +35,14 @@
 /// ```
 library;
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
+import '../native_background_api_policy.dart';
 import 'dart:async';
 import 'base_source.dart';
 import 'api_json_decoder.dart';
+import 'source_admission_portable.dart'
+    if (dart.library.js_interop) 'source_admission_web.dart'
+    if (dart.library.io) 'source_admission_io.dart';
 import '../event_bus.dart';
 import '../../models/quake_message.dart';
 import '../../models/source_status.dart';
@@ -114,13 +119,8 @@ class SourceManager {
   /// 存储所有已注册的数据源服务实例。
   final List<BaseSourceService> _sources = [];
 
-  /// 已处理消息的去重ID缓存
-  ///
-  /// 键: 去重ID（时间+坐标组合）
-  /// 值: 处理时间
-  ///
-  /// 用于防止同一地震事件被重复处理。
-  final Map<String, DateTime> _processedIds = {};
+  // Reconnects keep the same admission history until reset().
+  SourceAdmission? _admission;
 
   /// 状态更新流控制器
   ///
@@ -148,6 +148,11 @@ class SourceManager {
 
   final List<StreamSubscription<QuakeMessage>> _sourceSubscriptions = [];
   bool _started = false;
+  bool _nativeSourceStart = false;
+  NativeBackgroundStartClock? _nativeStartClock;
+  final _nativeStartTokens = <BaseSourceService, int>{};
+  final _nativeStartSources = <int, BaseSourceService>{};
+  int _nativeStartNextToken = 0;
   bool get isStarted => _started;
   int _startGeneration = 0;
   final Map<BaseSourceService, Timer> _startTimers = {};
@@ -192,7 +197,7 @@ class SourceManager {
       if (_started && source != null) _startSource(source, _startGeneration);
     } else {
       _disabledSourceNames.add(sourceName);
-      _startTimers.remove(source)?.cancel();
+      _cancelStart(source);
       _startedSources.remove(source);
       source?.disconnect();
     }
@@ -213,33 +218,102 @@ class SourceManager {
   /// 2. 订阅数据源的 onEvent 流接收消息
   /// 3. 消息经过去重后发布到事件总线
   /// 4. 采用 80ms 错峰握手，避免 6 个 WSS/TLS 连接同时发起造成 CPU 瞬时飙升
-  void startAll({Duration stagger = const Duration(milliseconds: 80)}) {
+  void startAll({
+    Duration stagger = const Duration(milliseconds: 80),
+    @visibleForTesting bool? useNativeStart,
+  }) {
     if (_started) return;
     _started = true;
+    _nativeSourceStart = useNativeStart ?? nativeBackgroundReloadSupported;
     final generation = ++_startGeneration;
     var delayIndex = 0;
     for (var source in _sources) {
       _sourceSubscriptions.add(source.onEvent.listen(_handleIncomingEvent));
-      if (source.autoStart && isSourceEnabled(source.name)) {
-        if (delayIndex == 0 || stagger == Duration.zero) {
+      final automatic = source.autoStart;
+      final enabled = automatic && isSourceEnabled(source.name);
+      final action = _nativeSourceStart
+          ? nativeBackgroundStartStep(
+              (automatic ? 1 : 0) | (enabled ? 2 : 0),
+              delayIndex,
+              stagger == Duration.zero,
+            )
+          : !enabled
+              ? 0
+              : delayIndex == 0 || stagger == Duration.zero ? 1 : 2;
+      switch (action) {
+        case 0:
+          continue;
+        case 1:
           _startSource(source, generation);
-        } else {
-          final delayMs = delayIndex * stagger.inMilliseconds;
-          _startTimers[source] = Timer(Duration(milliseconds: delayMs), () {
-            _startTimers.remove(source);
-            _startSource(source, generation);
-          });
-        }
-        delayIndex++;
+        case 2:
+          final delayMs = _nativeSourceStart
+              ? nativeBackgroundStartDelay(delayIndex, stagger.inMilliseconds)
+              : delayIndex * stagger.inMilliseconds;
+          if (_nativeSourceStart) {
+            if (_started && generation == _startGeneration) {
+              _scheduleNativeSourceStart(source, generation, delayMs);
+            }
+          } else {
+            _startTimers[source] = Timer(Duration(milliseconds: delayMs), () {
+              _startTimers.remove(source);
+              _startSource(source, generation);
+            });
+          }
+        default:
+          throw StateError('Invalid native background source startup action');
       }
+      delayIndex++;
+    }
+  }
+
+  void _scheduleNativeSourceStart(
+    BaseSourceService source, int generation, int delayMs,
+  ) {
+    _cancelStart(source);
+    final clock = _nativeStartClock ??= NativeBackgroundStartClock((token) {
+      if (generation != _startGeneration) return;
+      final due = _nativeStartSources.remove(token);
+      if (due == null) return;
+      _nativeStartTokens.remove(due);
+      _startSource(due, generation);
+    });
+    final token = ++_nativeStartNextToken;
+    _nativeStartTokens[source] = token;
+    _nativeStartSources[token] = source;
+    try {
+      clock.schedule(token, delayMs);
+    } catch (_) {
+      _nativeStartTokens.remove(source);
+      _nativeStartSources.remove(token);
+      rethrow;
+    }
+  }
+
+  void _cancelStart(BaseSourceService? source) {
+    if (source == null) return;
+    _startTimers.remove(source)?.cancel();
+    final token = _nativeStartTokens.remove(source);
+    if (token != null) {
+      _nativeStartSources.remove(token);
+      _nativeStartClock?.cancel(token);
     }
   }
 
   void _startSource(BaseSourceService source, int generation) {
-    if (!_started || generation != _startGeneration ||
+    if (_nativeSourceStart) {
+      final facts = (_started ? 1 : 0) |
+          (generation == _startGeneration ? 2 : 0) |
+          (_sources.contains(source) ? 4 : 0) |
+          (isSourceEnabled(source.name) ? 8 : 0) |
+          (!_startedSources.contains(source) ? 16 : 0);
+      if (!nativeBackgroundStartAdmit(facts)) return;
+      _startedSources.add(source);
+    } else if (!_started || generation != _startGeneration ||
         !_sources.contains(source) || !isSourceEnabled(source.name) ||
-        !_startedSources.add(source)) return;
-    _startTimers.remove(source)?.cancel();
+        !_startedSources.add(source)) {
+      return;
+    }
+    _cancelStart(source);
     source.connect();
   }
 
@@ -247,6 +321,10 @@ class SourceManager {
     ++_startGeneration;
     for (final timer in _startTimers.values) { timer.cancel(); }
     _startTimers.clear();
+    _nativeStartTokens.clear();
+    _nativeStartSources.clear();
+    _nativeStartClock?.close();
+    _nativeStartClock = null;
     _startedSources.clear();
     if (!_started) return;
     _started = false;
@@ -265,7 +343,8 @@ class SourceManager {
     stopAll();
     _sources.clear();
     _disabledSourceNames.clear();
-    _processedIds.clear();
+    _admission?.close();
+    _admission = null;
   }
 
   /// 获取指定类型的数据源实例
@@ -299,46 +378,11 @@ class SourceManager {
       if (source is T) source,
   ];
 
-  /// 处理接收到的地震事件
-  ///
-  /// 对消息进行去重检查，通过后发布到事件总线。
-  ///
-  /// ## 去重策略
-  ///
-  /// 使用 "分钟级时间_纬度_经度" 作为去重键。
-  /// 同一分钟内、同一位置（精确到0.1度）的事件视为重复。
-  ///
-  /// ## 缓存清理
-  ///
-  /// 每次处理消息后，清理超过1小时的缓存记录，
-  /// 防止内存无限增长。
-  ///
-  /// 参数：
-  /// - [event]: 接收到的地震消息
+  /// 实时预警按信源、事件 ID、报次去重，两个出口共用一次判定。
   void _handleIncomingEvent(QuakeMessage event) {
-    if (!event.isHistory) {
-      final dedupeId = _dedupeKey(event);
-      if (dedupeId != null) {
-        if (_processedIds.containsKey(dedupeId)) {
-          return;
-        }
-        _processedIds[dedupeId] = DateTime.now();
-      }
-    }
-
+    final admission = _admission ??= openSourceAdmission();
+    if (!admission.accept(event)) return;
     QuakeEventBus().publish(event);
     _eventController.add(event);
-
-    _processedIds.removeWhere(
-      (key, time) => DateTime.now().difference(time).inHours > 1,
-    );
-  }
-
-  String? _dedupeKey(QuakeMessage event) {
-    if (event.isInfoEvent) return null;
-    final eventId = event.eventId.trim();
-    if (eventId.isEmpty) return null;
-    final reportNumber = event.reportNumber ?? -1;
-    return '${event.source.name}|$eventId|$reportNumber';
   }
 }

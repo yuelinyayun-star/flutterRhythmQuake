@@ -67,6 +67,23 @@
           }
           startup?.stage('正在初始化图形引擎…');
           const appRunner = await engineInitializer.initializeEngine(config);
+          startup?.stage('正在准备天气数据服务…');
+          let weatherInitTimeout;
+          try {
+            await Promise.race([
+              (async () => {
+                const mod = await import(new URL('rq_weather_defaults.mjs', document.baseURI));
+                await mod.initializeWeatherDefaults(document.baseURI);
+              })(),
+              new Promise((_, reject) => { weatherInitTimeout = setTimeout(() => reject(Error('Weather module load timed out')), 18000); }),
+            ]);
+          } catch (error) {
+            (window.__rqWeatherCapabilityErrors ??= Object.create(null)).bootstrap = String(error);
+            window.__rqWeatherPlaybackWasm ??= {ready: false, error: String(error)};
+            console.error('Rust Web weather capability initialization failed; app will continue', error);
+          } finally {
+            clearTimeout(weatherInitTimeout);
+          }
           startup?.stage('正在启动程序…');
           await appRunner.runApp();
         } catch (error) {

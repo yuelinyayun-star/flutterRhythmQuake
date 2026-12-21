@@ -12,6 +12,8 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'providers/quake_provider.dart';
+import 'services/web_typhoon_entry_candidate_stub.dart'
+    if (dart.library.js_interop) 'services/web_typhoon_entry_candidate_web.dart';
 import 'providers/map_state_provider.dart';
 import 'providers/notification_settings_provider.dart';
 import 'providers/background_settings_provider.dart';
@@ -19,6 +21,7 @@ import 'providers/page_background_provider.dart';
 import 'screens/main_screen.dart';
 import 'widgets/map/map_config.dart';
 import 'core/frame_rate_limiter.dart';
+import 'services/edition_source_start.dart';
 import 'services/native_map_coordinates.dart';
 import 'services/native_core_bootstrap.dart';
 import 'core/app_edition.dart';
@@ -126,24 +129,28 @@ void _startDeferredServices(
         SourceManager().startAll();
       }
 
-      if (!kIsWeb &&
-          AppEdition.hasGlobalQuake &&
-          !BackgroundService().isAndroidConnectionHostedByForegroundService &&
-          (prefs.getBool(GlobalQuakeService.enabledPreferenceKey) ?? false)) {
-        globalQuake.connect();
-      }
-      if (!kIsWeb &&
-          AppEdition.hasIcl &&
-          !BackgroundService().isAndroidConnectionHostedByForegroundService &&
-          (prefs.getBool(JianIclService.enabledPreferenceKey) ?? false)) {
-        jianIcl.connect();
-      }
-      if (!kIsWeb &&
-          AppEdition.hasIcl &&
-          !BackgroundService().isAndroidConnectionHostedByForegroundService &&
-          (prefs.getBool(ChinaEewIclService.enabledPreferenceKey) ?? false)) {
-        chinaEewIcl.connect();
-      }
+      dispatchForegroundEditionSources(
+        isWeb: kIsWeb,
+        hasGlobalQuake: AppEdition.hasGlobalQuake,
+        hasIcl: AppEdition.hasIcl,
+        isAndroidHosted: () =>
+            BackgroundService().isAndroidConnectionHostedByForegroundService,
+        readEnabled: (source) => prefs.getBool(switch (source) {
+          EditionSourceStart.globalQuake => GlobalQuakeService.enabledPreferenceKey,
+          EditionSourceStart.jianIcl => JianIclService.enabledPreferenceKey,
+          EditionSourceStart.chinaEewIcl => ChinaEewIclService.enabledPreferenceKey,
+        }),
+        connect: (source) {
+          switch (source) {
+            case EditionSourceStart.globalQuake:
+              globalQuake.connect();
+            case EditionSourceStart.jianIcl:
+              jianIcl.connect();
+            case EditionSourceStart.chinaEewIcl:
+              chinaEewIcl.connect();
+          }
+        },
+      );
 
       // NTP 网络对时与本地注入服务延迟 2 秒后台启动，彻底释放冷启动 CPU
       Timer(const Duration(seconds: 2), () {
@@ -379,7 +386,7 @@ void main() async {
   web_startup.setWebStartupStage('正在初始化界面设置…');
   await initDesktopWindow();
 
-  final notificationSettings = NotificationSettingsProvider();
+  final notificationSettings = NotificationSettingsProvider.forApplication();
   await notificationSettings.load(prefs);
 
   final backgroundSettings = BackgroundSettingsProvider();
@@ -399,7 +406,11 @@ void main() async {
   runApp(
     MultiProvider(
       providers: [
-        ChangeNotifierProvider(create: (_) => _createQuakeProvider(prefs)),
+        // Bind live broadcast streams before the post-frame source startup.
+        ChangeNotifierProvider(
+          lazy: false,
+          create: (_) => createEntryQuakeProvider(prefs),
+        ),
         ChangeNotifierProvider(
           create: (_) => _createMapStateProvider(tileKey, prefs),
         ),
@@ -416,24 +427,6 @@ void main() async {
       child: const RhythmQuakeApp(),
     ),
   );
-}
-
-QuakeProvider _createQuakeProvider(SharedPreferences prefs) {
-  final provider = QuakeProvider(
-    jmaVolcanoPushEnabled:
-        prefs.getBool(QuakeProvider.jmaVolcanoPushEnabledPreferenceKey) ?? true,
-  );
-  provider.setTyphoonLayerEnabled(
-    prefs.getBool('map_overlay_typhoonLayer') ?? false,
-  );
-  for (final source in QuakeProvider.infoMagFilterSources) {
-    final key = 'source_mag_filter_${source.name}';
-    if (prefs.containsKey(key)) {
-      final val = prefs.getDouble(key) ?? 0;
-      provider.setSourceInfoMagFilter(source, val);
-    }
-  }
-  return provider;
 }
 
 MapStateProvider _createMapStateProvider(

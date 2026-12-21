@@ -1,5 +1,7 @@
 //! NIED GIF sampling only. Immutable original RGBA in; position, shindo and
 //! current-pixel quality out. Transparent pixels are missing, never a low value.
+#[path = "snet_station_api.rs"]
+mod snet_station_api;
 use std::sync::atomic::{AtomicU64, Ordering};
 static CALLS: AtomicU64 = AtomicU64::new(0);
 const VALID: u64 = 1 << 32;
@@ -235,9 +237,258 @@ pub unsafe extern "C" fn rq_nied_gif_sample_rgba(
     })
     .unwrap_or(5)
 }
+/// The three existing clients of the raw sampling ABI do not agree on when
+/// a palette result can substitute for an absent color position.
+#[derive(Clone, Copy, Debug)]
+enum SelectionMode {
+    BackgroundShindo,
+    BackgroundPhysical,
+    DirectShindo,
+}
+
+impl SelectionMode {
+    fn read(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::BackgroundShindo),
+            1 => Some(Self::BackgroundPhysical),
+            2 => Some(Self::DirectShindo),
+            _ => None,
+        }
+    }
+}
+
+/// Exactly one selected observation per configured coordinate (16 bytes).
+/// This is the point selection at the frame boundary, not station history;
+/// an absent/bad GIF versus a missing pixel is still determined by the
+/// caller's successful frame decode and dimension checks.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NiedGifSelection {
+    /// Raw position (kind 1), fallback shindo (kind 2), or NaN (kind 0).
+    pub value: f64,
+    /// 0 missing, 1 color position, 2 palette shindo.
+    pub kind: u8,
+    /// Unchanged sampler code: 0 valid, 1 transparent, 2 undecodable, 3 outside.
+    pub pixel_quality: u8,
+    /// Reason when the consumer clears a pixel: 0 none, 1 transparent,
+    /// 2 undecodable, 3 outside. The physical consumer currently clears all
+    /// missing positions as undecodable, but still exposes raw pixel quality.
+    pub missing_reason: u8,
+    pub reserved: [u8; 5],
+}
+
+fn select_sample(position: f64, shindo: f64, quality: u8, mode: SelectionMode) -> NiedGifSelection {
+    let position_selected =
+        position.is_finite() && (matches!(mode, SelectionMode::DirectShindo) || position >= 0.0);
+    let (value, kind) = if position_selected {
+        // Do not call max/clamp here: both signed zeroes survive the legacy
+        // scan. Normalization/conversion of a position is a separate step.
+        (position, 1)
+    } else if shindo.is_finite()
+        && match mode {
+            SelectionMode::BackgroundShindo => position.is_nan() && quality == 0,
+            SelectionMode::BackgroundPhysical => false,
+            SelectionMode::DirectShindo => true,
+        }
+    {
+        (shindo, 2)
+    } else {
+        (f64::NAN, 0)
+    };
+    let missing_reason = if kind != 0 {
+        0
+    } else if matches!(mode, SelectionMode::BackgroundPhysical) {
+        2
+    } else {
+        match quality {
+            1 | 3 => quality,
+            _ => 2,
+        }
+    };
+    NiedGifSelection {
+        value,
+        kind,
+        pixel_quality: quality,
+        missing_reason,
+        reserved: [0; 5],
+    }
+}
+
+/// In-process entry for an owner that already holds the decoded station pixel.
+pub(crate) fn select_background_shindo_pixel(pixel: u64) -> NiedGifSelection {
+    select_pixel(pixel, SelectionMode::BackgroundShindo)
+}
+
+pub(crate) fn background_physical_position(pixel: u64) -> Option<f64> {
+    let selected = select_pixel(pixel, SelectionMode::BackgroundPhysical);
+    (selected.kind == 1).then_some(selected.value)
+}
+
+pub(crate) fn physical_value(position: f64, offset: f64) -> (f64, f64) {
+    let position = if position == 0.0 {
+        0.0 // Dart clamp normalizes negative zero at the lower bound.
+    } else {
+        position.clamp(0.0, 1.0)
+    };
+    (position, dart_pow(10.0, 5.0 * position - offset))
+}
+
+fn select_pixel(pixel: u64, mode: SelectionMode) -> NiedGifSelection {
+    let [position, shindo, quality] =
+        sample(pixel, matches!(mode, SelectionMode::BackgroundPhysical));
+    select_sample(position, shindo, quality as u8, mode)
+}
+
+/// Select an entire frame in Rust, without creating the intermediate raw
+/// triples or per-station fallback map. The legacy raw sampling ABI and the
+/// production caller are unchanged during shadow verification.
+/// Modes: 0 background shindo, 1 background physical, 2 direct shindo.
+///
+/// # Safety
+/// Nonempty input and output must be aligned, valid for N elements, and
+/// disjoint. Caller owns their storage, which is not retained.
+#[no_mangle]
+pub unsafe extern "C" fn rq_nied_gif_select_rgba_v1(
+    pixels: *const u64,
+    count: usize,
+    mode: u8,
+    output: *mut NiedGifSelection,
+) -> i32 {
+    let Some(mode) = SelectionMode::read(mode) else {
+        return 3;
+    };
+    if count > MAX {
+        return 3;
+    }
+    if count == 0 {
+        return 0;
+    }
+    if pixels.is_null() || output.is_null() {
+        return 1;
+    }
+    std::panic::catch_unwind(|| {
+        let input = unsafe { std::slice::from_raw_parts(pixels, count) };
+        // The caller may allocate an uninitialized output buffer.
+        for (index, pixel) in input.iter().enumerate() {
+            unsafe { output.add(index).write(select_pixel(*pixel, mode)) };
+        }
+        0
+    })
+    .unwrap_or(5)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use SelectionMode::{BackgroundPhysical, BackgroundShindo, DirectShindo};
+
+    #[test]
+    fn selection_keeps_consumer_precedence_and_signed_zero() {
+        let nan = f64::from_bits(0x7ff8_0000_0000_0042);
+        for mode in [BackgroundShindo, BackgroundPhysical, DirectShindo] {
+            for position in [-0.0f64, 0.0, 0.4, 1.1] {
+                let selected = select_sample(position, -3.0, 3, mode);
+                assert_eq!(selected.kind, 1);
+                assert_eq!(selected.value.to_bits(), position.to_bits());
+                assert_eq!(selected.missing_reason, 0);
+                assert_eq!(selected.pixel_quality, 3);
+            }
+        }
+        for shindo in [-3.0f64, -0.0, 0.0, 5.0] {
+            let selected = select_sample(nan, shindo, 0, BackgroundShindo);
+            assert_eq!(selected.kind, 2);
+            assert_eq!(selected.value.to_bits(), shindo.to_bits());
+            let physical = select_sample(nan, shindo, 0, BackgroundPhysical);
+            assert_eq!((physical.kind, physical.missing_reason), (0, 2));
+        }
+        for position in [f64::INFINITY, f64::NEG_INFINITY, -0.25] {
+            let background = select_sample(position, -3.0, 0, BackgroundShindo);
+            assert_eq!((background.kind, background.missing_reason), (0, 2));
+        }
+        assert_eq!(select_sample(-0.25, 9.0, 3, DirectShindo).value, -0.25);
+        let direct = select_sample(f64::INFINITY, -3.0, 3, DirectShindo);
+        assert_eq!(
+            (direct.kind, direct.value, direct.pixel_quality),
+            (2, -3.0, 3)
+        );
+        for quality in [1, 2, 3] {
+            let missing = select_sample(nan, -3.0, quality, BackgroundShindo);
+            assert_eq!((missing.kind, missing.missing_reason), (0, quality));
+            let physical = select_sample(nan, -3.0, quality, BackgroundPhysical);
+            assert_eq!(
+                (
+                    physical.kind,
+                    physical.pixel_quality,
+                    physical.missing_reason
+                ),
+                (0, quality, 2)
+            );
+        }
+        for bad_shindo in [nan, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(select_sample(nan, bad_shindo, 0, BackgroundShindo).kind, 0);
+            assert_eq!(select_sample(nan, bad_shindo, 0, DirectShindo).kind, 0);
+        }
+    }
+
+    #[test]
+    fn batch_selection_ffi_initializes_every_record_without_rewriting_input() {
+        use std::{mem::MaybeUninit, ptr};
+        assert_eq!(std::mem::size_of::<NiedGifSelection>(), 16);
+        let pixels = [
+            VALID,
+            VALID | 0xff000000,
+            0,
+            VALID | 0xff0000cd,
+            VALID | 0x800000ff,
+        ];
+        let original = pixels;
+        let mut output = [MaybeUninit::<NiedGifSelection>::uninit(); 5];
+        let result = output.as_mut_ptr().cast();
+        for mode in 0..=2 {
+            assert_eq!(
+                unsafe { rq_nied_gif_select_rgba_v1(pixels.as_ptr(), 5, mode, result) },
+                0
+            );
+            let records = output.map(|x| unsafe { x.assume_init() });
+            assert_eq!(
+                records.map(|r| r.kind),
+                if mode == 1 {
+                    [0, 0, 0, 1, 1]
+                } else {
+                    [0, 2, 0, 1, 1]
+                }
+            );
+            assert_eq!(records[0].pixel_quality, 1);
+            assert_eq!(records[0].missing_reason, if mode == 1 { 2 } else { 1 });
+            assert_eq!(records[2].pixel_quality, 3);
+            assert_eq!(records[2].missing_reason, if mode == 1 { 2 } else { 3 });
+            assert!(records
+                .iter()
+                .filter(|r| r.kind == 0)
+                .all(|r| r.value.is_nan()));
+            assert!(records.iter().all(|r| r.reserved == [0; 5]));
+        }
+        assert_eq!(pixels, original);
+        // Invalid caller input reports an error and cannot be mistaken for
+        // a prior image's data. Count zero is a successful no-op.
+        assert_eq!(
+            unsafe { rq_nied_gif_select_rgba_v1(ptr::null(), 1, 0, result) },
+            1
+        );
+        assert_eq!(
+            unsafe { rq_nied_gif_select_rgba_v1(ptr::null(), 0, 0, ptr::null_mut()) },
+            0
+        );
+        assert_eq!(
+            unsafe { rq_nied_gif_select_rgba_v1(ptr::null(), 0, 3, ptr::null_mut()) },
+            3
+        );
+        assert_eq!(
+            unsafe { rq_nied_gif_select_rgba_v1(ptr::null(), MAX + 1, 0, ptr::null_mut()) },
+            3
+        );
+    }
+
     #[test]
     fn original_dart_constant_power_results_are_preserved() {
         assert_eq!(position(0, 64, 245), Some(0.08179322851381832));

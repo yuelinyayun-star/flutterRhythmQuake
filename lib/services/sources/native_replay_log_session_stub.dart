@@ -3,13 +3,21 @@ import 'dart:typed_data';
 class NativeReplayLogSession {
   NativeReplayLogSession({void Function(Map<String, dynamic>)? onStatus});
   static bool get supported => false;
+  static bool get supportsDetectionSourceV1 => false;
+  static bool get supportsFrameSourceV1 => false;
+  static bool get supportsEpicenterSourceV1 => false;
+  static bool get supportsSourceTriggerV1 => false;
+  static bool get supportsCivilNamesV1 => false;
+  static int sourceTriggerPlan(bool automatic, bool recording) =>
+      throw UnsupportedError('NIED Rust source trigger policy');
   static int get activeWorkers => 0;
   Map<String, dynamic> get lastStatus => const {};
   Never _unavailable() =>
       throw UnsupportedError('Native replay archive unavailable');
   void start({
     required String sessionStart,
-    required String stamp,
+    String? stamp,
+    List<int>? civilStamp,
     required String outputDirectory,
     required bool writeToDisk,
   }) => _unavailable();
@@ -23,5 +31,6 @@ class NativeReplayLogSession {
   void barrier() => _unavailable();
   Map<String, dynamic> refreshStatus() => _unavailable();
   List<Map<String, dynamic>> readRecords() => _unavailable();
+  Map<String, int>? debugNiedArchiveTicket() => null;
   void dispose() {}
 }

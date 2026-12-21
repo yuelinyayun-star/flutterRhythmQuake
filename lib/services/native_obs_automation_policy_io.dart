@@ -1,6 +1,9 @@
 import 'dart:convert';
 import 'dart:ffi';
+import 'dart:io';
+
 import 'package:ffi/ffi.dart';
+
 import '../models/obs_automation_preset.dart';
 import 'native_obs_automation_policy_types.dart';
 import 'native_obs_automation_policy_portable.dart' as portable;
@@ -8,6 +11,15 @@ import 'sources/native_station_core_library_io.dart';
 export 'native_obs_automation_policy_types.dart';
 
 abstract final class NativeObsAutomationPolicy {
+  static Map<String, dynamic>? programRequest(Map<String, dynamic> request) =>
+      supported
+      ? Map<String, dynamic>.from((_request(request) ?? const {}) as Map)
+      : null;
+
+  static bool get windowsNetworkInput =>
+      Platform.isWindows &&
+      (Platform.environment["FLUTTER_TEST"] != "true" || supported);
+
   static bool get supported => StationCoreLibrary.supported;
   static final _api = _Bindings();
   static int get outputs => supported ? _api.outputs() : 0;
@@ -18,11 +30,9 @@ abstract final class NativeObsAutomationPolicy {
       return portable.NativeObsAutomationPolicy.missingShakeAlertRules(presets);
     }
     return (_request({
-              'op': 'missingShakeAlertRules',
-              'presets': presets.map((preset) => preset.toJson()).toList(),
-            })
-            as List)
-        .cast<int>();
+      'op': 'missingShakeAlertRules',
+      'presets': presets.map((preset) => preset.toJson()).toList(),
+    }) as List).cast<int>();
   }
 
   static List<ObsEnabledRules> select(List<ObsAutomationPreset> presets) {
@@ -54,13 +64,12 @@ abstract final class NativeObsAutomationPolicy {
       );
     }
     return (_request({
-              'op': 'sourceMatch',
-              'source': source,
-              'expected': expected,
-              'operator': operator,
-              'isJmaLpgm': isJmaLpgm,
-            })
-            as Map)['matches']
+          'op': 'sourceMatch',
+          'source': source,
+          'expected': expected,
+          'operator': operator,
+          'isJmaLpgm': isJmaLpgm,
+        }) as Map)['matches']
         as bool;
   }
 

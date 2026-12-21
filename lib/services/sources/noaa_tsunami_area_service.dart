@@ -1,6 +1,9 @@
 import 'api_json_decoder.dart';
+
 import 'dart:convert';
+
 import 'source_http_client.dart';
+import 'tsunami_official_http_policy.dart';
 import '../native_jma_tsunami.dart';
 
 import 'package:http/http.dart' as http;
@@ -16,21 +19,26 @@ class NoaaTsunamiAreaService {
       (await fetchDetail(rawUrl))?.areas ?? const [];
 
   /// Fetch all source fields, including forecast/observed station amplitudes.
-  Future<NoaaTsunamiDetail?> fetchDetail(String rawUrl) async {
+  Future<NoaaTsunamiDetail?> fetchDetail(String rawUrl) =>
+      fetchDetailWithTimeout(rawUrl, const Duration(seconds: 10));
+
+  Future<NoaaTsunamiDetail?> fetchDetailWithTimeout(
+    String rawUrl,
+    Duration timeout,
+  ) async {
     final parsed = Uri.tryParse(rawUrl);
-    if (parsed == null ||
-        !{'www.tsunami.gov', 'tsunami.gov'}.contains(parsed.host) ||
-        !parsed.path.startsWith('/events/') ||
-        !parsed.path.endsWith('.json')) {
-      return null;
-    }
+    if (parsed == null) return null;
+    final allowed = TsunamiOfficialHttpPolicy.selected
+        ? TsunamiOfficialHttpPolicy.allows('noaaDetail', parsed)
+        : {'www.tsunami.gov', 'tsunami.gov'}.contains(parsed.host) &&
+            parsed.path.startsWith('/events/') &&
+            parsed.path.endsWith('.json');
+    if (!allowed) return null;
     final url = parsed.replace(scheme: 'https', port: 443);
     final client = _client ?? createSourceHttpClient();
     try {
-      final response = await client
-          .get(url)
-          .timeout(const Duration(seconds: 10));
-      if (response.statusCode != 200) return null;
+      final response = await client.get(url).timeout(timeout);
+      if (!TsunamiOfficialHttpPolicy.statusAccepted(response.statusCode)) return null;
       if (NativeJmaTsunami.supported) {
         final result = await NativeJmaTsunami.prepareAsync({
           'op': 'noaaDetail',

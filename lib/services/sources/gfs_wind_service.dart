@@ -1,10 +1,22 @@
+import 'native_gfs_wind_owner_stub.dart'
+    if (dart.library.io) 'native_gfs_wind_owner_io.dart';
+import 'native_gfs_wind_stub.dart'
+    if (dart.library.io) 'native_gfs_wind_io.dart'
+    if (dart.library.js_interop) 'native_gfs_wind_web.dart'
+    as native;
 import 'source_http_client.dart';
 import 'api_json_decoder.dart';
+
 import 'dart:math' as math;
 
 import 'package:http/http.dart' as http;
 
 import 'jian_get_rate_limit.dart';
+
+import 'package:flutter/foundation.dart' show kIsWeb;
+
+import 'web_gfs_wind_owner_stub.dart'
+    if (dart.library.js_interop) 'web_gfs_wind_owner_web.dart';
 
 class GfsWindVector {
   const GfsWindVector(this.east, this.north);
@@ -96,9 +108,26 @@ class GfsWindService {
 
   final http.Client _client;
   final bool _ownsClient;
+  WebGfsWindOwner? _webOwner;
+  NativeGfsWindOwner? _nativeOwner;
+  Future<http.Response> _webHttp(bool jian, Uri uri) {
+    Future<http.Response> send() =>
+        _client.get(uri).timeout(const Duration(seconds: 20));
+    // A queued Jian request must not start the 20-second network timer before
+    // the same old process-wide limiter actually invokes send.
+    return jian && _ownsClient ? JianGetRateLimit.run(send) : send();
+  }
+
   _JianWindField? _jianCache;
   DateTime? _jianFetchedAt;
   Future<_JianWindField>? _jianPending;
+
+  static List<dynamic> _points(double s, double n, double w, double e) =>
+      native.run(1, [s, n, w, e]) as List<dynamic>;
+
+  static GfsWindVector? _vector(dynamic pair) => pair == null
+      ? null
+      : GfsWindVector((pair[0] as num).toDouble(), (pair[1] as num).toDouble());
 
   Future<GfsWindGrid> fetch({
     required double south,
@@ -106,6 +135,32 @@ class GfsWindService {
     required double west,
     required double east,
   }) async {
+    if (kIsWeb && native.selected) {
+      final owner = _webOwner ??= WebGfsWindOwner(_webHttp);
+      final grid = await owner.fetch(south, north, west, east);
+      return GfsWindGrid(
+        south: south,
+        north: north,
+        west: west,
+        east: east,
+        rows: 7,
+        columns: 9,
+        time: DateTime.fromMicrosecondsSinceEpoch(grid.time, isUtc: true),
+        vectors: [for (final pair in grid.vectors) _vector(pair)],
+      );
+    }
+    if (native.selected) {
+      // Never make network requests or fall back to Dart when the native
+      // owner symbols are absent. The map preserves its last valid field.
+      final owner = _nativeOwner ??= NativeGfsWindOwner(_webHttp);
+      final grid = await owner.fetch(south, north, west, east);
+      return GfsWindGrid(
+        south: south, north: north, west: west, east: east,
+        rows: 7, columns: 9,
+        time: DateTime.fromMicrosecondsSinceEpoch(grid.time, isUtc: true),
+        vectors: [for (final pair in grid.vectors) _vector(pair)],
+      );
+    }
     try {
       return await _fetchOpenMeteo(
         south: south,
@@ -128,16 +183,22 @@ class GfsWindService {
     const columns = 9;
     final latitudes = <String>[];
     final longitudes = <String>[];
-    for (var row = 0; row < rows; row++) {
-      final lat = south + (north - south) * row / (rows - 1);
-      for (var column = 0; column < columns; column++) {
-        final lon = west + (east - west) * column / (columns - 1);
-        latitudes.add(lat.toStringAsFixed(3));
-        longitudes.add(
-          (((lon + 180) % 360 + 360) % 360 - 180).toStringAsFixed(3),
-        );
+    if (native.selected) {
+      for (final p in _points(south, north, west, east)) {
+        latitudes.add((p[0] as num).toStringAsFixed(3));
+        longitudes.add((p[2] as num).toStringAsFixed(3));
       }
-    }
+    } else
+      for (var row = 0; row < rows; row++) {
+        final lat = south + (north - south) * row / (rows - 1);
+        for (var column = 0; column < columns; column++) {
+          final lon = west + (east - west) * column / (columns - 1);
+          latitudes.add(lat.toStringAsFixed(3));
+          longitudes.add(
+            (((lon + 180) % 360 + 360) % 360 - 180).toStringAsFixed(3),
+          );
+        }
+      }
     final uri = Uri.https('api.open-meteo.com', '/v1/gfs', {
       'latitude': latitudes.join(','),
       'longitude': longitudes.join(','),
@@ -153,6 +214,29 @@ class GfsWindService {
       throw StateError('GFS wind request failed: HTTP ${response.statusCode}');
     }
     final decoded = decodeApiJsonBytes(response.bodyBytes);
+    if (native.selected) {
+      final parsed = native.run(2, decoded) as List<dynamic>;
+      final time = native.run(5, [
+        for (final item in parsed)
+          DateTime.tryParse('${item[0]}Z')?.microsecondsSinceEpoch,
+      ]) as int?;
+      final vectors = [for (final item in parsed) _vector(item[1])];
+      if (time == null || vectors.every((v) => v == null)) {
+        throw const FormatException(
+          'GFS wind response has no usable observations',
+        );
+      }
+      return GfsWindGrid(
+        south: south,
+        north: north,
+        west: west,
+        east: east,
+        rows: rows,
+        columns: columns,
+        time: DateTime.fromMicrosecondsSinceEpoch(time, isUtc: true),
+        vectors: vectors,
+      );
+    }
     if (decoded is! List || decoded.length != rows * columns) {
       throw const FormatException(
         'GFS wind response has an unexpected grid size',
@@ -215,13 +299,21 @@ class GfsWindService {
     const rows = 7;
     const columns = 9;
     final vectors = <GfsWindVector?>[];
-    for (var row = 0; row < rows; row++) {
-      final latitude = south + (north - south) * row / (rows - 1);
-      for (var column = 0; column < columns; column++) {
-        final longitude = west + (east - west) * column / (columns - 1);
-        vectors.add(field.sample(latitude, longitude));
+    if (native.selected) {
+      vectors.addAll(
+        (native.run(4, [
+          field.nativeRaw,
+          _points(south, north, west, east),
+        ]) as List<dynamic>).map(_vector),
+      );
+    } else
+      for (var row = 0; row < rows; row++) {
+        final latitude = south + (north - south) * row / (rows - 1);
+        for (var column = 0; column < columns; column++) {
+          final longitude = west + (east - west) * column / (columns - 1);
+          vectors.add(field.sample(latitude, longitude));
+        }
       }
-    }
     if (vectors.every((vector) => vector == null)) {
       throw const FormatException('Jian wind grid has no usable vectors');
     }
@@ -245,8 +337,10 @@ class GfsWindService {
         : DateTime.now().difference(fetchedAt);
     if (cached != null &&
         cacheAge != null &&
-        !cacheAge.isNegative &&
-        cacheAge < const Duration(minutes: 30)) {
+        (native.selected
+            ? native.run(6, cacheAge.inMicroseconds) == true
+            : (!cacheAge.isNegative &&
+                  cacheAge < const Duration(minutes: 30)))) {
       return cached;
     }
     final pending = _jianPending;
@@ -273,10 +367,30 @@ class GfsWindService {
     if (response.statusCode != 200) {
       throw StateError('Jian wind request failed: HTTP ${response.statusCode}');
     }
-    return _JianWindField.parse(decodeApiJsonBytes(response.bodyBytes));
+    final decoded = decodeApiJsonBytes(response.bodyBytes);
+    if (native.selected) {
+      final rawTime = decoded is Map ? decoded['time'] : null;
+      final time = rawTime is String
+          ? DateTime.tryParse('${rawTime.replaceFirst(' ', 'T')}+08:00')
+          : null;
+      native.run(3, [decoded, time != null]);
+      if (time == null)
+        throw const FormatException('Invalid Jian wind grid metadata');
+      return _JianWindField(
+        time: time.toUtc(),
+        nx: 360,
+        ny: 181,
+        u: const [],
+        v: const [],
+        nativeRaw: decoded,
+      );
+    }
+    return _JianWindField.parse(decoded);
   }
 
   void close() {
+    _webOwner?.clearCache();
+    _nativeOwner?.clearCache();
     _jianCache = null;
     _jianFetchedAt = null;
     if (_ownsClient) _client.close();
@@ -290,6 +404,7 @@ class _JianWindField {
     required this.ny,
     required this.u,
     required this.v,
+    this.nativeRaw,
   });
 
   final DateTime time;
@@ -297,6 +412,7 @@ class _JianWindField {
   final int ny;
   final List<dynamic> u;
   final List<dynamic> v;
+  final Object? nativeRaw;
 
   static _JianWindField parse(dynamic raw) {
     if (raw is! Map<String, dynamic> ||

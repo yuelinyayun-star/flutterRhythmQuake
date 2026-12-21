@@ -22,22 +22,31 @@
 library;
 
 import 'dart:async';
+
+import 'package:clock/clock.dart';
+
 import '../models/usgs_dyfi.dart';
 import '../models/usgs_shakemap.dart';
 import '../core/cwa_report_intensities.dart';
+
 import 'dart:convert';
+
 import '../core/utils/catalog_event_identity.dart';
 import '../core/utils/eew_event_identity.dart';
 import '../core/app_edition.dart';
 import '../core/platform_info.dart';
+
 import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart'
     show kIsWeb, listEquals, mapEquals, visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
 import '../services/event_bus.dart';
 import '../services/location_service.dart';
 import '../services/tts_service.dart';
+import '../services/native_eew_voice_reports.dart';
 import '../services/sound_effect_service.dart';
 import '../services/domestic_eew_effects.dart';
 import '../services/windows_manager.dart';
@@ -50,10 +59,12 @@ import '../services/hosted_source_lists.dart' show isCurrentHostedList;
 import '../services/background_event_processor.dart';
 import '../services/obs_automation_input_service.dart';
 import '../services/sources/source_manager.dart';
+import '../services/sources/foreground_feed_bindings.dart';
 import '../services/sources/fan_service.dart';
 import '../services/sources/fssn_service.dart';
 import '../services/sources/nowquake_cenc_intensity_service.dart';
 import '../services/sources/usgs_shakemap_service.dart';
+import '../services/sources/usgs_shakemap_native_unavailable.dart';
 import '../services/sources/usgs_dyfi_service.dart';
 import '../models/history_map_product.dart';
 import '../core/local_weather_region.dart';
@@ -66,18 +77,13 @@ import '../services/sources/wolfx_service.dart';
 import '../services/sources/wolfx_jma_detail_feed.dart';
 import '../services/sources/whews_service.dart';
 import '../services/sources/jian_service.dart';
-import '../services/sources/p2pquake_service.dart';
 import '../services/sources/mock_input_service.dart';
-import '../services/sources/global_quake_service.dart';
-import '../services/sources/jian_icl_service.dart';
-import '../services/sources/chinaeew_icl_service.dart';
-import '../services/sources/sasmex_service.dart';
-import '../services/sources/kma_pews_eew_service.dart';
-import '../services/sources/rhythm_jma_service.dart';
 import '../services/sources/eqlist/eqlist_manager.dart';
 import '../services/sources/eqlist/cwa_eqlist_service.dart';
 import '../services/sources/eqlist/jma_eqlist_service.dart';
 import '../services/quake_event_adapter.dart';
+import '../services/sources/native_jma_cmt_list.dart'
+    if (dart.library.io) '../services/sources/native_jma_cmt_list_io.dart';
 import '../core/intensity_calculator.dart';
 import '../core/calculator.dart';
 import '../core/travel_time_service.dart';
@@ -87,6 +93,7 @@ import '../services/render_information_loader.dart';
 import '../models/whews_catalog.dart';
 import '../core/utils/information_report_order.dart';
 import '../models/unified_quake_data.dart';
+import '../models/web_station_recorder_intent.dart';
 import '../models/unified_event_presentation.dart'
     show cwaObservedFillAvailable;
 import '../models/cmt_catalog.dart';
@@ -96,6 +103,7 @@ import '../models/eew_display_duration.dart';
 import '../models/station_history_frame.dart';
 import '../services/station_history_capture.dart';
 import '../services/eew_history_store.dart';
+import '../services/history_storage.dart';
 import '../models/source_status.dart';
 import '../models/source_credential_info.dart';
 import '../models/cenc_ir_data.dart';
@@ -108,11 +116,20 @@ import '../models/jma_lpgm_bulletin.dart';
 import '../core/utils/alert_voice_helper.dart';
 import '../core/utils/jian_cea_eew.dart';
 import '../core/utils/quake_time.dart';
+import '../services/formal_web_live_owner_stub.dart'
+    if (dart.library.js_interop) '../services/formal_web_live_owner.dart';
+import '../services/web_catalogue_projection_stub.dart'
+    if (dart.library.js_interop) '../services/web_catalogue_projection_web.dart';
 import '../core/utils/eew_cancellation.dart';
 import '../core/utils/cenc_ir_binding.dart';
 import '../services/native_unified_event_owner.dart';
+import '../models/native_foreground_notice.dart';
+import '../models/active_event_keys.dart';
+import '../services/native_wave_display.dart';
 
 part 'quake_provider_native_events.dart';
+part 'quake_provider_catalog_projection.dart';
+part 'quake_provider_formal_live.dart';
 
 /// 活动预警事件
 ///
@@ -260,6 +277,32 @@ class QuakeProvider with ChangeNotifier {
   ///
   /// 参数 [isUpdate] 为 true 表示这是同一事件的后续更新报。
   void Function(UnifiedQuakeData event, bool isUpdate)? onUnifiedEventNotified;
+  void Function(NativeForegroundNotice)? _windowsNoticeReceiver;
+  bool get supportsRustWindowsForegroundNotices =>
+      !kIsWeb && Platform.isWindows && _nativeUnifiedEnabled;
+
+  void configureWindowsForegroundNotices(
+    void Function(NativeForegroundNotice)? receive, {
+    Map<String, bool> settings = const {},
+    bool backendReady = false,
+    bool inBackground = false,
+    ({double lat, double lng})? receiver,
+  }) {
+    if (_disposed || !supportsRustWindowsForegroundNotices) return;
+    _windowsNoticeReceiver = receive;
+    _nativeEventOwner.send({
+      'op': 'watchForegroundNotices',
+      'enabled': receive != null,
+      'windowsForegroundHost': true,
+      'backend': {'initialized': backendReady, 'supported': true},
+      'settings': settings,
+      'inBackground': inBackground,
+      if (receiver != null && receiver.lat.isFinite && receiver.lng.isFinite)
+        'receiver': {'lat': receiver.lat, 'lng': receiver.lng},
+      if (_legacyActiveQuakePipelineDisabled)
+        'payloadContract': 'windows-eew-fixed-local-intensity-v1',
+    });
+  }
 
   /// 活动信息事件列表
   final List<ActiveInfoEvent> _activeInfoEvents = [];
@@ -299,6 +342,8 @@ class QuakeProvider with ChangeNotifier {
   List<TyphoonData> _activeTyphoons = const [];
   final TyphoonService _typhoonService = TyphoonService();
   bool _typhoonLayerEnabled = false;
+  final Future<void> Function(bool enabled)? _isolatedTyphoonLayerControl;
+  final void Function()? _disposeIsolatedTyphoonOwner;
   int _typhoonUpdateRevision = 0;
 
   /// JMA 海啸情报
@@ -409,11 +454,20 @@ class QuakeProvider with ChangeNotifier {
   final List<UnifiedQuakeData> _unifiedEvents = [];
   final bool _nativeUnifiedEnabled;
   NativeUnifiedEventOwner? _nativeUnified;
+  late final NativeWaveDisplay? nativeWaveDisplay;
   List<EewEventGroup>? _nativeStartupGroups;
+  final bool _formalWebLiveRequested;
+  FormalWebLiveOwner? _formalWebLive;
+  List<EewEventGroup>? _formalWebRestoredRows;
+  bool _formalWebStarted = false;
+  bool _formalWebLostInput = false;
+  final _formalWebPendingInputs = <void Function()>[];
+  int _formalWebProductRequest = 0;
   void _notifyNativeUnifiedListeners() => notifyListeners();
 
   void checkLiveEventExpiry() {
     if (_disposed) return;
+    if (_formalWebLive?.isReady == true) _formalWebLive!.pulse();
     final owner = _nativeUnified;
     if (owner?.usesWorker ?? false) {
       owner!.queryRaw({'op': 'wakeDeadlines'});
@@ -431,6 +485,47 @@ class QuakeProvider with ChangeNotifier {
     }
   }
 
+  static const _nativeSavedReplayBuild = bool.fromEnvironment(
+    'RQ_WINDOWS_NATIVE_SAVED_REPLAY',
+    defaultValue: true,
+  );
+  bool get _nativeWindowsReplayRequired =>
+      _nativeSavedReplayBuild && !kIsWeb && Platform.isWindows;
+  bool get _useNativeStoredReplay =>
+      _nativeWindowsReplayRequired && _nativeUnifiedEnabled;
+
+  bool get _useNativeStoredStationReplay =>
+      _useNativeStoredReplay &&
+      const bool.fromEnvironment(
+        'RQ_WINDOWS_NATIVE_STATION_HISTORY_REPLAY',
+        defaultValue: true,
+      );
+
+  bool get _useNativeReplayZipIndex =>
+      const bool.fromEnvironment(
+        'RQ_WINDOWS_NATIVE_REPLAY_ZIP_INDEX',
+        defaultValue: true,
+      ) &&
+      !kIsWeb &&
+      Platform.isWindows &&
+      _nativeUnifiedEnabled;
+  bool get _useNativeLegacyReplayIndex =>
+      const bool.fromEnvironment(
+        'RQ_WINDOWS_NATIVE_LEGACY_REPLAY_INDEX',
+        defaultValue: true,
+      ) &&
+      !kIsWeb &&
+      Platform.isWindows &&
+      _nativeUnifiedEnabled;
+  bool get _useNativeImportedCompressedStations =>
+      _useNativeStoredStationReplay &&
+      const bool.fromEnvironment(
+        'RQ_WINDOWS_NATIVE_IMPORTED_COMPRESSED_STATIONS',
+        defaultValue: true,
+      );
+  var _nativeReplayZipIndexSerial = 0;
+  final _nativeReplayZipIndexRequests = <int, Completer<Map>>{};
+
   late final HistoryReplayController historyReplay = HistoryReplayController(
     now: () => _eewClock().toUtc(),
     onReport: _presentReplayReport,
@@ -438,6 +533,56 @@ class QuakeProvider with ChangeNotifier {
     onEventExpired: _expireReplayEvent,
     historyGroups: () => eewHistory,
     loadHistoryGroup: (group) => _eewHistoryStore.loadStationFrames(group),
+    previewNativeLegacyImportLocal: _useNativeStoredStationReplay
+        ? _previewNativeLegacyImportLocal
+        : null,
+    prepareNativeLegacyReplayIndex: _useNativeStoredStationReplay
+        ? _eewHistoryStore.prepareNativeLegacyReplayIndex
+        : null,
+    requestNativeStoredReplay: _useNativeStoredReplay
+        ? _startNativeStoredReplay
+        : null,
+    controlNativeStoredReplay: _useNativeStoredReplay
+        ? _controlNativeStoredReplay
+        : null,
+    finishNativeStoredReplayRead: _useNativeStoredReplay
+        ? _finishNativeStoredReplayRead
+        : null,
+    canReadIndexedStations: _useNativeStoredStationReplay
+        ? _eewHistoryStore.canReadIndexedReplayStations
+        : null,
+    readIndexedStations: _useNativeStoredStationReplay
+        ? _eewHistoryStore.indexedReplayStations
+        : null,
+    answerNativeStationReplay: _useNativeStoredStationReplay
+        ? _answerNativeStationReplay
+        : null,
+    requireNativeBackend: _nativeWindowsReplayRequired,
+    indexReplayZip: _useNativeReplayZipIndex
+        ? _indexNativeReplayZip
+        : _nativeWindowsReplayRequired && !_nativeUnifiedEnabled
+        ? (_, _, _) async => throw const FormatException('Rust 回放核心不可用')
+        : null,
+    indexLegacyReplay: _useNativeLegacyReplayIndex
+        ? _indexNativeLegacyReplay
+        : _nativeWindowsReplayRequired && !_nativeUnifiedEnabled
+        ? (_) async => throw const FormatException('Rust 回放核心不可用')
+        : null,
+    nativeImportedPlayback:
+        (_useNativeReplayZipIndex ||
+            _useNativeLegacyReplayIndex ||
+            _useNativeImportedCompressedStations) &&
+        _useNativeStoredReplay &&
+        const bool.fromEnvironment(
+          'RQ_WINDOWS_NATIVE_IMPORTED_REPLAY',
+          defaultValue: true,
+        ),
+    nativeImportedManualPlayback: const bool.fromEnvironment(
+      'RQ_WINDOWS_NATIVE_IMPORTED_MANUAL_REPLAY',
+      defaultValue: true,
+    ),
+    nativeImportedCompressedStationsPlayback:
+        _useNativeImportedCompressedStations,
   );
 
   void _expireReplayEvent(String session, UnifiedQuakeData original) {
@@ -446,6 +591,10 @@ class QuakeProvider with ChangeNotifier {
       eventId: '$session:${original.eventId}',
       replaySessionId: session,
     );
+    if (_formalWebLiveRequested) {
+      _withFormalWebLive((owner) => owner.expireReplay(replay, _nativeUnifiedContext()));
+      return;
+    }
     if (_nativeUnifiedEnabled) {
       _nativeEventOwner.send({
         'op': 'expireReplay',
@@ -473,6 +622,10 @@ class QuakeProvider with ChangeNotifier {
 
   void _presentReplayReport(UnifiedQuakeData event) {
     if (_disposed) return;
+    if (_formalWebLiveRequested) {
+      _withFormalWebLive((owner) => owner.presentReplay(event, _nativeUnifiedContext()));
+      return;
+    }
     if (_nativeUnifiedEnabled) {
       _nativeEventOwner.send({
         'op': 'replay',
@@ -508,6 +661,10 @@ class QuakeProvider with ChangeNotifier {
 
   void _clearReplaySession(String session) {
     if (_disposed) return;
+    if (_formalWebLiveRequested) {
+      _withFormalWebLive((owner) => owner.clearReplay(session, _nativeUnifiedContext()));
+      return;
+    }
     if (_nativeUnifiedEnabled) {
       _nativeEventOwner.send({'op': 'clearReplay', 'session': session});
       return;
@@ -552,7 +709,6 @@ class QuakeProvider with ChangeNotifier {
 
   final List<EewEventGroup> _eewHistory = [];
   int _eewHistoryRevision = 0;
-  int _flatHistorySignature = 0;
   late final UsgsShakeMapService usgsShakeMap;
   late final UsgsDyfiService usgsDyfi;
   HistoryMapProduct _selectedMapProduct = HistoryMapProduct.earthquake;
@@ -563,6 +719,7 @@ class QuakeProvider with ChangeNotifier {
   WolfxJmaDetailFeed? _manualWolfxDetails;
   final CwaEqlistService? _manualCwaCatalog;
   final JmaEqlistService? _manualJmaCatalog;
+  final Future<String?> Function(QuakeMessage summary)? _isolatedJmaObservedMap;
   final _selectedInformationMapViews =
       Expando<({int revision, UnifiedQuakeData view})>();
   UnifiedQuakeData? _shakeMapInfo;
@@ -644,7 +801,9 @@ class QuakeProvider with ChangeNotifier {
     final row = selection.rawEvent!;
     String? warnArea;
     try {
-      if (_isJmaInformation(view)) {
+      if (_isJmaInformation(view) && _isolatedJmaObservedMap != null) {
+        warnArea = await _isolatedJmaObservedMap!(row);
+      } else if (_isJmaInformation(view)) {
         final sources = SourceManager();
         int? findMatch(List<QuakeMessage> candidates) {
           if (candidates.isEmpty) return null;
@@ -755,13 +914,11 @@ class QuakeProvider with ChangeNotifier {
         'Information rendering matching requires the native event backend',
       );
     }
-    final index =
-        _nativeEventOwner.query(
-              'renderCencIrIndex',
-              event: event,
-              parameters: {'reports': reports},
-            )
-            as int?;
+    final index = _nativeEventOwner.query(
+      'renderCencIrIndex',
+      event: event,
+      parameters: {'reports': reports},
+    ) as int?;
     return index == null ? null : reports[index];
   }
 
@@ -882,6 +1039,15 @@ class QuakeProvider with ChangeNotifier {
             )),
   );
 
+  final Future<({int revision, List<UnifiedQuakeData> active})> Function(
+    String source,
+    UnifiedQuakeData? event,
+  )?
+  _isolatedProductSlotSubmit;
+  final _latestAsyncProduct = <String, int>{};
+  int _asyncProductRequest = 0;
+  int _asyncProductRevision = 0;
+
   void _onShakeMapChanged() {
     if (_disposed) return;
     final frame = usgsShakeMap.automaticFrame;
@@ -889,12 +1055,24 @@ class QuakeProvider with ChangeNotifier {
     if (_shakeMapInfoIdentity != identity ||
         _shakeMapInfo?.rawEvent != frame?.event) {
       final newPublication = _shakeMapInfoIdentity != identity;
-      _shakeMapInfo = _syncProductInfoSlot(
-        'usgsShakeMap',
-        _shakeMapInfo,
-        frame == null ? null : QuakeEventAdapter.shakeMapInfo(frame),
-        newPublication: newPublication,
-      );
+      final next = frame == null ? null : QuakeEventAdapter.shakeMapInfo(frame);
+      if (_isolatedProductSlotSubmit != null) {
+        unawaited(
+          _submitAsyncProductSlot(
+            'usgsShakeMap',
+            _shakeMapInfo,
+            next,
+            newPublication: newPublication,
+          ),
+        );
+      } else {
+        _shakeMapInfo = _syncProductInfoSlot(
+          'usgsShakeMap',
+          _shakeMapInfo,
+          next,
+          newPublication: newPublication,
+        );
+      }
       _shakeMapInfoIdentity = identity;
     }
     notifyListeners();
@@ -906,12 +1084,24 @@ class QuakeProvider with ChangeNotifier {
     if (_dyfiInfoIdentity != frame?.product.identity ||
         _dyfiInfo?.rawEvent != frame?.event) {
       final newPublication = _dyfiInfoIdentity != frame?.product.identity;
-      _dyfiInfo = _syncProductInfoSlot(
-        'usgsDyfi',
-        _dyfiInfo,
-        frame == null ? null : QuakeEventAdapter.dyfiInfo(frame),
-        newPublication: newPublication,
-      );
+      final next = frame == null ? null : QuakeEventAdapter.dyfiInfo(frame);
+      if (_isolatedProductSlotSubmit != null) {
+        unawaited(
+          _submitAsyncProductSlot(
+            'usgsDyfi',
+            _dyfiInfo,
+            next,
+            newPublication: newPublication,
+          ),
+        );
+      } else {
+        _dyfiInfo = _syncProductInfoSlot(
+          'usgsDyfi',
+          _dyfiInfo,
+          next,
+          newPublication: newPublication,
+        );
+      }
       _dyfiInfoIdentity = frame?.product.identity;
     }
     if (_selectedMapProduct == HistoryMapProduct.dyfi) {
@@ -941,12 +1131,77 @@ class QuakeProvider with ChangeNotifier {
           ? DateTime.now()
           : previous?.arrivedAt ?? DateTime.now(),
     );
+    if (_formalWebLiveRequested) {
+      final owner = _formalWebLive;
+      if (owner?.isReady != true) return previous;
+      owner!.replaceProduct(source, accepted, _nativeUnifiedContext(),
+          requestId: ++_formalWebProductRequest);
+      if (!owner.isReady) return previous;
+      final current = _unifiedEvents.where((event) => event.source == source).firstOrNull;
+      _applyProductSlotFocus(focused, previous, current, newInformation);
+      return current;
+    }
     if (_nativeUnifiedEnabled) {
       _nativeEventOwner.replaceProductSlot(source, accepted);
     }
     if (previous != null) _unifiedEvents.remove(previous);
     if (accepted != null) _unifiedEvents.add(accepted);
     _sortUnifiedEvents();
+    _applyProductSlotFocus(focused, previous, accepted, newInformation);
+    return accepted;
+  }
+
+  Future<void> _submitAsyncProductSlot(
+    String source,
+    UnifiedQuakeData? previous,
+    UnifiedQuakeData? next, {
+    required bool newPublication,
+  }) async {
+    final request = ++_asyncProductRequest;
+    _latestAsyncProduct[source] = request;
+    final newInformation =
+        newPublication &&
+        next != null &&
+        (previous == null || previous.eventId != next.eventId);
+    final input = next?.copyWith(
+      arrivedAt: newInformation
+          ? DateTime.now()
+          : previous?.arrivedAt ?? DateTime.now(),
+    );
+    try {
+      final batch = await _isolatedProductSlotSubmit!(source, input);
+      if (_disposed ||
+          _latestAsyncProduct[source] != request ||
+          batch.revision <= _asyncProductRevision)
+        return;
+      final focused = currentUnifiedEvent;
+      _asyncProductRevision = batch.revision;
+      _unifiedEvents
+        ..clear()
+        ..addAll(batch.active);
+      _shakeMapInfo = batch.active
+          .where((view) => view.source == 'usgsShakeMap')
+          .firstOrNull;
+      _dyfiInfo = batch.active
+          .where((view) => view.source == 'usgsDyfi')
+          .firstOrNull;
+      final accepted = source == 'usgsShakeMap' ? _shakeMapInfo : _dyfiInfo;
+      _applyProductSlotFocus(focused, previous, accepted, newInformation);
+      notifyListeners();
+    } catch (error) {
+      if (!_disposed && _latestAsyncProduct[source] == request) {
+        debugPrint('Unified product slot rejected: $source ($error)');
+      }
+    }
+  }
+
+  /// Presentation-only focus and carousel changes after owner publication.
+  void _applyProductSlotFocus(
+    UnifiedQuakeData? focused,
+    UnifiedQuakeData? previous,
+    UnifiedQuakeData? accepted,
+    bool newInformation,
+  ) {
     _unifiedMapRevision++;
     final retainedIndex = focused == null
         ? -1
@@ -970,7 +1225,6 @@ class QuakeProvider with ChangeNotifier {
     if (newInformation || (previous == null) != (accepted == null)) {
       _startUnifiedCarousel();
     }
-    return accepted;
   }
 
   /// One selection path for list taps, map buttons and subsequent products.
@@ -993,9 +1247,12 @@ class QuakeProvider with ChangeNotifier {
     _manualCencIrData = null;
     _isManualCencIrActive = false;
     unawaited(
-      usgsShakeMap.select(
-        event,
-        showProduct: product != HistoryMapProduct.dyfi,
+      _runShakeMapHost(
+        'selection',
+        () => usgsShakeMap.select(
+          event,
+          showProduct: product != HistoryMapProduct.dyfi,
+        ),
       ),
     );
     unawaited(
@@ -1003,7 +1260,9 @@ class QuakeProvider with ChangeNotifier {
     );
     if (product != HistoryMapProduct.dyfi) _loadBoundCencIr();
     if (_selectedHistoryInfo case final selection?
-        when _nativeUnifiedEnabled &&
+        when (_nativeUnifiedEnabled ||
+                (_isolatedJmaObservedMap != null &&
+                    _isJmaInformation(selection))) &&
             _canLoadManualObservation(_informationMapView(selection))) {
       unawaited(_loadManualObservation(selection));
     }
@@ -1033,7 +1292,72 @@ class QuakeProvider with ChangeNotifier {
   late final EewHistoryStore _eewHistoryStore = EewHistoryStore(
     preferenceKey: _editionEewHistoryPreferenceKey,
   );
+  final Future<List<EewEventGroup>> Function(
+    List<EewEventGroup> restored,
+    List<EewEventGroup> live,
+    Map<String, Object?> context,
+  )?
+  _isolatedHistoryRestore;
+  final Future<void> Function(
+    UnifiedQuakeData event,
+    Map<String, Object?> context, {
+    required bool alreadyAccepted,
+    required bool suppressEffects,
+  })?
+  _isolatedUnifiedSubmit;
+  bool _isolatedUnifiedHistoryDirty = false;
+  Future<void> _isolatedUnifiedStorage = Future<void>.value();
+  final Future<void> Function(
+    UnifiedQuakeData? direct,
+    String? clearId,
+    Map<String, Object?> context,
+  )?
+  _isolatedLpgmControl;
+  final Future<void> Function(List<EewEventGroup>, String storagePrefix)?
+  _isolatedStationArchiveSeed;
+  final Future<List<EewEventGroup>> Function()? _webRuntimeStartupHistory;
   late final Future<void> _eewHistoryRestore = _loadEewHistory();
+
+  Future<void> get boundWebHistoryReady => _eewHistoryRestore;
+  static String get webRuntimeHistoryKey => _editionEewHistoryPreferenceKey;
+  Map<String, Object?> get boundWebContext => _nativeUnifiedContext();
+
+  void _readEewHistoryPreferences(SharedPreferences prefs) {
+    historyReplay.restoreTimelineLinked(
+      prefs.getBool(HistoryReplayController.timelinePreferenceKey) ?? false,
+    );
+    final maxPerSource = prefs.getInt(EewHistoryRetention.maxPerSourceKey);
+    _eewHistoryRetention = EewHistoryRetention(
+      maxPerSource: maxPerSource != null && maxPerSource > 0
+          ? maxPerSource
+          : EewHistoryRetention.defaultMaxPerSource,
+      keepForever: prefs.getBool(EewHistoryRetention.keepForeverKey) ?? false,
+    );
+  }
+
+  Future<List<EewEventGroup>> readWebRuntimeHistory(
+    SharedPreferences prefs,
+  ) async {
+    if (_webRuntimeStartupHistory == null) {
+      throw StateError('No bound Web runtime');
+    }
+    _readEewHistoryPreferences(prefs);
+    _readEewChannelPreferences(prefs);
+    final rows = await _eewHistoryStore.restoreForStartup(
+      prefs,
+      legacyFallbackKey: AppEdition.isPublic ? _eewHistoryPreferenceKey : null,
+      lazyReports: true,
+      migrateLegacy: false,
+    );
+    return rows
+        .where(
+          (group) => group.reports.every(
+            (report) => AppEdition.allowsUnifiedSource(report.source),
+          ),
+        )
+        .toList(growable: false);
+  }
+
   bool _eewHistoryLoaded = false;
   bool _stationHistoryRecording = false;
   Set<String> _stationHistoryRecordingSeedKeys = const {};
@@ -1073,6 +1397,10 @@ class QuakeProvider with ChangeNotifier {
         });
   }
 
+  @visibleForTesting
+  void Function(bool, List<Map<String, dynamic>>)?
+  stationHistoryRecordingReceiverForTest;
+
   void _syncStationHistoryRecordingState(
     bool recording,
     List<Map<String, dynamic>> seeds,
@@ -1088,6 +1416,10 @@ class QuakeProvider with ChangeNotifier {
     }
     _stationHistoryRecordingSeedKeys = keys;
     _stationHistoryRecordingSeedsSent = recording;
+    if (stationHistoryRecordingReceiverForTest case final sink?) {
+      sink(recording, seeds);
+      return;
+    }
     BackgroundService().updateStationHistoryRecording(
       recording,
       groups: seeds,
@@ -1105,18 +1437,19 @@ class QuakeProvider with ChangeNotifier {
     final active = _unifiedEvents.any((e) => e.isEew && !e.isReplay);
     if (active && _stationHistoryRecording) {
       _syncStationHistoryRecordingState(true, _stationHistoryRecordingSeeds());
-      if (!_backgroundOwnsStationHistoryRecording && _eewHistory.any(
-        (g) =>
-            !g.hasStationHistory &&
-            _unifiedEvents.any(
-              (e) =>
-                  !e.isReplay &&
-                  e.isEew &&
-                  e.source == g.latest.source &&
-                  (e.eventId == g.eventId ||
-                      _isSameUnifiedEewEvent(e, g.latest)),
-            ),
-      )) {
+      if (!_backgroundOwnsStationHistoryRecording &&
+          _eewHistory.any(
+            (g) =>
+                !g.hasStationHistory &&
+                _unifiedEvents.any(
+                  (e) =>
+                      !e.isReplay &&
+                      e.isEew &&
+                      e.source == g.latest.source &&
+                      (e.eventId == g.eventId ||
+                          _isSameUnifiedEewEvent(e, g.latest)),
+                ),
+          )) {
         for (final frame in StationHistoryCapture.instance.latest) {
           _recordStationHistoryFrame(frame);
         }
@@ -1228,7 +1561,11 @@ class QuakeProvider with ChangeNotifier {
       _eewHistory[i] = _eewHistoryStore.acceptFrame(group, frame);
       changed = true;
     }
-    if (changed && _eewHistoryPersistTimer == null) {
+    if (changed && _historySaveClock != null) {
+      _signalNativeHistory(
+        HistorySaveSignal.station,
+      ); // Station: only arm an empty scheduler slot.
+    } else if (changed && _eewHistoryPersistTimer == null) {
       _eewHistoryPersistTimer = Timer(const Duration(seconds: 2), () {
         _eewHistoryPersistTimer = null;
         _queuePersistEewHistory();
@@ -1240,6 +1577,92 @@ class QuakeProvider with ChangeNotifier {
   Future<void> _eewHistoryPersistChain = Future<void>.value();
   bool _historyPersistRequested = false;
   int _pendingHistoryWrites = 0;
+  late final HistorySaveClock? _historySaveClock = openHistorySaveClock(
+    _onNativeHistoryTicket,
+  );
+  Completer<void>? _nativeHistoryIdle;
+
+  Completer<void> _observeNativeHistory() {
+    final existing = _nativeHistoryIdle;
+    if (existing != null) return existing;
+    final pending = _nativeHistoryIdle = Completer<void>();
+    _eewHistoryPersistChain = pending.future;
+    unawaited(
+      pending.future.catchError((Object error, StackTrace stack) {
+        debugPrint('QuakeProvider: EEW history save failed: $error');
+      }),
+    );
+    return pending;
+  }
+
+  void _settleNativeHistory(
+    Completer<void> pending, [
+    Object? error,
+    StackTrace? stack,
+  ]) {
+    if (identical(_nativeHistoryIdle, pending)) _nativeHistoryIdle = null;
+    if (pending.isCompleted) return;
+    if (error == null) {
+      pending.complete();
+    } else {
+      pending.completeError(error, stack);
+    }
+  }
+
+  void _signalNativeHistory(HistorySaveSignal signal) {
+    unawaited(
+      _historySaveClock!
+          .send(signal)
+          .then<void>(
+            (_) {},
+            onError: (Object error, StackTrace stack) {
+              _settleNativeHistory(_observeNativeHistory(), error, stack);
+            },
+          ),
+    );
+  }
+
+  Future<void> _flushNativeHistory(HistorySaveSignal signal) {
+    final pending = _observeNativeHistory();
+    unawaited(
+      _historySaveClock!
+          .send(signal)
+          .then<void>(
+            (active) {
+              if (!active) _settleNativeHistory(pending);
+            },
+            onError: (Object error, StackTrace stack) {
+              _settleNativeHistory(pending, error, stack);
+            },
+          ),
+    );
+    return pending.future;
+  }
+
+  void _onNativeHistoryTicket(int id) {
+    final pending = _observeNativeHistory();
+    unawaited(() async {
+      Object? error;
+      StackTrace? stack;
+      var saved = false;
+      try {
+        saved = await _persistEewHistoryOnce();
+      } catch (saveError, saveStack) {
+        error = saveError;
+        stack = saveStack;
+      }
+      try {
+        final active = await _historySaveClock!.send(
+          saved ? HistorySaveSignal.saved : HistorySaveSignal.failed,
+          id,
+        );
+        if (!active) _settleNativeHistory(pending, error, stack);
+      } catch (clockError, clockStack) {
+        _settleNativeHistory(pending, error ?? clockError, stack ?? clockStack);
+      }
+    }());
+  }
+
   static WeakReference<QuakeProvider>? _diagnosticOwner;
   static Map<String, Object?> get runtimePerformanceSnapshot {
     final owner = _diagnosticOwner?.target;
@@ -1400,6 +1823,11 @@ class QuakeProvider with ChangeNotifier {
   }
 
   /// 统一事件流订阅列表
+  late final _foregroundFeeds = ForegroundFeedBindings(
+    onEvent: _handleUnifiedEvent,
+    sameEew: _isSameUnifiedEewEvent,
+    onTsunami: _handleTsunamiEvent,
+  );
   final List<StreamSubscription> _unifiedSubscriptions = [];
   final Set<String> _foregroundCmtInitialized = <String>{};
   StreamSubscription<QuakeMessage>? _eventBusSubscription;
@@ -1511,6 +1939,7 @@ class QuakeProvider with ChangeNotifier {
 
   /// 扁平化的历史列表
   List<QuakeMessage> _flatHistory = [];
+  final _catalogProjection = _QuakeCatalogProjection();
 
   /// 按数据源分组的历史记录
   Map<String, List<QuakeMessage>> get historyBySource =>
@@ -1549,6 +1978,15 @@ class QuakeProvider with ChangeNotifier {
     for (final entry in eewChannelDefinitions)
       if (AppEdition.allowsUnifiedSource(entry.source)) entry,
   ];
+
+  void _readEewChannelPreferences(SharedPreferences prefs) {
+    for (final entry in eewChannels) {
+      final saved = prefs.getBool('$_eewChannelEnabledPrefix${entry.source}');
+      if (saved != null) {
+        _eewChannelEnabled[entry.source] = saved;
+      }
+    }
+  }
 
   bool isEewChannelEnabled(String source) => _eewChannelEnabled[source] ?? true;
 
@@ -1700,15 +2138,14 @@ class QuakeProvider with ChangeNotifier {
         _sourceInfoMagFilters[source] = threshold;
       }
     }
-    for (final entry in eewChannels) {
-      final saved = prefs.getBool('$_eewChannelEnabledPrefix${entry.source}');
-      if (saved != null) {
-        _eewChannelEnabled[entry.source] = saved;
-      }
+    _readEewChannelPreferences(prefs);
+    try {
+      usgsShakeMap.setMagnitudeFilter(
+        _sourceInfoMagFilters[QuakeSourceType.usgs] ?? 0,
+      );
+    } on UsgsShakeMapNativeUnavailable catch (error) {
+      debugPrint('USGS ShakeMap magnitude filter unavailable: $error');
     }
-    usgsShakeMap.setMagnitudeFilter(
-      _sourceInfoMagFilters[QuakeSourceType.usgs] ?? 0,
-    );
     usgsDyfi.setMagnitudeFilter(
       _sourceInfoMagFilters[QuakeSourceType.usgs] ?? 0,
     );
@@ -2132,6 +2569,16 @@ class QuakeProvider with ChangeNotifier {
   int get typhoonUpdateRevision => _typhoonUpdateRevision;
 
   void setTyphoonLayerEnabled(bool enabled) {
+    final isolated = _isolatedTyphoonLayerControl;
+    if (isolated != null) {
+      _typhoonLayerEnabled = enabled;
+      if (!enabled && _activeTyphoons.isNotEmpty) {
+        _activeTyphoons = const [];
+        _notifyTyphoonSlice();
+      }
+      unawaited(isolated(enabled));
+      return;
+    }
     if (BackgroundService().isAndroidConnectionHostedByForegroundService) {
       final changed = _typhoonLayerEnabled != enabled;
       _typhoonLayerEnabled = enabled;
@@ -2276,6 +2723,13 @@ class QuakeProvider with ChangeNotifier {
       .any((link) => link.bulletin.eventId == bulletin.eventId);
 
   void _onJmaLpgmSpeechChanged() {
+    if (_formalWebLiveRequested) {
+      if (!_disposed && _formalWebLive?.isReady == true &&
+          (_jmaLpgmDisplayLinks.isNotEmpty || _unifiedEvents.any((e) => e.isJmaLpgm))) {
+        _formalWebLive!.speechState(TtsService().speakingNotifier.value, _nativeUnifiedContext());
+      }
+      return;
+    }
     if (_disposed || _nativeUnified == null) return;
     if (_jmaLpgmDisplayLinks.isEmpty && !_unifiedEvents.any((e) => e.isJmaLpgm))
       return;
@@ -2343,15 +2797,46 @@ class QuakeProvider with ChangeNotifier {
 
   /// 将 JMA VXSE62 接入统一事件管道，保留完整原始 bulletin。
   void acceptJmaLpgm(JmaLpgmBulletin bulletin) {
-    if (bulletin.isCanceled || !bulletin.isActive()) {
-      if (bulletin.isCanceled) {
-        _jmaLpgmCompanions.remove(bulletin.eventId.trim());
-      }
+    if (_formalWebLiveRequested) {
+      _formalSubmit(QuakeEventAdapter.jmaLpgmToUnified(bulletin), directLpgm: true);
+      return;
+    }
+    if (_isolatedUnifiedSubmit != null) {
+      _sendIsolatedLpgm(QuakeEventAdapter.jmaLpgmToUnified(bulletin), null);
+      return;
+    }
+    if (_disposed || bulletin.eventId.trim().isEmpty) return;
+    if (bulletin.isCanceled) {
+      _cancelLiveLpgm(bulletin, silent: kIsWeb);
+      return;
+    }
+    if (!bulletin.isActive()) {
       clearJmaLpgm(bulletin.eventId);
       return;
     }
     _rememberJmaLpgmCompanion(bulletin);
     _handleUnifiedEvent(QuakeEventAdapter.jmaLpgmToUnified(bulletin));
+  }
+
+  void _cancelLiveLpgm(JmaLpgmBulletin bulletin, {required bool silent}) {
+    final id = bulletin.eventId.trim();
+    if (id.isEmpty || _disposed) return;
+    final previous = _jmaLpgmCompanions[id]?.freshnessTime;
+    final stamp = bulletin.freshnessTime;
+    if (previous != null && (stamp == null || stamp.isBefore(previous))) {
+      return;
+    }
+    _jmaLpgmCompanions.remove(id);
+    clearJmaLpgm(id);
+    if (silent || stamp == null) return;
+    final age = _displayNow().toUtc().difference(stamp.toUtc());
+    if (age > const Duration(minutes: 1) || age < const Duration(seconds: -5)) {
+      return;
+    }
+    _announceUnifiedEvent(
+      QuakeEventAdapter.jmaLpgmToUnified(bulletin).copyWith(isCanceled: true),
+      isFirst: false,
+    );
   }
 
   // An alternate relay's VXSE62 reaches us via onUnifiedEvent instead of
@@ -2390,6 +2875,14 @@ class QuakeProvider with ChangeNotifier {
 
   /// 清理指定 JMA 长周期事件，不影响普通 EEW、情报和波圈。
   void clearJmaLpgm(String eventId) {
+    if (_formalWebLiveRequested) {
+      _withFormalWebLive((owner) => owner.clearLpgm(eventId.trim(), _nativeUnifiedContext()));
+      return;
+    }
+    if (_isolatedUnifiedSubmit != null) {
+      _sendIsolatedLpgm(null, eventId);
+      return;
+    }
     final key = eventId.trim();
     if (_nativeUnifiedEnabled) {
       _nativeEventOwner.send({'op': 'clearJmaLpgm', 'eventId': key});
@@ -2402,6 +2895,21 @@ class QuakeProvider with ChangeNotifier {
       }
       _removeUnifiedEvent(index);
     }
+  }
+
+  void _sendIsolatedLpgm(UnifiedQuakeData? event, String? clearId) {
+    if (_disposed) return;
+    final control =
+        _isolatedLpgmControl ??
+        (throw StateError('Rust LPGM control is not bound'));
+    unawaited(
+      control(event, clearId, _nativeUnifiedContext()).catchError((
+        Object error,
+        StackTrace stack,
+      ) {
+        debugPrint('QuakeProvider: Rust LPGM control failed: $error');
+      }),
+    );
   }
 
   /// 是否应该显示气象警报UI
@@ -2471,19 +2979,205 @@ class QuakeProvider with ChangeNotifier {
     UsgsShakeMapService? shakeMapService,
     UsgsDyfiService? dyfiService,
     bool startCatalogServices = true,
+    bool formalWebLiveCandidate = false,
+    Future<List<EewEventGroup>> Function()? webRuntimeStartupHistory,
     DateTime Function()? eewClock,
     DateTime Function()? displayNow,
     bool? nativeUnifiedEvents,
+    Future<({int revision, List<UnifiedQuakeData> active})> Function(
+      String source,
+      UnifiedQuakeData? event,
+    )?
+    isolatedProductSlotSubmit,
+    Future<({List<QuakeMessage> rows, int notifications})> Function(
+      String bucket,
+      List<QuakeMessage> rows,
+      QuakeMessage incoming,
+      bool replayOnly,
+    )?
+    isolatedCatalogUpsert,
+    Future<List<QuakeMessage>> Function(
+      Map<String, List<QuakeMessage>> buckets, {
+      required Set<String> sourceFilter,
+      required double magnitudeFilter,
+      required Map<String, double> bucketFilters,
+    })?
+    isolatedCatalogProject,
+    Future<List<EewEventGroup>> Function(
+      List<EewEventGroup> restored,
+      List<EewEventGroup> live,
+      Map<String, Object?> context,
+    )?
+    isolatedHistoryRestore,
+    Future<void> Function(
+      UnifiedQuakeData event,
+      Map<String, Object?> context, {
+      required bool alreadyAccepted,
+      required bool suppressEffects,
+    })?
+    isolatedUnifiedSubmit,
+    Future<void> Function(
+      UnifiedQuakeData? direct,
+      String? clearId,
+      Map<String, Object?> context,
+    )?
+    isolatedLpgmControl,
+    Future<void> Function(List<EewEventGroup>, String storagePrefix)?
+    isolatedStationArchiveSeed,
+    bool? rustEewVoiceReports,
+    bool? rustEewCountdown,
+    NativeEewVoiceReports? Function()? openEewVoiceOwnerForTest,
+    ({double latitude, double longitude})? Function()? countdownReceiverForTest,
     WolfxJmaDetailFeed? manualWolfxDetails,
     CwaEqlistService? manualCwaCatalog,
     JmaEqlistService? manualJmaCatalog,
+    Future<String?> Function(QuakeMessage summary)? isolatedJmaObservedMap,
+    Future<void> Function(bool enabled)? isolatedTyphoonLayerControl,
+    void Function()? disposeIsolatedTyphoonOwner,
+    bool standaloneWebTyphoonOwner = false,
   }) : _eewClock = eewClock ?? (() => NtpService().now),
        _displayNow = displayNow ?? DateTime.now,
+       _countdownReceiverForTest = countdownReceiverForTest,
        _manualWolfxDetails = manualWolfxDetails,
        _manualCwaCatalog = manualCwaCatalog,
        _manualJmaCatalog = manualJmaCatalog,
+       _isolatedJmaObservedMap = isolatedJmaObservedMap,
+       _isolatedTyphoonLayerControl = isolatedTyphoonLayerControl,
+       _disposeIsolatedTyphoonOwner = disposeIsolatedTyphoonOwner,
+       _webRuntimeStartupHistory = webRuntimeStartupHistory,
+       _isolatedProductSlotSubmit = isolatedProductSlotSubmit,
+       _isolatedCatalogProject = isolatedCatalogProject,
+       _isolatedHistoryRestore = isolatedHistoryRestore,
+       _isolatedUnifiedSubmit = isolatedUnifiedSubmit,
+       _formalWebLiveRequested = kIsWeb && formalWebLiveCandidate,
+       _isolatedLpgmControl = isolatedLpgmControl,
+       _isolatedStationArchiveSeed = isolatedStationArchiveSeed,
        _nativeUnifiedEnabled =
            nativeUnifiedEvents ?? NativeUnifiedEventOwner.supported {
+    if (standaloneWebTyphoonOwner &&
+        (!kIsWeb || isolatedTyphoonLayerControl == null ||
+            disposeIsolatedTyphoonOwner == null || webRuntimeStartupHistory != null)) {
+      throw ArgumentError('Standalone typhoon requires its own Web-only binding');
+    }
+    if (isolatedTyphoonLayerControl != null &&
+        (!kIsWeb ||
+            (!standaloneWebTyphoonOwner &&
+                (startCatalogServices || webRuntimeStartupHistory == null)))) {
+      throw ArgumentError('Isolated typhoon owner requires the alternate Web runtime');
+    }
+    if (_formalWebLiveRequested &&
+        (_nativeUnifiedEnabled || !startCatalogServices || isolatedUnifiedSubmit != null ||
+         webRuntimeStartupHistory != null)) {
+      throw ArgumentError('Formal Web live candidate requires the ordinary sole Provider');
+    }
+    if ((isolatedProductSlotSubmit != null ||
+            isolatedCatalogUpsert != null ||
+            isolatedCatalogProject != null ||
+            isolatedHistoryRestore != null ||
+            isolatedUnifiedSubmit != null) &&
+        (_nativeUnifiedEnabled || startCatalogServices)) {
+      throw ArgumentError(
+        'Isolated async owner cannot run with native or live sources',
+      );
+    }
+    if (webRuntimeStartupHistory != null &&
+        (!kIsWeb ||
+            isolatedUnifiedSubmit == null ||
+            isolatedCatalogUpsert == null ||
+            isolatedCatalogProject == null ||
+            isolatedProductSlotSubmit == null ||
+            isolatedLpgmControl == null)) {
+      throw ArgumentError('Bound Web runtime requires all single-owner ports');
+    }
+    if (isolatedStationArchiveSeed != null && isolatedUnifiedSubmit == null) {
+      throw ArgumentError(
+        'Isolated station archive requires the same Rust event owner',
+      );
+    }
+    if (isolatedLpgmControl != null && isolatedUnifiedSubmit == null) {
+      throw ArgumentError(
+        'Isolated LPGM input requires the same Rust admission port',
+      );
+    }
+    if (isolatedUnifiedSubmit != null && isolatedHistoryRestore == null) {
+      throw ArgumentError(
+        'Isolated Rust admission requires same-session history restore',
+      );
+    }
+
+    nativeWaveDisplay = _nativeUnifiedEnabled && NativeWaveDisplay.enabled
+        ? NativeWaveDisplay()
+        : null;
+    if (nativeWaveDisplay != null) {
+      _bindNativeWaveReceiver();
+      LocationService().positionListenable.addListener(_bindNativeWaveReceiver);
+    }
+    final androidDefault = !kIsWeb && Platform.isAndroid;
+    _rustReportRequired =
+        rustEewVoiceReports == null && !kIsWeb && Platform.isWindows;
+    _rustReportPolicyEnabled =
+        rustEewVoiceReports ??
+        (_rustReportRequired ||
+            androidDefault ||
+            const bool.fromEnvironment('RQ_EEW_RUST_VOICE_REPORTS'));
+    _rustCountdownRequired =
+        rustEewCountdown == null && !kIsWeb && Platform.isWindows;
+    _rustCountdownEnabled =
+        rustEewCountdown ??
+        (_rustCountdownRequired ||
+            androidDefault ||
+            const bool.fromEnvironment('RQ_EEW_RUST_COUNTDOWN'));
+    if (_rustReportPolicyEnabled || _rustCountdownEnabled) {
+      final opener = openEewVoiceOwnerForTest ?? NativeEewVoiceReports.open;
+      Object? openError;
+      try {
+        _rustEewVoiceReports = opener();
+      } catch (error) {
+        openError = error;
+        if (!_rustCountdownRequired && !_rustReportRequired) {
+          // Android default/opt-in hosts latch the failure instead of
+          // aborting the provider; speech stays disabled without fallback.
+          if (_rustReportPolicyEnabled) _rustReportError = error;
+          if (_rustCountdownEnabled) _rustCountdownError = error;
+          debugPrint(
+            'Rust EEW voice owner unavailable; EEW voice disabled: $error',
+          );
+        }
+      }
+      final owner = _rustEewVoiceReports;
+      if (_rustReportRequired && owner == null) {
+        _disableRustReportPolicy(
+          openError ?? StateError('Windows Rust EEW report owner unavailable'),
+        );
+      }
+      if (!_rustReportRequired &&
+          !_rustCountdownRequired &&
+          owner == null &&
+          (_rustReportPolicyEnabled || _rustCountdownEnabled)) {
+        final error =
+            openError ?? StateError('Rust EEW voice owner unavailable');
+        if (_rustReportPolicyEnabled) _rustReportError ??= error;
+        if (_rustCountdownEnabled) _rustCountdownError ??= error;
+        debugPrint(
+          'Rust EEW voice owner unavailable; EEW voice disabled: $error',
+        );
+      }
+      if (_rustCountdownRequired) {
+        try {
+          if (owner == null) {
+            throw openError ??
+                StateError('Windows Rust EEW countdown owner unavailable');
+          }
+          // Probe the scheduler independently of the older report ABI.
+          owner.countdownWake(events: const [], monotonicMs: 0, woke: false);
+        } catch (error) {
+          _rustCountdownError = error;
+          debugPrint(
+            'Windows Rust EEW countdown ABI unavailable; countdown voice disabled: $error',
+          );
+        }
+      }
+    }
     _diagnosticOwner = WeakReference(this);
     usgsShakeMap = shakeMapService ?? UsgsShakeMapService();
     usgsShakeMap.addListener(_onShakeMapChanged);
@@ -2493,10 +3187,14 @@ class QuakeProvider with ChangeNotifier {
       _jmaVolcanoPushEnabled = jmaVolcanoPushEnabled;
       _jmaVolcanoPushChanged = true;
     }
-    _loadWeatherLocalPrefs();
-    LocationService().positionListenable.addListener(_onUserLocationForWeather);
-    _startUnifiedEventsAfterSourcePrefs();
-    TtsService().speakingNotifier.addListener(_onJmaLpgmSpeechChanged);
+    if (webRuntimeStartupHistory == null) {
+      _loadWeatherLocalPrefs();
+      LocationService().positionListenable.addListener(
+        _onUserLocationForWeather,
+      );
+      _startUnifiedEventsAfterSourcePrefs();
+      TtsService().speakingNotifier.addListener(_onJmaLpgmSpeechChanged);
+    }
 
     _eqlist.onAnyUpdated = _rebuildFlat;
     _eqlist.onJmaObservedMapBindings = _nativeUnifiedEnabled
@@ -2507,15 +3205,16 @@ class QuakeProvider with ChangeNotifier {
               .upsertBucket(bucket, current, incoming, replayOnly: replayOnly)
         : null;
     _eqlist.onBucketUpsertAsync =
-        _nativeUnifiedEnabled && _nativeEventOwner.usesWorker
-        ? (bucket, current, incoming, replayOnly) =>
-              _nativeEventOwner.upsertBucketAsync(
-                bucket,
-                current,
-                incoming,
-                replayOnly: replayOnly,
-              )
-        : null;
+        isolatedCatalogUpsert ??
+        (_nativeUnifiedEnabled && _nativeEventOwner.usesWorker
+            ? (bucket, current, incoming, replayOnly) =>
+                  _nativeEventOwner.upsertBucketAsync(
+                    bucket,
+                    current,
+                    incoming,
+                    replayOnly: replayOnly,
+                  )
+            : null);
     _eqlist.onUsgsCurrentUpdated = _handleOfficialUsgsCurrent;
     _eqlist.onEmscCurrentUpdated = _handleOfficialEmscCurrent;
     _eqlist.onEmscStatusChanged = (connected) {
@@ -2549,6 +3248,13 @@ class QuakeProvider with ChangeNotifier {
     if (startCatalogServices) _scheduleEqlistStart();
     _rebuildFlat();
 
+    // The Web runtime binds one owner, not the Dart source and event buses.
+    if (webRuntimeStartupHistory != null) return;
+    _foregroundFeeds.bind(
+      SourceManager(),
+      hosted: BackgroundService().isAndroidConnectionHostedByForegroundService,
+      ready: false,
+    );
     _eventBusSubscription = QuakeEventBus().onNewEvent.listen(
       _handleNewQuake,
       onError: (e, stack) {
@@ -2722,7 +3428,9 @@ class QuakeProvider with ChangeNotifier {
       _loadBackgroundSeenState(),
       _eewHistoryRestore,
       _loadInitialDatabaseHistory(),
-    ]).whenComplete(() {
+    ]).whenComplete(() async {
+      if (_disposed) return;
+      if (_formalWebLiveRequested) await _startFormalWebLiveOwner();
       if (_disposed) return;
       if (_nativeUnifiedEnabled) _nativeEventOwner.send({'op': 'ready'});
       _subscribeUnifiedEvents();
@@ -2756,16 +3464,16 @@ class QuakeProvider with ChangeNotifier {
   Future<void> _loadEewHistory() async {
     final prefs = await SharedPreferences.getInstance();
     if (_disposed) return;
-    historyReplay.restoreTimelineLinked(
-      prefs.getBool(HistoryReplayController.timelinePreferenceKey) ?? false,
-    );
-    final maxPerSource = prefs.getInt(EewHistoryRetention.maxPerSourceKey);
-    _eewHistoryRetention = EewHistoryRetention(
-      maxPerSource: maxPerSource != null && maxPerSource > 0
-          ? maxPerSource
-          : EewHistoryRetention.defaultMaxPerSource,
-      keepForever: prefs.getBool(EewHistoryRetention.keepForeverKey) ?? false,
-    );
+    _readEewHistoryPreferences(prefs);
+    if (_webRuntimeStartupHistory case final load?) {
+      final groups = await load();
+      if (_disposed) return;
+      _eewHistory.addAll(groups);
+      _eewHistoryLoaded = true;
+      _eewHistoryRevision++;
+      _notifyHistorySlice();
+      return;
+    }
     final restoredRows =
         (await _eewHistoryStore.restoreForStartup(
               prefs,
@@ -2781,6 +3489,14 @@ class QuakeProvider with ChangeNotifier {
               ),
             )
             .toList(growable: false);
+    if (_formalWebLiveRequested) {
+      if (_disposed) return;
+      // Only disk I/O and existing access filtering above. The Rust actor
+      // sees the original saved rows and any already-arrived host groups.
+      _formalWebRestoredRows = restoredRows;
+      _eewHistoryLoaded = true;
+      return;
+    }
     if (_nativeUnifiedEnabled) {
       if (_disposed) return;
       _nativeStartupGroups = [...restoredRows, ..._eewHistory];
@@ -2802,6 +3518,33 @@ class QuakeProvider with ChangeNotifier {
         ],
         'context': _nativeUnifiedContext(),
       });
+      return;
+    }
+    if (_isolatedHistoryRestore case final restore?) {
+      final groups = await restore(
+        restoredRows,
+        List.unmodifiable(_eewHistory),
+        {..._nativeUnifiedContext(), 'historyLoaded': true},
+      );
+      if (_disposed) return;
+      await _isolatedStationArchiveSeed?.call(
+        groups,
+        _editionEewHistoryPreferenceKey,
+      );
+      if (_disposed) return;
+      _eewHistory
+        ..clear()
+        ..addAll(groups);
+      _eewHistoryLoaded = true;
+      _eewHistoryRevision++;
+      _notifyHistorySlice();
+      if (_isolatedUnifiedSubmit == null) {
+        _schedulePersistEewHistory();
+      } else {
+        // A combined session writes only in response to the same Rust owner's
+        // persist action, not via the legacy Dart debounce.
+        _isolatedUnifiedHistoryDirty = true;
+      }
       return;
     }
     final restored = restoredRows;
@@ -2888,10 +3631,16 @@ class QuakeProvider with ChangeNotifier {
     _notifyHistorySlice();
     _eewHistoryPersistTimer?.cancel();
     _eewHistoryPersistTimer = null;
-    await _queuePersistEewHistory();
+    await (_historySaveClock != null
+        ? _flushNativeHistory(HistorySaveSignal.flushAndCancelTimer)
+        : _queuePersistEewHistory());
   }
 
   void _schedulePersistEewHistory() {
+    if (_historySaveClock != null) {
+      _signalNativeHistory(HistorySaveSignal.report);
+      return;
+    }
     _eewHistoryPersistTimer?.cancel();
     _eewHistoryPersistTimer = Timer(const Duration(milliseconds: 250), () {
       _eewHistoryPersistTimer = null;
@@ -2900,6 +3649,8 @@ class QuakeProvider with ChangeNotifier {
   }
 
   Future<void> _queuePersistEewHistory() {
+    if (_historySaveClock != null)
+      return _flushNativeHistory(HistorySaveSignal.flush);
     _historyPersistRequested = true;
     if (_backgroundOwnsStationHistoryRecording) {
       // 录制窗口期间后台引擎独占 manifest/index 写入；本地 save 会把后台
@@ -2927,27 +3678,40 @@ class QuakeProvider with ChangeNotifier {
       final prefs = await SharedPreferences.getInstance();
       await _eewHistoryStore.save(prefs, List.of(_eewHistory));
       if (_disposed) continue;
-      var changed = false;
-      for (var i = 0; i < _eewHistory.length; i++) {
-        final released = _eewHistoryStore.releaseSavedFrames(
-          _eewHistory[i],
-          deferReports: _eewHistoryStore.supportsDeferredReports,
-        );
-        changed |= !identical(released, _eewHistory[i]);
-        if (_nativeUnifiedEnabled && !identical(released, _eewHistory[i])) {
-          _nativeEventOwner.rebindHistory(
-            _eewHistory[i].reports,
-            released.reports,
-          );
-        }
-        _eewHistory[i] = released;
-      }
-      if (changed) {
-        _eewHistoryRevision++;
-        historyReplay.refreshStoredSelection();
-        _notifyHistorySlice();
-      }
+      _releaseArchivedHistoryPayloads();
     } while (_historyPersistRequested);
+  }
+
+  Future<bool> _persistEewHistoryOnce() async {
+    await _eewHistoryRestore;
+    if (!_eewHistoryLoaded) return false;
+    final prefs = await SharedPreferences.getInstance();
+    await _eewHistoryStore.save(prefs, List.of(_eewHistory));
+    if (!_disposed) _releaseArchivedHistoryPayloads();
+    return true;
+  }
+
+  void _releaseArchivedHistoryPayloads() {
+    var changed = false;
+    for (var i = 0; i < _eewHistory.length; i++) {
+      final released = _eewHistoryStore.releaseSavedFrames(
+        _eewHistory[i],
+        deferReports: _eewHistoryStore.supportsDeferredReports,
+      );
+      changed |= !identical(released, _eewHistory[i]);
+      if (_nativeUnifiedEnabled && !identical(released, _eewHistory[i])) {
+        _nativeEventOwner.rebindHistory(
+          _eewHistory[i].reports,
+          released.reports,
+        );
+      }
+      _eewHistory[i] = released;
+    }
+    if (changed) {
+      _eewHistoryRevision++;
+      historyReplay.refreshStoredSelection();
+      _notifyHistorySlice();
+    }
   }
 
   void _captureHistoryReportsAt(int index) {
@@ -3094,88 +3858,15 @@ class QuakeProvider with ChangeNotifier {
 
     BackgroundService().requestInitialSourceState();
 
-    if (BackgroundService().isAndroidConnectionHostedByForegroundService) {
-      return;
-    }
-
+    final hosted =
+        BackgroundService().isAndroidConnectionHostedByForegroundService;
+    _foregroundFeeds.bind(SourceManager(), hosted: hosted, ready: true);
+    if (hosted) return;
     final wolfxService = SourceManager().getSource<WolfxService>();
     if (wolfxService != null) {
-      _unifiedSubscriptions.add(
-        wolfxService.onUnifiedEvent.listen(_handleUnifiedEvent),
-      );
-      _unifiedSubscriptions.add(
-        wolfxService.onTsunamiEvent.listen(_handleTsunamiEvent),
-      );
       wolfxService.onCencEqlistUpdated = _eqlist.updateCencList;
-      wolfxService.onJmaEqlistUpdated = (items) {
-        _eqlist.updateJmaList(items);
-      };
+      wolfxService.onJmaEqlistUpdated = _eqlist.updateJmaList;
     }
-
-    final fanService = SourceManager().getSource<FanService>();
-    if (fanService != null) {
-      _unifiedSubscriptions.add(
-        fanService.onUnifiedEvent.listen(_handleUnifiedEvent),
-      );
-    }
-
-    final fssnService = SourceManager().getSource<FssnService>();
-    if (fssnService != null) {
-      _unifiedSubscriptions.add(
-        fssnService.onUnifiedEvent.listen(_handleUnifiedEvent),
-      );
-    }
-
-    final p2pService = SourceManager().getSource<P2PQuakeService>();
-    if (p2pService != null) {
-      _unifiedSubscriptions.add(
-        p2pService.onUnifiedEvent.listen(_handleUnifiedEvent),
-      );
-    }
-
-    final globalQuakeService = SourceManager().getSource<GlobalQuakeService>();
-    if (globalQuakeService != null) {
-      _unifiedSubscriptions.add(
-        globalQuakeService.onUnifiedEvent.listen(_handleUnifiedEvent),
-      );
-    }
-    final sasmexService = SourceManager().getSource<SasmexService>();
-    final pewsEew = SourceManager().getSource<KmaPewsEewService>();
-    if (pewsEew != null) {
-      _unifiedSubscriptions.add(
-        pewsEew.onUnifiedEvent.listen(_handleUnifiedEvent),
-      );
-    }
-    final rhythmKmaEew = SourceManager().getSource<RhythmKmaEewService>();
-    if (rhythmKmaEew != null) {
-      _unifiedSubscriptions.add(
-        rhythmKmaEew.onUnifiedEvent.listen(_handleUnifiedEvent),
-      );
-    }
-    for (final rhythmJma in SourceManager().getSources<RhythmJmaService>()) {
-      _unifiedSubscriptions.add(
-        rhythmJma.onUnifiedEvent.listen(_handleUnifiedEvent),
-      );
-    }
-    if (sasmexService != null) {
-      _unifiedSubscriptions.add(
-        sasmexService.onUnifiedEvent.listen(_handleUnifiedEvent),
-      );
-    }
-    final jianIclService = SourceManager().getSource<JianIclService>();
-    if (jianIclService != null) {
-      _unifiedSubscriptions.add(
-        jianIclService.onUnifiedEvent.listen(_handleUnifiedEvent),
-      );
-    }
-    final chinaEewIclService = SourceManager().getSource<ChinaEewIclService>();
-    if (chinaEewIclService != null) {
-      _unifiedSubscriptions.add(
-        chinaEewIclService.onUnifiedEvent.listen(_handleUnifiedEvent),
-      );
-    }
-
-    _subscribeTsunamiEvents();
   }
 
   void _handleForegroundCmtList(Map<String, dynamic> payload) {
@@ -3356,8 +4047,11 @@ class QuakeProvider with ChangeNotifier {
     required bool isFirstLoad,
   }) {
     final event = _latestCmtCandidate(source, items);
-    if (event == null) return;
-    if (isFirstLoad) {
+    final action = source == 'jmaCmt' && NativeJmaCmtList.selectedByBuild
+        ? NativeJmaCmtList.publishAction(event != null, isFirstLoad)
+        : event == null ? 0 : isFirstLoad ? 1 : 2;
+    if (event == null || action == 0) return;
+    if (action == 1) {
       final bucket = _unifiedListBucket(event);
       if (bucket != null) {
         _eqlist.upsertBucketItem(bucket, _unifiedToListMessage(event));
@@ -3369,11 +4063,24 @@ class QuakeProvider with ChangeNotifier {
 
   static UnifiedQuakeData? _latestCmtCandidate(
     String source,
-    List<Map<String, dynamic>> items,
-  ) {
+    List<Map<String, dynamic>> items, {
+    bool? jmaCmtCandidateForTest,
+  }) {
+    final nativeJma = source == 'jmaCmt' && NativeJmaCmtList.supported &&
+        (jmaCmtCandidateForTest ?? NativeJmaCmtList.selectedByBuild);
+    if (nativeJma) {
+      final rows = items
+          .map((item) => QuakeEventAdapter.convert(source, item, 0,
+              jmaCmtCandidateForTest: true))
+          .whereType<UnifiedQuakeData>()
+          .toList();
+      final index = NativeJmaCmtList.latestIndex(rows.map((row) => row.originTime == null
+          ? -1 : QuakeTime.unifiedInstantUtc(row).millisecondsSinceEpoch).toList());
+      return index < 0 ? null : rows[index];
+    }
     final candidates =
         items
-            .map((item) => QuakeEventAdapter.convert(source, item, 0))
+            .map((item) => QuakeEventAdapter.convert(source, item, 0, jmaCmtCandidateForTest: false))
             .whereType<UnifiedQuakeData>()
             .toList()
           ..sort((a, b) {
@@ -3391,24 +4098,9 @@ class QuakeProvider with ChangeNotifier {
   @visibleForTesting
   static UnifiedQuakeData? latestCmtCandidateForTest(
     String source,
-    List<Map<String, dynamic>> items,
-  ) => _latestCmtCandidate(source, items);
-
-  void _subscribeTsunamiEvents() {
-    final p2pService = SourceManager().getSource<P2PQuakeService>();
-    if (p2pService != null) {
-      _unifiedSubscriptions.add(
-        p2pService.onTsunamiEvent.listen(_handleTsunamiEvent),
-      );
-    }
-
-    final fanService = SourceManager().getSource<FanService>();
-    if (fanService != null) {
-      _unifiedSubscriptions.add(
-        fanService.onTsunamiEvent.listen(_handleTsunamiEvent),
-      );
-    }
-  }
+    List<Map<String, dynamic>> items, {
+    bool? jmaCmtCandidateForTest,
+  }) => _latestCmtCandidate(source, items, jmaCmtCandidateForTest: jmaCmtCandidateForTest);
 
   void _handleTsunamiEvent(TsunamiMessage tsunami) {
     final previous = _currentTsunami(tsunami.source);
@@ -3895,6 +4587,10 @@ class QuakeProvider with ChangeNotifier {
   }
 
   String _unifiedEventKey(UnifiedQuakeData event) {
+    if (_formalWebLiveRequested) {
+      final key = _activeEventKeys[event];
+      if (key != null) return key;
+    }
     if (_nativeUnifiedEnabled) return _nativeEventOwner.key(event);
     if (event.isReplay)
       return '${event.source}|${_eewIdentities.resolve(event)}';
@@ -3903,11 +4599,46 @@ class QuakeProvider with ChangeNotifier {
   }
 
   final _cameraEewKeys = Expando<String>();
+  var _activeEventKeys = ActiveEventKeys<UnifiedQuakeData>.empty();
+  Map<
+    UnifiedQuakeData,
+    ({
+      Map<String, dynamic> fields,
+      int duration,
+      String? slot,
+      String? canonical,
+    })
+  >
+  _activePresentation = Map.identity();
+
+  @visibleForTesting
+  ({String? slot, String? canonical}) presentationIdentityForTest(
+    UnifiedQuakeData event,
+  ) => (
+    slot: _activePresentation[event]?.slot,
+    canonical: _activePresentation[event]?.canonical,
+  );
+
+  @visibleForTesting
+  ({String slot, String canonical}) ownIdentityQueriesForTest(
+    UnifiedQuakeData event,
+  ) => (
+    slot: _nativeEventOwner.query('slot', event: event) as String,
+    canonical: _nativeEventOwner.query('canonical', event: event) as String,
+  );
+
+  @visibleForTesting
+  bool hasPresentationSnapshotForTest(UnifiedQuakeData event) =>
+      _activePresentation.containsKey(event);
+
+  @visibleForTesting
+  String? activeCameraSnapshotKeyForTest(UnifiedQuakeData event) =>
+      _activeEventKeys[event];
 
   /// Keep the camera identity when admission replaces a bulletin, including
   /// a continuation accepted under a different delivery ID.
-  String cameraEewEventKey(UnifiedQuakeData event) =>
-      _cameraEewKeys[event] ??= _unifiedEventKey(event);
+  String cameraEewEventKey(UnifiedQuakeData event) => _cameraEewKeys[event] ??=
+      _activeEventKeys[event] ?? _unifiedEventKey(event);
 
   @visibleForTesting
   String unifiedEventKeyForTest(UnifiedQuakeData event) {
@@ -3926,7 +4657,8 @@ class QuakeProvider with ChangeNotifier {
 
   String _unifiedInfoSlotSource(UnifiedQuakeData event) {
     if (_nativeUnifiedEnabled)
-      return _nativeEventOwner.query('slot', event: event) as String;
+      return _activePresentation[event]?.slot ??
+          _nativeEventOwner.query('slot', event: event) as String;
     final agency = internationalCatalogSource(event.source);
     if (agency != null) return agency;
     if (event.isEew) return event.source;
@@ -3940,7 +4672,8 @@ class QuakeProvider with ChangeNotifier {
 
   String _unifiedCanonicalEventId(UnifiedQuakeData event) {
     if (_nativeUnifiedEnabled)
-      return _nativeEventOwner.query('canonical', event: event) as String;
+      return _activePresentation[event]?.canonical ??
+          _nativeEventOwner.query('canonical', event: event) as String;
     if (event.isEew) return _eewIdentities.resolve(event);
     if (!event.isEew && _unifiedInfoSlotSource(event) == 'jmaEqlist') {
       final originTime = event.originTime;
@@ -4270,7 +5003,7 @@ class QuakeProvider with ChangeNotifier {
 
   QuakeMessage _unifiedToListMessage(UnifiedQuakeData event) {
     final fallbackIntensity = _nativeUnifiedEnabled
-        ? _nativeEventOwner.messageFields(event)['fallbackIntensity'] as int
+        ? _nativePresentationFields(event)['fallbackIntensity'] as int
         : IntensityCalculator.calcCsisLevel(event.magnitude, event.depth, 0);
     return _unifiedToQuakeMessage(
       event,
@@ -4297,7 +5030,11 @@ class QuakeProvider with ChangeNotifier {
   }) {
     final source = _unifiedSourceType(event) ?? QuakeSourceType.cenc;
     final nativeFields = _nativeUnifiedEnabled
-        ? _nativeEventOwner.messageFields(event)
+        ? _nativePresentationFields(event)
+        : _isolatedUnifiedSubmit != null &&
+              _unifiedEvents.any((active) => identical(active, event))
+        ? _activePresentation[event]?.fields ??
+              (throw StateError('Missing Rust active presentation fields'))
         : null;
     final intensity = nativeFields != null
         ? nativeFields['reportedIntensity'] as int?
@@ -4420,11 +5157,10 @@ class QuakeProvider with ChangeNotifier {
   bool _isSameInfoBody(UnifiedQuakeData oldEvent, UnifiedQuakeData event) {
     if (_nativeUnifiedEnabled)
       return _nativeEventOwner.query(
-            'sameBody',
-            event: event,
-            previous: oldEvent,
-          )
-          as bool;
+        'sameBody',
+        event: event,
+        previous: oldEvent,
+      ) as bool;
     return _unifiedCanonicalEventId(oldEvent) ==
             _unifiedCanonicalEventId(event) &&
         oldEvent.titleText == event.titleText &&
@@ -4962,6 +5698,12 @@ class QuakeProvider with ChangeNotifier {
     return event.reviewType;
   }
 
+  @visibleForTesting
+  Future<void> upsertCatalogForTest(String bucket, QuakeMessage row) async {
+    _eqlist.upsertBucketItem(bucket, row);
+    await _eqlist.waitForBucketBindings();
+  }
+
   void _syncUnifiedToListBucket(UnifiedQuakeData event) {
     // 与参考项目一致：CENC 当前卡由 Wolfx/FAN setEqMessage 更新，
     // 历史列表只接受独立的 cenclist_response/HTTP 列表数据。
@@ -4979,11 +5721,10 @@ class QuakeProvider with ChangeNotifier {
   ) {
     if (_nativeUnifiedEnabled)
       return _nativeEventOwner.query(
-            'sameEew',
-            event: event,
-            previous: oldEvent,
-          )
-          as bool;
+        'sameEew',
+        event: event,
+        previous: oldEvent,
+      ) as bool;
     if (oldEvent.replaySessionId != event.replaySessionId) return false;
     if (!oldEvent.isEew || !event.isEew || oldEvent.source != event.source) {
       return false;
@@ -5036,11 +5777,10 @@ class QuakeProvider with ChangeNotifier {
   ) {
     if (_nativeUnifiedEnabled)
       return _nativeEventOwner.query(
-            'sameRevision',
-            event: event,
-            previous: oldEvent,
-          )
-          as bool;
+        'sameRevision',
+        event: event,
+        previous: oldEvent,
+      ) as bool;
     if (_isSameUnifiedEewEvent(oldEvent, event) &&
         isEewCancellationTransition(oldEvent, event)) {
       return true;
@@ -5097,11 +5837,60 @@ class QuakeProvider with ChangeNotifier {
       event.isEew &&
       event.isSnapshot;
 
+  Future<void> submitBoundWebEvent(UnifiedQuakeData event) {
+    final submit = _isolatedUnifiedSubmit;
+    if (_disposed || _webRuntimeStartupHistory == null || submit == null) {
+      return Future<void>.error(StateError('No bound Web runtime'));
+    }
+    return _submitWebEvent(submit, event);
+  }
+
+  Future<void> _submitWebEvent(
+    Future<void> Function(
+      UnifiedQuakeData,
+      Map<String, Object?>, {
+      required bool alreadyAccepted,
+      required bool suppressEffects,
+    })
+    submit,
+    UnifiedQuakeData event, {
+    bool alreadyAccepted = false,
+    bool suppressEffects = false,
+  }) async {
+    if (!AppEdition.allowsUnifiedSource(event.source)) return;
+    if (event.isEew && !isEewChannelEnabled(event.source)) return;
+    await submit(
+      event,
+      _nativeUnifiedContext(),
+      alreadyAccepted: alreadyAccepted,
+      suppressEffects: suppressEffects || _isWhewsKmaEewSnapshot(event),
+    );
+  }
+
   void _handleUnifiedEvent(
     UnifiedQuakeData event, {
     bool alreadyAccepted = false,
     bool suppressEffects = false,
   }) {
+    // The isolated startup port is not a complete live event session. Until
+    // unified admission is bound to its Rust owner, never add a Dart owner.
+    if (_disposed) return;
+    if (_isolatedUnifiedSubmit case final submit?) {
+      unawaited(
+        _submitWebEvent(
+          submit,
+          event,
+          alreadyAccepted: alreadyAccepted,
+          suppressEffects: suppressEffects,
+        ).catchError((Object error, StackTrace stack) {
+          debugPrint(
+            'QuakeProvider: Rust Web unified admission failed: $error',
+          );
+        }),
+      );
+      return;
+    }
+    if (_isolatedHistoryRestore != null) return;
     suppressEffects = suppressEffects || _isWhewsKmaEewSnapshot(event);
     // Unknown source contracts are kept in raw diagnostics only. Apply this
     // gate before either Dart or Rust unified pipelines so the native path
@@ -5109,6 +5898,10 @@ class QuakeProvider with ChangeNotifier {
     if (!AppEdition.allowsUnifiedSource(event.source)) return;
     if (event.isEew && !isEewChannelEnabled(event.source)) return;
     // Relay observations share the existing VXSE62 association path.
+    if (_formalWebLiveRequested) {
+      _formalSubmit(event, alreadyAccepted: alreadyAccepted, suppressEffects: suppressEffects);
+      return;
+    }
     final observedLpgm = event.jmaLpgmBulletin;
     if (event.isJmaLpgm && observedLpgm != null) {
       if (event.apiTypeLabel == 'Wolfx' && observedLpgm.isCanceled) {
@@ -5117,7 +5910,10 @@ class QuakeProvider with ChangeNotifier {
         final existingTime = existing?.freshnessTime;
         if (incomingTime != null &&
             (existingTime == null || !incomingTime.isBefore(existingTime))) {
-          acceptJmaLpgm(observedLpgm);
+          _cancelLiveLpgm(
+            observedLpgm,
+            silent: kIsWeb || suppressEffects || event.isSnapshot || event.isHistory,
+          );
         }
         return;
       }
@@ -5747,18 +6543,22 @@ class QuakeProvider with ChangeNotifier {
   ///
   /// 通知数据直接使用经过 [QuakeProvider] 统一处理后的 [UnifiedQuakeData]，
   /// 本地烈度也基于该事件实时计算，不依赖前台 UI 状态。
-  /// Android 前台服务可直接通知；仅服务通知未就绪时由主 isolate 兜底。
+  /// Android 后台通知由托管 Rust 独占决策与投递（包括初始化失败后的显式
+  /// 不可用状态），主进程不得再经 Dart 静默判定或投递；非 Android 平台保留
+  /// 既有主 isolate 兜底行为。
   void _triggerBackgroundNotification(UnifiedQuakeData event, bool isUpdate) {
-    if (!BackgroundService().isBackgroundHandlingEnabled) return;
-    if (!BackgroundService().isInBackground) return;
-    if (BackgroundService().foregroundNotificationsReady) return;
+    final background = BackgroundService();
+    if (!background.isBackgroundHandlingEnabled) return;
+    if (background.backgroundNotificationsOwnedByHostedRust) return;
+    if (!background.isInBackground) return;
+    if (background.foregroundNotificationsReady) return;
     if (event.isEew) {
-      BackgroundService().showEewNotification(
+      background.showEewNotification(
         event,
         localIntensity: _computeLocalIntensityForEvent(event),
       );
     } else if (!isUpdate) {
-      BackgroundService().showReportNotification(event);
+      background.showReportNotification(event);
     }
   }
 
@@ -5769,6 +6569,197 @@ class QuakeProvider with ChangeNotifier {
   double _computeLocalIntensityForEvent(UnifiedQuakeData event) {
     return backgroundLocalIntensityForEvent(event);
   }
+
+  /// Receives only Rust-selected views and effect intents for an isolated
+  /// session. The caller supplies the host effect callback; this branch must
+  /// not start the Dart announcer, countdown, recorder, or background policy.
+  void acceptIsolatedUnifiedBatch(
+    Map<String, dynamic> batch,
+    Map<int, UnifiedQuakeData> pool, {
+    required void Function(UnifiedQuakeData, bool isUpdate) effect,
+    Future<Map<String, List<String>>> Function()? exportPreferences,
+    void Function(UnifiedQuakeData, ObsUnifiedEventPhase)? obsLifecycle,
+    void Function(WebStationRecorderIntent)? recorder,
+  }) {
+    if (_disposed || _isolatedUnifiedSubmit == null) return;
+    final display = batch['jmaLpgmDisplay'] as Map;
+    final active = [
+      for (final token in display['active'] as List) pool[token]!,
+    ];
+    final previous = _unifiedEvents;
+    final changed =
+        previous.length != active.length ||
+        previous.indexed.any((row) => !identical(row.$2, active[row.$1]));
+    if (changed) {
+      _unifiedEvents
+        ..clear()
+        ..addAll(active);
+      _currentUnifiedIndex = active.isEmpty
+          ? 0
+          : _currentUnifiedIndex.clamp(0, active.length - 1);
+    }
+    _bindRustActivePresentation(batch, pool, keepUnchangedPresentation: true);
+    final oldLinks = Map.of(_jmaLpgmDisplayLinks);
+    if (batch['webLpgmCompanions'] case final List rows) {
+      _jmaLpgmCompanions
+        ..clear()
+        ..addEntries(
+          rows.cast<List>().map(
+            (row) => MapEntry(row[0] as String, pool[row[1]]!.jmaLpgmBulletin!),
+          ),
+        );
+    }
+    _jmaLpgmDisplayLinks.clear();
+    for (final row in (display['links'] as List? ?? const [])) {
+      final bulletin = pool[row['companion']]!.jmaLpgmBulletin!;
+      final retained = _jmaLpgmCompanions[bulletin.eventId] ?? bulletin;
+      for (final token in row['information'] as List) {
+        _jmaLpgmDisplayLinks[pool[token]!] = (
+          bulletin: retained,
+          showRegions: row['showRegions'] as bool,
+        );
+      }
+    }
+    final linksChanged =
+        oldLinks.length != _jmaLpgmDisplayLinks.length ||
+        oldLinks.entries.any(
+          (row) => _jmaLpgmDisplayLinks[row.key] != row.value,
+        );
+    if (changed || linksChanged) {
+      _unifiedMapRevision++;
+      _notifyNativeUnifiedListeners();
+    }
+    var historyChanged = false;
+    var persist = false;
+    final obsByAction = <int, List<List>>{};
+    if (batch['obsIntents'] case final List intents when obsLifecycle != null) {
+      for (final row in intents.cast<List>()) {
+        (obsByAction[row[0] as int] ??= []).add(row);
+      }
+    }
+    for (final (actionIndex, raw)
+        in (batch['actions'] as List).cast<List>().indexed) {
+      for (final row in obsByAction[actionIndex] ?? const []) {
+        obsLifecycle!(
+          pool[row[1]]!,
+          ObsUnifiedEventPhase.values.byName(row[2] as String),
+        );
+        if (_disposed) return;
+      }
+      switch (raw[0]) {
+        case 'effects':
+          effect(pool[raw[1]]!, raw[2] as bool);
+        case 'history':
+          final oldIndex = raw[1] as int?;
+          final records = [for (final id in raw[3] as List) pool[id]!];
+          if (oldIndex == null) {
+            _eewHistory.insert(
+              0,
+              EewEventGroup(
+                eventId: records.first.eventId,
+                reports: records,
+                firstArrivedAt: records.first.arrivedAt!,
+              ),
+            );
+          } else {
+            _eewHistory[oldIndex] = _eewHistory[oldIndex].copyWith(
+              reports: records,
+            );
+          }
+          _captureHistoryReportsAt(oldIndex ?? 0);
+          historyChanged = true;
+        case 'historyOrder':
+          final groups = [
+            for (final index in raw[1] as List) _eewHistory[index as int],
+          ];
+          _eewHistory
+            ..clear()
+            ..addAll(groups);
+          historyChanged = true;
+        case 'removed':
+          final endedAt = DateTime.fromMicrosecondsSinceEpoch(
+            batch['nowUs'] as int,
+            isUtc: true,
+          );
+          for (final index in (raw[3] as List).cast<int>()) {
+            _eewHistory[index] = _eewHistory[index].copyWith(
+              captureEndedAt: endedAt,
+            );
+            historyChanged = true;
+          }
+        case 'persist':
+          persist = true;
+      }
+      if (_disposed) return;
+    }
+    if (historyChanged) {
+      _isolatedUnifiedHistoryDirty = true;
+      _eewHistoryRevision++;
+      _notifyHistorySlice();
+    }
+    if (batch['recorderIntent'] case final Map intent when recorder != null) {
+      recorder(WebStationRecorderIntent.decode(intent, pool));
+    }
+    if (persist && exportPreferences != null) {
+      _enqueueIsolatedUnifiedStorage(exportPreferences);
+    }
+  }
+
+  /// Apply the matching Rust ACK; this is storage, not admission policy.
+  void acceptIsolatedStationArchiveFrame(
+    StationHistoryFrame frame,
+    List<({String source, String eventId})> targets,
+  ) {
+    if (_disposed || _isolatedStationArchiveSeed == null) return;
+    var changed = false;
+    for (final target in targets) {
+      final index = _eewHistory.indexWhere(
+        (group) =>
+            group.eventId == target.eventId &&
+            group.latest.source == target.source,
+      );
+      if (index < 0)
+        continue; // Expired retention row, not a replacement group.
+      _eewHistory[index] = _eewHistoryStore.acceptFrame(
+        _eewHistory[index],
+        frame,
+      );
+      changed = true;
+    }
+    if (changed) _isolatedUnifiedHistoryDirty = true;
+  }
+
+  // One ordered host writer consumes the Worker checkpoint. The file/index
+  // helper and browser preferences are separate stores, not an atomic DB.
+  void _enqueueIsolatedUnifiedStorage(
+    Future<Map<String, List<String>>> Function() exportPreferences,
+  ) {
+    final history = _isolatedUnifiedHistoryDirty ? List.of(_eewHistory) : null;
+    _isolatedUnifiedHistoryDirty = false;
+    final write = _isolatedUnifiedStorage.then((_) async {
+      await _eewHistoryRestore;
+      final rows = await exportPreferences();
+      if (_disposed) return;
+      final prefs = await SharedPreferences.getInstance();
+      if (_disposed) return;
+      if (history != null) await _eewHistoryStore.save(prefs, history);
+      for (final entry in rows.entries) {
+        if (!await prefs.setStringList(entry.key, entry.value)) {
+          throw StateError('Rust unified preference save failed: ${entry.key}');
+        }
+      }
+    });
+    _isolatedUnifiedStorage = write.catchError((
+      Object error,
+      StackTrace stack,
+    ) {
+      _isolatedUnifiedHistoryDirty |= history != null;
+      debugPrint('QuakeProvider: Rust Web unified checkpoint failed: $error');
+    });
+  }
+
+  @visibleForTesting
+  Future<void> get isolatedUnifiedStorageForTest => _isolatedUnifiedStorage;
 
   @visibleForTesting
   void handleUnifiedEventForTest(
@@ -5889,11 +6880,10 @@ class QuakeProvider with ChangeNotifier {
   ) {
     if (_nativeUnifiedEnabled)
       return _nativeEventOwner.query(
-            'sameInfo',
-            event: event,
-            previous: oldEvent,
-          )
-          as bool;
+        'sameInfo',
+        event: event,
+        previous: oldEvent,
+      ) as bool;
     if (oldEvent.isEew || event.isEew) return false;
     if (_unifiedInfoSlotSource(oldEvent) != _unifiedInfoSlotSource(event)) {
       return false;
@@ -5923,9 +6913,8 @@ class QuakeProvider with ChangeNotifier {
     final newOrigin = event.originTime;
     if (oldOrigin != null && newOrigin != null) {
       if (_unifiedInfoSlotSource(event) == 'emsc') {
-        return QuakeTime.unifiedInstantUtc(
-          event,
-        ).isAfter(QuakeTime.unifiedInstantUtc(oldEvent));
+        return QuakeTime.unifiedInstantUtc(event)
+            .isAfter(QuakeTime.unifiedInstantUtc(oldEvent));
       }
       return newOrigin.isAfter(oldOrigin);
     }
@@ -5969,8 +6958,206 @@ class QuakeProvider with ChangeNotifier {
   ///
   /// SREV 提示音由 [NotificationService] 按用户开关统一播放，避免同一报
   /// 在 Provider 与通知服务中各创建一个播放器。
+  NativeEewVoiceReports? _rustEewVoiceReports;
+  late final bool _rustReportPolicyEnabled;
+  late final bool _rustReportRequired;
+  Object? _rustReportError;
+  Object? _rustJmaTextError;
+  Object? _rustSasmexTextError;
+  Object? _rustAndroidEewTextError;
+  Object? get rustReportError => _rustReportError;
+
+  NativeEewVoiceReports? get _rustReportPolicy =>
+      _rustReportPolicyEnabled && _rustReportError == null
+      ? _rustEewVoiceReports
+      : null;
+
+  @visibleForTesting
+  bool get usesRustEewVoiceReports => _rustReportPolicy != null;
+
+  void _disableRustReportPolicy(Object error) {
+    _rustReportError = error;
+    debugPrint(
+      'Windows Rust EEW report selection unavailable; report voice disabled: $error',
+    );
+  }
+
+  late final bool _rustCountdownEnabled;
+  late final bool _rustCountdownRequired;
+  late final _countdownStopwatch = clock.stopwatch()..start();
+  final ({double latitude, double longitude})? Function()?
+  _countdownReceiverForTest;
+  Object? _rustCountdownError;
+  Object? get rustCountdownError => _rustCountdownError;
+
+  NativeEewVoiceReports? get _rustCountdownPolicy =>
+      _rustCountdownEnabled && _rustCountdownError == null
+      ? _rustEewVoiceReports
+      : null;
+
+  @visibleForTesting
+  bool get usesRustEewCountdown => _rustCountdownPolicy != null;
+
+  // Test seam: lets a Windows host exercise the Android foreground JMA
+  // information route without changing the production platform gate.
+  @visibleForTesting
+  bool? debugAndroidOverride;
+  bool get _isAndroidHost =>
+      !kIsWeb && (debugAndroidOverride ?? Platform.isAndroid);
+
+  // The cancellation may reuse a report number or arrive from two feeds
+  // with different serials. Give the speech queue one stable, distinct key.
+  String _informationSpeechKey(UnifiedQuakeData event) =>
+      event.isJmaLpgm && event.isCanceled && !event.isReplay
+          ? 'jmaLpgm|${event.eventId.trim()}:cancel'
+          : _unifiedEventKey(event);
+
   void _announceUnifiedEvent(UnifiedQuakeData event, {required bool isFirst}) {
     if (event.isEew) {
+      final owner = _rustReportPolicy;
+      if (owner != null) {
+        final phaseInput = event.isCanceled ? 'cancel' : 'update';
+        // Normal JMA EEW uses reported shindo directly; legacy mixed-scale
+        // or volcano records are outside this source-specific text contract.
+        final nativeJmaText =
+            !kIsWeb &&
+            Platform.isWindows &&
+            event.source == 'jmaEew' &&
+            (event.useShindo || event.isCanceled) &&
+            event.volcanoEvent == null;
+        // Only official Rhythm relay events have the original SASMEX
+        // reported-intensity behavior, also for replay.
+        final nativeSasmexText =
+            !kIsWeb &&
+            Platform.isWindows &&
+            event.source == 'sasmex' &&
+            event.origin == 8 &&
+            event.apiTypeLabel == 'Rhythm' &&
+            event.volcanoEvent == null;
+        final androidTextRoute = _isAndroidHost;
+        if (nativeJmaText && _rustJmaTextError != null ||
+            nativeSasmexText && _rustSasmexTextError != null ||
+            androidTextRoute && _rustAndroidEewTextError != null) {
+          return;
+        }
+        final nativeText = nativeJmaText || nativeSasmexText;
+        final rawVoiceFields = nativeText
+            ? <String, Object?>{
+                'hypocenter': event.hypocenter,
+                'magnitude': event.magnitude.isFinite
+                    ? event.magnitude
+                    : event.magnitude.toString(),
+                'maxIntensity': event.maxIntensity,
+                'useShindo': event.useShindo,
+              }
+            : null;
+        final androidFields = androidTextRoute
+            ? <String, Object?>{
+                'source': event.source,
+                'hypocenter': event.displayHypocenter,
+                'magnitude': event.magnitude.isFinite
+                    ? event.magnitude
+                    : event.magnitude.toString(),
+                'maxIntensity': event.maxIntensity,
+                'useShindo': event.useShindo,
+                'intensity': effectiveEewIntensityText(event),
+                'isWarn': event.isWarn,
+                'volcano': event.volcanoEvent == null
+                    ? null
+                    : {'displayLocation': event.volcanoEvent!.displayLocation},
+              }
+            : null;
+        final body = nativeText || androidTextRoute
+            ? ''
+            : AlertVoiceHelper.generateUnifiedEventText(
+                event,
+                phase: phaseInput,
+              );
+        NativeEewVoiceRequest? request;
+        try {
+          request = androidTextRoute
+              ? owner.announceAndroidText(
+                  eventKey: _unifiedEventKey(event),
+                  replayId: event.replaySessionId,
+                  isCanceled: event.isCanceled,
+                  isFinal: event.isFinal,
+                  report: event.reportNumText,
+                  warnArea: event.warnArea,
+                  intensity: effectiveEewIntensityText(event),
+                  classification: effectiveEewClassName(event),
+                  warn: effectiveEewWarn(event),
+                  first: isFirst,
+                  androidText: androidFields!,
+                )
+              : owner.announce(
+                  eventKey: _unifiedEventKey(event),
+                  replayId: event.replaySessionId,
+                  isCanceled: event.isCanceled,
+                  isFinal: event.isFinal,
+                  report: event.reportNumText,
+                  warnArea: event.warnArea,
+                  intensity: nativeText ? '' : effectiveEewIntensityText(event),
+                  classification: nativeText
+                      ? event.className
+                      : effectiveEewClassName(event),
+                  warn: nativeText ? event.isWarn : effectiveEewWarn(event),
+                  body: body,
+                  first: isFirst,
+                  jmaText: nativeJmaText ? rawVoiceFields : null,
+                  sasmexText: nativeSasmexText ? rawVoiceFields : null,
+                );
+        } catch (error) {
+          if (androidTextRoute) {
+            _rustAndroidEewTextError = error;
+            debugPrint(
+              'Android Rust EEW speech text unavailable; EEW voice disabled: $error',
+            );
+            return;
+          }
+          if (!_rustReportRequired) rethrow;
+          if (nativeJmaText) {
+            _rustJmaTextError = error;
+            debugPrint(
+              'Windows Rust JMA EEW speech text unavailable; JMA voice disabled: $error',
+            );
+          } else if (nativeSasmexText) {
+            _rustSasmexTextError = error;
+            debugPrint(
+              'Windows Rust SASMEX EEW speech text unavailable; SASMEX voice disabled: $error',
+            );
+          } else {
+            _disableRustReportPolicy(error);
+          }
+          return;
+        }
+        if (request != null) {
+          if (androidTextRoute) {
+            // The Rust owner already applied the kind phase to volcano copy.
+            TtsService().queueAndroidEewReport(
+              key: request.key,
+              kind: _eewSpeechKind(request.kind),
+              dedupeKey: request.dedupe,
+              body: request.body,
+            );
+          } else {
+            TtsService().speakEew(
+              // Ordinary EEW copy is phase-independent. Retain the legacy
+              // display text path for unusual events also tagged as volcano.
+              event.volcanoEvent == null
+                  ? request.body
+                  : AlertVoiceHelper.generateUnifiedEventText(
+                      event,
+                      phase: request.kind,
+                    ),
+              eventKey: request.key,
+              dedupeKey: request.dedupe,
+              kind: _eewSpeechKind(request.kind),
+            );
+          }
+        }
+        return;
+      }
+      if (_rustReportPolicyEnabled) return;
       final eewKey = _eewVoiceKey(event);
       if (event.isCanceled) {
         _speakUnifiedEvent(event, phase: 'cancel', isUpdate: false);
@@ -6001,6 +7188,132 @@ class QuakeProvider with ChangeNotifier {
       return;
     }
 
+    if (_isAndroidHost &&
+        event.source == 'jmaEqlist' &&
+        event.useShindo &&
+        !event.isJmaLpgm &&
+        event.volcanoEvent == null &&
+        !event.titleText.contains('遠地噴火')) {
+      TtsService().queueAndroidJmaInformation(
+        key: _unifiedEventKey(event),
+        source: event.source,
+        title: event.titleText,
+        report: event.reportNumText,
+        hypocenter: event.hypocenter,
+        magnitude: event.magnitude,
+        depth: event.depth,
+        maxIntensity: event.maxIntensity,
+        useShindo: event.useShindo,
+        isJmaLpgm: event.isJmaLpgm,
+        isCanceled: event.isCanceled,
+        warnArea: event.warnArea,
+        volcanoDisplayLocation: event.volcanoEvent?.displayLocation,
+        isFirst: isFirst,
+      );
+      return;
+    }
+    if (_isAndroidHost &&
+        event.volcanoEvent == null &&
+        !event.titleText.contains('遠地噴火') &&
+        (event.source == 'jmaLpgm' ||
+            (event.source == 'jmaEqlist' && event.isJmaLpgm))) {
+      TtsService().queueAndroidJmaLpgmInformation(
+        key: _informationSpeechKey(event),
+        source: event.source,
+        title: event.titleText,
+        report: event.isCanceled && !event.isReplay ? '' : event.reportNumText,
+        hypocenter: event.hypocenter,
+        magnitude: event.magnitude,
+        depth: event.depth,
+        maxIntensity: event.maxIntensity,
+        useShindo: event.useShindo,
+        isJmaLpgm: event.isJmaLpgm,
+        isCanceled: event.isCanceled,
+        warnArea: event.warnArea,
+        isFirst: isFirst,
+      );
+      return;
+    }
+    if (_isAndroidHost &&
+        event.source == 'jmaEqlist' &&
+        !event.isJmaLpgm &&
+        event.volcanoEvent == null &&
+        event.titleText.contains('遠地噴火')) {
+      TtsService().queueAndroidJmaFarEruptionInformation(
+        key: _unifiedEventKey(event),
+        source: event.source,
+        title: event.titleText,
+        report: event.reportNumText,
+        hypocenter: event.hypocenter,
+        magnitude: event.magnitude,
+        depth: event.depth,
+        maxIntensity: event.maxIntensity,
+        useShindo: event.useShindo,
+        isJmaLpgm: event.isJmaLpgm,
+        isCanceled: event.isCanceled,
+        warnArea: event.warnArea,
+        isFirst: isFirst,
+      );
+      return;
+    }
+    if (_isAndroidHost && _rustReportPolicyEnabled) {
+      final isEmsc = _unifiedInfoSlotSource(event) == 'emsc';
+      TtsService().queueAndroidInformation(
+        key: _unifiedEventKey(event),
+        source: event.source,
+        title: event.titleText,
+        report: event.reportNumText,
+        hypocenter: event.displayHypocenter,
+        magnitude: event.magnitude,
+        depth: event.depth,
+        maxIntensity: event.maxIntensity,
+        useShindo: event.useShindo,
+        isJmaLpgm: event.isJmaLpgm,
+        isCanceled: event.isCanceled,
+        warnArea: event.warnArea,
+        volcanoDisplayLocation: event.volcanoEvent?.displayLocation,
+        isFirst: isFirst,
+        eventKey: isEmsc ? _unifiedEventKey(event) : null,
+        isCurrent: isEmsc
+            ? () =>
+                  !_disposed &&
+                  _unifiedEvents.any(
+                    (current) =>
+                        _unifiedEventKey(current) == _unifiedEventKey(event) &&
+                        _remainingUnifiedDisplaySeconds(current) > 0,
+                  )
+            : null,
+      );
+      return;
+    }
+    if (_rustReportPolicyEnabled &&
+        !kIsWeb &&
+        Platform.isWindows &&
+        event.source == 'jmaEqlist' &&
+        event.useShindo &&
+        !event.isJmaLpgm &&
+        event.volcanoEvent == null &&
+        !event.titleText.contains('遠地噴火')) {
+      TtsService().queueWindowsJmaInformation(
+        key: _unifiedEventKey(event),
+        source: event.source,
+        title: event.titleText,
+        report: event.reportNumText,
+        useShindo: event.useShindo,
+        isLpgm: event.isJmaLpgm,
+        isVolcano: event.volcanoEvent != null,
+        isFirst: isFirst,
+        firstBody: AlertVoiceHelper.generateUnifiedEventText(
+          event,
+          phase: 'first',
+        ),
+        updateBody: AlertVoiceHelper.generateUnifiedEventText(
+          event,
+          phase: 'update',
+        ),
+      );
+      return;
+    }
     _speakUnifiedEvent(
       event,
       phase: isFirst ? 'first' : 'update',
@@ -6018,14 +7331,7 @@ class QuakeProvider with ChangeNotifier {
         ? phase
         : '${phase}_${event.reportNumText.trim()}';
     if (event.isEew) {
-      final kind = switch (phase) {
-        'first' => EewSpeechKind.first,
-        'warn' => EewSpeechKind.warn,
-        'caution' => EewSpeechKind.caution,
-        'final' => EewSpeechKind.finalReport,
-        'cancel' => EewSpeechKind.cancel,
-        _ => EewSpeechKind.update,
-      };
+      final kind = _eewSpeechKind(phase);
       TtsService().speakEew(
         text,
         eventKey: _eewVoiceKey(event),
@@ -6036,7 +7342,9 @@ class QuakeProvider with ChangeNotifier {
       final isEmsc = _unifiedInfoSlotSource(event) == 'emsc';
       TtsService().speakEvent(
         text,
-        dedupeKey: '${_unifiedEventKey(event)}:$reportKey',
+        dedupeKey: event.isJmaLpgm && event.isCanceled && !event.isReplay
+            ? _informationSpeechKey(event)
+            : '${_unifiedEventKey(event)}:$reportKey',
         eventKey: isEmsc ? _unifiedEventKey(event) : null,
         isCurrent: isEmsc
             ? () =>
@@ -6052,6 +7360,15 @@ class QuakeProvider with ChangeNotifier {
       );
     }
   }
+
+  static EewSpeechKind _eewSpeechKind(String phase) => switch (phase) {
+    'first' => EewSpeechKind.first,
+    'warn' => EewSpeechKind.warn,
+    'caution' => EewSpeechKind.caution,
+    'final' => EewSpeechKind.finalReport,
+    'cancel' => EewSpeechKind.cancel,
+    _ => EewSpeechKind.update,
+  };
 
   String _eewVoiceKey(UnifiedQuakeData event) {
     final key = _unifiedEventKey(event);
@@ -6085,9 +7402,19 @@ class QuakeProvider with ChangeNotifier {
 
   void _clearEewVoice(UnifiedQuakeData event) {
     final key = _eewVoiceKey(event);
-    _eewVoiceSnapshots.remove(key);
-    _eewWarnAnnouncementIds.remove(key);
-    _eewCautionAnnouncementIds.remove(key);
+    final owner = _rustReportPolicy;
+    if (owner != null) {
+      try {
+        owner.forget(_unifiedEventKey(event), event.replaySessionId);
+      } catch (error) {
+        if (!_rustReportRequired) rethrow;
+        _disableRustReportPolicy(error);
+      }
+    } else if (!_rustReportRequired) {
+      _eewVoiceSnapshots.remove(key);
+      _eewWarnAnnouncementIds.remove(key);
+      _eewCautionAnnouncementIds.remove(key);
+    }
     TtsService().discardEew(key);
   }
 
@@ -6155,18 +7482,6 @@ class QuakeProvider with ChangeNotifier {
       distance,
     );
     return csis >= _unifiedCountdownStrongCsisThreshold;
-  }
-
-  bool _hasStrongLocalIntensityForUnifiedCountdownAtCurrentLocation(
-    UnifiedQuakeData event,
-  ) {
-    final position = LocationService().currentPosition;
-    if (position == null) return false;
-    return _hasStrongLocalIntensityForUnifiedCountdown(
-      event,
-      userLat: position.latitude,
-      userLng: position.longitude,
-    );
   }
 
   @visibleForTesting
@@ -6242,14 +7557,19 @@ class QuakeProvider with ChangeNotifier {
 
   void _ensureUnifiedCountdownVoiceTimer() {
     if (_disposed) return;
+    if (_rustCountdownPolicy != null) {
+      if (_syncRustCountdownWake(woke: false)) _updateUnifiedCountdownVoice();
+      return;
+    }
+    // If the entire unified native owner is unavailable, its separate
+    // compatibility expiry scan still runs. It cannot speak a countdown.
+    if (_rustCountdownEnabled && _nativeUnifiedEnabled) return;
 
     final activeKeys = _unifiedEvents
         .where((event) => event.isEew)
         .map(_unifiedEventKey)
         .toSet();
-    _unifiedCountdownLastSpokenSeconds.removeWhere(
-      (key, _) => !activeKeys.contains(key),
-    );
+    _pruneVoiceCountdowns(activeKeys);
 
     if (activeKeys.isEmpty) {
       _unifiedCountdownVoiceTimer?.cancel();
@@ -6264,38 +7584,166 @@ class QuakeProvider with ChangeNotifier {
     );
   }
 
+  // Flutter transports a one-shot wake only. Rust decides whether to keep
+  // waking and preserves the original cadence between arriving reports.
+  bool _syncRustCountdownWake({required bool woke}) {
+    final policy = _rustCountdownPolicy;
+    if (_disposed || policy == null) return false;
+    final deadline = policy.countdownWake(
+      events: _unifiedEvents.map(
+        (event) => {'key': _unifiedEventKey(event), 'isEew': event.isEew},
+      ),
+      monotonicMs: _countdownStopwatch.elapsedMilliseconds,
+      woke: woke,
+    );
+    _unifiedCountdownVoiceTimer?.cancel();
+    _unifiedCountdownVoiceTimer = null;
+    if (deadline == null) return false;
+    final remaining = deadline - _countdownStopwatch.elapsedMilliseconds;
+    _unifiedCountdownVoiceTimer = Timer(
+      Duration(milliseconds: remaining > 0 ? remaining : 0),
+      () {
+        if (_countdownStopwatch.elapsedMilliseconds < deadline) {
+          _syncRustCountdownWake(woke: false);
+        } else if (_syncRustCountdownWake(woke: true)) {
+          _updateUnifiedCountdownVoice();
+        }
+      },
+    );
+    return true;
+  }
+
   void _updateUnifiedCountdownVoice() {
     if (_disposed) return;
     _removeExpiredUnifiedEewEvents();
     if (_disposed) return;
-    final selected = currentUnifiedEvent;
+    final liveSite = LocationService().currentPosition;
+    final testSite = _countdownReceiverForTest?.call();
+    _tickUnifiedCountdown(
+      _unifiedEvents,
+      _unifiedEvents.isEmpty ? null : _currentUnifiedIndex,
+      testSite?.latitude ?? liveSite?.latitude,
+      testSite?.longitude ?? liveSite?.longitude,
+      _eewClock(),
+    );
+  }
+
+  void _pruneVoiceCountdowns(Set<String> activeKeys) {
+    final policy = _rustCountdownPolicy;
+    if (policy != null) {
+      policy.pruneCountdowns(activeKeys);
+    } else if (!_rustCountdownEnabled) {
+      _unifiedCountdownLastSpokenSeconds.removeWhere(
+        (key, _) => !activeKeys.contains(key),
+      );
+    }
+  }
+
+  @visibleForTesting
+  void tickUnifiedCountdownForTest(
+    List<UnifiedQuakeData> events,
+    int? selectedIndex,
+    double? userLat,
+    double? userLng,
+    DateTime now,
+  ) {
+    _pruneVoiceCountdowns(
+      events.where((event) => event.isEew).map(_unifiedEventKey).toSet(),
+    );
+    _tickUnifiedCountdown(events, selectedIndex, userLat, userLng, now);
+  }
+
+  void _tickUnifiedCountdown(
+    List<UnifiedQuakeData> events,
+    int? selectedIndex,
+    double? userLat,
+    double? userLng,
+    DateTime now,
+  ) {
+    final policy = _rustCountdownPolicy;
+    if (policy != null) {
+      double? finite(double? value) => value?.isFinite == true ? value : null;
+      final count = policy.countdown(
+        events: [
+          for (final event in events)
+            {
+              'key': _unifiedEventKey(event),
+              'event': {
+                'isEew': event.isEew,
+                'isCanceled': event.isCanceled,
+                'source': event.source,
+                'origin': event.origin,
+                'isSnapshot': event.isSnapshot,
+                'timeZone': event.timeZone,
+                'useShindo': event.useShindo,
+                'originTime': event.originTime?.toIso8601String(),
+                'lat': finite(event.lat),
+                'lng': finite(event.lng),
+                'depth': finite(event.depth),
+                'magnitude': finite(event.magnitude),
+                r'$replaySessionId': event.replaySessionId,
+                r'$replayOffsetUs': event.replayClockOffset.inMicroseconds,
+              },
+            },
+        ],
+        selected: selectedIndex,
+        latitude: finite(userLat),
+        longitude: finite(userLng),
+        now: now,
+        tablesReady: TravelTimeService().isLoaded,
+      );
+      if (count != null) {
+        if (count.seconds == 0) {
+          TtsService().speakArrival(count.key);
+        } else {
+          TtsService().speakCountdown(count.key, count.seconds);
+        }
+      }
+      return;
+    }
+    if (_rustCountdownEnabled) return;
+    final selected = selectedIndex == null || selectedIndex >= events.length
+        ? null
+        : events[selectedIndex];
     final event = selected?.isReplay == true
-        ? (_unifiedEvents.where((e) => e.isEew && !e.isReplay).firstOrNull ??
-              selected)
+        ? (events.where((e) => e.isEew && !e.isReplay).firstOrNull ?? selected)
         : selected;
     if (event == null ||
         !event.isEew ||
         event.isCanceled ||
-        _isWhewsKmaEewSnapshot(event)) {
+        _isWhewsKmaEewSnapshot(event) ||
+        userLat == null ||
+        userLng == null) {
       return;
     }
 
-    final countdown = unifiedSCountdown(event);
-    if (countdown == null) return;
-
-    if (!_hasStrongLocalIntensityForUnifiedCountdownAtCurrentLocation(event)) {
+    final countdown = _calculateUnifiedSCountdown(
+      event,
+      userLat: userLat,
+      userLng: userLng,
+      elapsedSeconds: QuakeTime.calcPassedSecondsUnified(event, now: now),
+    );
+    if (countdown == null ||
+        !_hasStrongLocalIntensityForUnifiedCountdown(
+          event,
+          userLat: userLat,
+          userLng: userLng,
+        ))
       return;
-    }
 
     final eventKey = _unifiedEventKey(event);
     if (_unifiedCountdownLastSpokenSeconds[eventKey] == countdown) return;
 
+    _speakCount(eventKey, countdown);
+    _unifiedCountdownLastSpokenSeconds[eventKey] = countdown;
+  }
+
+  void _speakCount(String eventKey, int countdown) {
     if (countdown > 0 && countdown <= 10) {
       TtsService().speakCountdown(eventKey, countdown);
     } else if (countdown == 0) {
       TtsService().speakArrival(eventKey);
     }
-    _unifiedCountdownLastSpokenSeconds[eventKey] = countdown;
   }
 
   void _speakTsunamiEvent(TsunamiMessage tsunami, {int? previousStatus}) {
@@ -6361,6 +7809,7 @@ class QuakeProvider with ChangeNotifier {
   }
 
   void _sortUnifiedEvents() {
+    if (_formalWebLiveRequested) return; // Rust publishes the common ordered list.
     if (_nativeUnifiedEnabled) {
       _nativeSortUnifiedViews();
       return;
@@ -6378,7 +7827,8 @@ class QuakeProvider with ChangeNotifier {
 
   int _getUnifiedDismissSeconds(UnifiedQuakeData event) {
     if (_nativeUnifiedEnabled)
-      return _nativeEventOwner.query('duration', event: event) as int;
+      return _activePresentation[event]?.duration ??
+          _nativeEventOwner.query('duration', event: event) as int;
     if (event.isVolcanoEvent) return event.isCanceled ? 60 : 900;
     if (event.isJmaLpgm) return const Duration(minutes: 1).inSeconds;
     final mag = event.magnitude;
@@ -6476,15 +7926,15 @@ class QuakeProvider with ChangeNotifier {
   }
 
   void _setupUnifiedDismissTimer(UnifiedQuakeData event) {
+    if (_formalWebLiveRequested) return; // The owner drives expiry.
     if (_nativeUnifiedEnabled) return;
     final key = _unifiedEventKey(event);
     _unifiedDismissTimers[key]?.cancel();
     final totalSeconds = _getUnifiedDismissSeconds(event);
 
     // 参照 kanameishi 的 time -= passedTime 逻辑。
-    final remainingSeconds = _remainingUnifiedDisplaySeconds(
-      event,
-    ).clamp(1, totalSeconds);
+    final remainingSeconds = _remainingUnifiedDisplaySeconds(event)
+        .clamp(1, totalSeconds);
     _unifiedDismissTimers[key] = Timer(Duration(seconds: remainingSeconds), () {
       final index = _unifiedEvents.indexWhere(
         (e) => _unifiedEventKey(e) == key,
@@ -6494,6 +7944,16 @@ class QuakeProvider with ChangeNotifier {
   }
 
   void _removeUnifiedEvent(int index) {
+    if (_formalWebLiveRequested) {
+      if (index < 0 || index >= _unifiedEvents.length) return;
+      final event = _unifiedEvents[index];
+      if (event.isReplay) {
+        historyReplay.stop();
+      } else if (_activeEventKeys[event] case final key?) {
+        _withFormalWebLive((owner) => owner.dismiss(key, _nativeUnifiedContext()));
+      }
+      return;
+    }
     if (_nativeUnifiedEnabled) {
       _nativeEventOwner.send({
         'op': 'dismiss',
@@ -6677,15 +8137,55 @@ class QuakeProvider with ChangeNotifier {
   /// 重建扁平化历史列表
   ///
   /// 根据过滤条件从各数据源桶中合并历史记录。
+  final Future<List<QuakeMessage>> Function(
+    Map<String, List<QuakeMessage>> buckets, {
+    required Set<String> sourceFilter,
+    required double magnitudeFilter,
+    required Map<String, double> bucketFilters,
+  })?
+  _isolatedCatalogProject;
+  Map<String, double> _catalogBucketFilters() =>
+      _QuakeCatalogProjection.thresholds(_unifiedToQst, _sourceInfoMagFilters);
+
+  Future<void> _projectIsolatedFlat() => _catalogProjection.projectIsolated(
+    historyBySource,
+    _sourceFilter,
+    _magFilter,
+    _catalogBucketFilters(),
+    _isolatedCatalogProject!,
+    (rows) {
+      _flatHistory = rows;
+      _notifyHistorySlice();
+    },
+  );
+
+  Future<void> _runShakeMapHost(
+    String action,
+    Future<void> Function() dispatch,
+  ) async {
+    try {
+      await dispatch();
+    } on UsgsShakeMapNativeUnavailable catch (error) {
+      debugPrint('USGS ShakeMap $action unavailable: $error');
+    }
+  }
+
   void _rebuildFlat() {
-    usgsShakeMap.setMagnitudeFilter(
-      _sourceInfoMagFilters[QuakeSourceType.usgs] ?? 0,
-    );
+    try {
+      usgsShakeMap.setMagnitudeFilter(
+        _sourceInfoMagFilters[QuakeSourceType.usgs] ?? 0,
+      );
+    } on UsgsShakeMapNativeUnavailable catch (error) {
+      debugPrint('USGS ShakeMap magnitude filter unavailable: $error');
+    }
     unawaited(
-      usgsShakeMap.observe(
-        _eqlist.usgs.latestList.isNotEmpty
-            ? _eqlist.usgs.latestList
-            : _eqlist.usgsList,
+      _runShakeMapHost(
+        'catalogue',
+        () => usgsShakeMap.observe(
+          _eqlist.usgs.latestList.isNotEmpty
+              ? _eqlist.usgs.latestList
+              : _eqlist.usgsList,
+        ),
       ),
     );
     usgsDyfi.setMagnitudeFilter(
@@ -6698,137 +8198,31 @@ class QuakeProvider with ChangeNotifier {
             : _eqlist.usgsList,
       ),
     );
+    if (_isolatedCatalogProject != null) {
+      if (!_disposed) unawaited(_projectIsolatedFlat());
+      return;
+    }
     if (_nativeUnifiedEnabled) {
       if (!_disposed) _nativeProjectFlatHistory();
       return;
     }
     try {
-      final merged = <QuakeMessage>[];
       final buckets = historyBySource;
-      for (final entry in buckets.entries) {
-        if (!_sourceFilter.contains(entry.key)) continue;
-        final sourceType = _unifiedToQst[entry.key];
-        final sourceThreshold = sourceType == null
-            ? null
-            : _sourceInfoMagFilters[sourceType];
-        if (sourceThreshold != null && sourceThreshold < 0) continue;
-        for (final e in entry.value) {
-          if (sourceThreshold != null &&
-              sourceThreshold > 0 &&
-              e.magnitude < sourceThreshold) {
-            continue;
-          }
-          if (_magFilter > 0 && e.magnitude < _magFilter) continue;
-          merged.add(e);
-        }
-      }
-      _dedupeJmaHistoryEvents(merged);
-      merged.sort((a, b) {
-        final utcA = _toUtc(a);
-        final utcB = _toUtc(b);
-        return utcB.compareTo(utcA);
-      });
-      if (merged.length > 100) merged.removeRange(100, merged.length);
-      final signature = Object.hash(
-        merged.length,
-        Object.hashAll(
-          merged.map(
-            (item) => Object.hash(
-              item.eventId,
-              item.source,
-              item.magnitude,
-              item.originTime.millisecondsSinceEpoch,
-              item.location,
-              item.usgsUpdated,
-              item.usgsProductTypes,
-              item.reportTime,
-              item.reportNumText,
-              item.reviewType,
-              item.nodalPlane1,
-              item.nodalPlane2,
-              item.centroidDepth,
-              Object.hashAll(item.momentTensor?.toMap().values ?? const []),
-              item.cmtMetadata == null
-                  ? null
-                  : jsonEncode(item.cmtMetadata!.toMap()),
-            ),
-          ),
-        ),
-      );
-      if (signature == _flatHistorySignature) return;
-      _flatHistorySignature = signature;
+      final merged = WebCatalogueProjection.enabled
+          ? WebCatalogueProjection.attempt('flat projection', () =>
+              WebCatalogueProjection.flat(buckets, _sourceFilter, _magFilter, (bucket) {
+                final type = _unifiedToQst[bucket];
+                return type == null ? null : _sourceInfoMagFilters[type];
+              }))
+          : _catalogProjection.projectDart(
+              buckets, _sourceFilter, _magFilter, _catalogBucketFilters(),
+            );
+      if (merged == null || !_catalogProjection.shouldPublish(merged)) return;
       _flatHistory = merged;
       _notifyHistorySlice();
     } catch (e) {
       print('_rebuildFlat error: $e');
     }
-  }
-
-  void _dedupeJmaHistoryEvents(List<QuakeMessage> items) {
-    final seen = <String, int>{};
-    var i = 0;
-    while (i < items.length) {
-      final key = _jmaHistoryDedupeKey(items[i]);
-      if (key == null) {
-        i++;
-        continue;
-      }
-      final existingIndex = seen[key];
-      if (existingIndex == null) {
-        seen[key] = i;
-        i++;
-        continue;
-      }
-      final preferred = _preferJmaHistoryEvent(items[existingIndex], items[i]);
-      items[existingIndex] = preferred;
-      items.removeAt(i);
-    }
-  }
-
-  String? _jmaHistoryDedupeKey(QuakeMessage event) {
-    if (!_isJmaHistorySource(event.source)) return null;
-    final location = event.location.trim().replaceAll(RegExp(r'\s+'), '');
-    if (location.isEmpty) return null;
-    final originMinute =
-        _toUtc(event).millisecondsSinceEpoch ~/ Duration.millisecondsPerMinute;
-    final magnitude = (event.magnitude * 10).round();
-    final depth = event.depth.round();
-    return '$originMinute|$location|$magnitude|$depth';
-  }
-
-  bool _isJmaHistorySource(QuakeSourceType source) {
-    return source == QuakeSourceType.wolfx ||
-        source == QuakeSourceType.jma_fan ||
-        source == QuakeSourceType.p2p;
-  }
-
-  QuakeMessage _preferJmaHistoryEvent(QuakeMessage a, QuakeMessage b) {
-    final aReviewed = _isReviewedJmaHistoryEvent(a);
-    final bReviewed = _isReviewedJmaHistoryEvent(b);
-    if (aReviewed != bReviewed) return bReviewed ? b : a;
-    final aReport = a.reportTime;
-    final bReport = b.reportTime;
-    if (aReport != null && bReport != null && bReport.isAfter(aReport)) {
-      return b;
-    }
-    return a;
-  }
-
-  bool _isReviewedJmaHistoryEvent(QuakeMessage event) {
-    final text =
-        '${event.infoTypeName ?? ''} ${event.reviewType ?? ''} '
-                '${event.reportNumText ?? ''} ${event.tsunamiWarning ?? ''}'
-            .toLowerCase();
-    return text.contains('reviewed') ||
-        text.contains('confirmed') ||
-        text.contains('正式') ||
-        text.contains('確定') ||
-        text.contains('已核实');
-  }
-
-  /// 将保存的来源墙上时间转换为 UTC，统一比较不同来源的事件。
-  DateTime _toUtc(QuakeMessage event) {
-    return QuakeTime.eventInstantUtc(event);
   }
 
   /// 判断是否为预警数据源
@@ -7990,6 +9384,14 @@ class QuakeProvider with ChangeNotifier {
   /// 释放资源
   @override
   void dispose() {
+    if (_formalWebLiveRequested) {
+      unawaited(_persistFormalWebLive());
+      _formalWebLive?.close();
+      _formalWebLive = null;
+      _formalWebPendingInputs.clear();
+    }
+    _rustEewVoiceReports?.dispose();
+    _rustEewVoiceReports = null;
     TtsService().speakingNotifier.removeListener(_onJmaLpgmSpeechChanged);
     _jmaLpgmDisplayLinks.clear();
     usgsShakeMap.removeListener(_onShakeMapChanged);
@@ -7997,6 +9399,11 @@ class QuakeProvider with ChangeNotifier {
     usgsDyfi.removeListener(_onDyfiChanged);
     usgsDyfi.dispose();
     _disposed = true;
+    _catalogProjection.dispose();
+    for (final pending in _nativeReplayZipIndexRequests.values) {
+      pending.completeError(StateError('Replay ZIP owner disposed'));
+    }
+    _nativeReplayZipIndexRequests.clear();
     _manualWolfxDetails?.dispose();
     for (final event in _unifiedEvents.where((event) => !event.isEew)) {
       TtsService().discardEvent(_unifiedEventKey(event));
@@ -8007,14 +9414,23 @@ class QuakeProvider with ChangeNotifier {
     _stationHistoryEndedSubscription = null;
     if (_stationHistoryRecording) {
       _stationHistoryRecording = false;
-      BackgroundService().updateStationHistoryRecording(false);
+      if (stationHistoryRecordingReceiverForTest case final sink?) {
+        sink(false, const []);
+      } else {
+        BackgroundService().updateStationHistoryRecording(false);
+      }
     }
     _domesticEewEffects.clear();
     _eewHistoryPersistTimer?.cancel();
     _eewHistoryPersistTimer = null;
     unawaited(
-      _queuePersistEewHistory()
+      (_isolatedUnifiedSubmit != null
+              ? _isolatedUnifiedStorage
+              : _historySaveClock != null
+              ? _flushNativeHistory(HistorySaveSignal.close)
+              : _queuePersistEewHistory())
           .then((_) => _eewHistoryStore.close())
+          .whenComplete(() => _historySaveClock?.release())
           .catchError((Object error) {
             debugPrint('QuakeProvider: history close failed: $error');
           }),
@@ -8033,6 +9449,9 @@ class QuakeProvider with ChangeNotifier {
     final wolfx = SourceManager().getSource<WolfxService>();
     if (wolfx != null && wolfx.onCencEqlistUpdated == _eqlist.updateCencList) {
       wolfx.onCencEqlistUpdated = null;
+    }
+    if (wolfx != null && wolfx.onJmaEqlistUpdated == _eqlist.updateJmaList) {
+      wolfx.onJmaEqlistUpdated = null;
     }
     _eqlist.onAnyUpdated = null;
     _eqlist.onJmaObservedMapBindings = null;
@@ -8067,6 +9486,7 @@ class QuakeProvider with ChangeNotifier {
       timer.cancel();
     }
     _tsunamiInformationExpiryTimers.clear();
+    _foregroundFeeds.dispose();
     for (final sub in _unifiedSubscriptions) {
       sub.cancel();
     }
@@ -8079,6 +9499,7 @@ class QuakeProvider with ChangeNotifier {
       _resetForegroundCmtInitialization,
     );
     _chinaWeatherService.stop();
+    _disposeIsolatedTyphoonOwner?.call();
     _typhoonService.stop();
     sourceStatusListenable.dispose();
     weatherListenable.dispose();
@@ -8086,6 +9507,12 @@ class QuakeProvider with ChangeNotifier {
     jmaTsunamiListenable.dispose();
     internationalTsunamiListenable.dispose();
     historyListenable.dispose();
+    if (nativeWaveDisplay != null) {
+      LocationService().positionListenable.removeListener(
+        _bindNativeWaveReceiver,
+      );
+      nativeWaveDisplay!.dispose();
+    }
     _nativeUnified?.dispose();
     _nativeUnified = null;
     super.dispose();

@@ -1,6 +1,11 @@
+import '../web_rust_weather_gate_stub.dart'
+    if (dart.library.js_interop) '../web_rust_weather_gate_web.dart';
 import 'hosted_aux_parse.dart';
+import 'native_cma_local_weather_owner.dart';
 import 'source_http_client.dart';
+
 import 'dart:async';
+
 import 'api_json_decoder.dart';
 
 import 'package:flutter/foundation.dart'
@@ -8,6 +13,10 @@ import 'package:flutter/foundation.dart'
 import 'package:http/http.dart' as http;
 
 import 'web_source_proxy.dart';
+import 'web_cma_station_map_owner_stub.dart'
+    if (dart.library.js_interop) 'web_cma_station_map_owner_web.dart'
+    as stationMap;
+
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../../core/calculator.dart';
@@ -281,7 +290,17 @@ List<CmaStationSummary> cmaStationSummariesFromRows(List<dynamic> rows) {
   return List<CmaStationSummary>.unmodifiable(list);
 }
 
-@visibleForTesting
+double? _cmaValidMetric(double? value) =>
+    value != null && value.isFinite && value.abs() < 9000 ? value : null;
+
+String _cmaValidText(Object? raw) {
+  final text = raw?.toString().trim() ?? '';
+  if (text.isEmpty) return '';
+  if (RegExp(r'^[+-]?9999(?:\.0+)?$|^[+-]?999999(?:\.0+)?$').hasMatch(text)) {
+    return '';
+  }
+  return text;
+}
 CmaLocalWeatherObservation? cmaObservationFromJson(
   Map<String, dynamic> raw,
   CmaWeatherStation fallbackStation,
@@ -310,15 +329,15 @@ CmaLocalWeatherObservation? cmaObservationFromJson(
   return CmaLocalWeatherObservation(
     station: station,
     locationPath: location['path']?.toString().trim() ?? '',
-    precipitation: _cmaDouble(now['precipitation']),
-    temperature: _cmaDouble(now['temperature']),
-    pressure: _cmaDouble(now['pressure']),
-    humidity: _cmaDouble(now['humidity']),
-    windDirection: now['windDirection']?.toString().trim() ?? '',
-    windDirectionDegree: _cmaDouble(now['windDirectionDegree']),
-    windSpeed: _cmaDouble(now['windSpeed']),
-    windScale: now['windScale']?.toString().trim() ?? '',
-    feelsLike: _cmaDouble(now['feelst']),
+    precipitation: _cmaValidMetric(_cmaDouble(now['precipitation'])),
+    temperature: _cmaValidMetric(_cmaDouble(now['temperature'])),
+    pressure: _cmaValidMetric(_cmaDouble(now['pressure'])),
+    humidity: _cmaValidMetric(_cmaDouble(now['humidity'])),
+    windDirection: _cmaValidText(now['windDirection']),
+    windDirectionDegree: _cmaValidMetric(_cmaDouble(now['windDirectionDegree'])),
+    windSpeed: _cmaValidMetric(_cmaDouble(now['windSpeed'])),
+    windScale: _cmaValidText(now['windScale']),
+    feelsLike: _cmaValidMetric(_cmaDouble(now['feelst'])),
     observedAt: _cmaDateTime(data['lastUpdate']),
     alarms: cmaAlarmsFromRaw(data['alarm']),
   );
@@ -429,8 +448,53 @@ DateTime? _cmaDateTime(Object? value) {
 }
 
 class CmaLocalWeatherService {
-  CmaLocalWeatherService({http.Client? client})
-    : _client = client ?? createSourceHttpClient();
+  CmaLocalWeatherService({
+    http.Client? client,
+    bool? nativeOwnerForTest,
+    bool manualNativeClockForTest = false,
+  }) : _client = client ?? createSourceHttpClient() {
+    final useNative =
+        nativeOwnerForTest ??
+        (NativeCmaLocalWeatherOwner.windowsDefault ||
+            NativeCmaLocalWeatherOwner.androidDefault ||
+            NativeCmaLocalWeatherOwner.webDefault);
+    if (useNative && !NativeCmaLocalWeatherOwner.supported) {
+      if (kIsWeb) {
+        _ownerUnavailable = true;
+        stateNotifier.value = const CmaLocalWeatherState(
+          status: CmaLocalWeatherStatus.failed,
+        );
+        return;
+      }
+      if (client == null) _client.close();
+      throw UnsupportedError('Rust CMA local weather owner unavailable');
+    }
+    if (useNative) {
+      try {
+        _owner = NativeCmaLocalWeatherOwner(
+          readPrefs: _readPrefsRaw,
+          savePrefs: _savePrefsRaw,
+          get: (uri) => _client.get(sourceUri(uri), headers: _requestHeaders),
+          onState: _publishNativeState,
+          onDirectory: _publishNativeDirectory,
+          onObservationCache: _publishNativeObservationCache,
+          manualClock: manualNativeClockForTest,
+        );
+      } catch (error) {
+        if (kIsWeb) {
+          _ownerUnavailable = true;
+          stateNotifier.value = const CmaLocalWeatherState(
+            status: CmaLocalWeatherStatus.failed,
+          );
+          return;
+        }
+        if (client == null) _client.close();
+        throw StateError(
+          'Could not start Rust CMA local weather owner: $error',
+        );
+      }
+    }
+  }
 
   static const String _stationDirectoryUrl =
       'https://weather.cma.cn/api/map/weather/1';
@@ -469,9 +533,50 @@ class CmaLocalWeatherService {
   static Timer? _batchFlushTimer;
   static bool _isWorkerActive = false;
   static http.Client? _sharedWorkerClient;
+  static stationMap.WebCmaStationMapOwner? _webMap;
+  static stationMap.WebCmaStationMapOwner _webMapOwner() =>
+      _webMap ??= stationMap.WebCmaStationMapOwner(
+        get: (uri, directory, seconds, provided) async {
+          final actual = directory
+              ? provided ?? createSourceHttpClient()
+              : _sharedWorkerClient ??= createSourceHttpClient();
+          try {
+            return await actual
+                .get(sourceUri(uri), headers: _requestHeaders)
+                .timeout(Duration(seconds: seconds));
+          } finally {
+            if (directory && provided == null) actual.close();
+          }
+        },
+        directory: (summaries, rainIds) {
+          stationDirectoryNotifier.value = _summariesFromNative(summaries);
+          _lastDirectoryFetchTime = DateTime.now();
+          preloadStations(rainIds);
+        },
+        observations: (wire) {
+          final merged = Map<String, CmaLocalWeatherObservation>.from(
+            stationObservationMapNotifier.value,
+          );
+          for (final MapEntry(:key, :value) in wire.entries) {
+            merged[key] = _observationFromNative(value as Map<String, dynamic>);
+          }
+          stationObservationMapNotifier.value = Map.unmodifiable(merged);
+        },
+      );
 
   /// 批量预加载指定测站列表（按视口优先级插入队列头部并触发后台 Worker，防重防卡顿）
   static void preloadStations(Iterable<String> stationIds) {
+    if (stationMap.selected) {
+      if (!webRustWeatherAvailable('__rqCmaStationMapWasm')) return;
+      final ids = stationIds.toList();
+      final cache = stationObservationMapNotifier.value;
+      _webMapOwner().preload(ids, {
+        for (final id in ids.map((s) => s.trim()))
+          if (cache[id]?.observedAt case final observed?)
+            id: observed.microsecondsSinceEpoch,
+      });
+      return;
+    }
     final toAdd = <String>[];
     final now = DateTime.now();
     for (final id in stationIds) {
@@ -524,10 +629,30 @@ class CmaLocalWeatherService {
                     )
                     .timeout(const Duration(seconds: 8));
             if (response.statusCode == 200) {
-              final fallbackStation=CmaWeatherStation(id:id,name:'',latitude:0,longitude:0);
-              final observation=await HostedAuxParse.run('cmaObservation',(response.bodyBytes,fallbackStation,false),_observation);
-              if(observation!=null){ _batchBuffer[id]=observation; _scheduleBatchFlush(); }
-
+              CmaLocalWeatherObservation? observation;
+              if (kIsWeb) {
+                final wire = NativeCmaLocalWeatherOwner.parseObservationForWeb(
+                  id,
+                  response.bodyBytes,
+                );
+                if (wire != null) observation = _observationFromNative(wire);
+              } else {
+                final fallbackStation = CmaWeatherStation(
+                  id: id,
+                  name: '',
+                  latitude: 0,
+                  longitude: 0,
+                );
+                observation = await HostedAuxParse.run('cmaObservation', (
+                  response.bodyBytes,
+                  fallbackStation,
+                  false,
+                ), _observation);
+              }
+              if (observation != null) {
+                _batchBuffer[id] = observation;
+                _scheduleBatchFlush();
+              }
             }
           } catch (_) {
             // 后台预加载忽略网络偶发抖动
@@ -579,6 +704,15 @@ class CmaLocalWeatherService {
     http.Client? client,
     bool force = false,
   }) async {
+    if (stationMap.selected) {
+      if (!webRustWeatherAvailable('__rqCmaStationMapWasm')) return;
+      return _webMapOwner().ensure(
+        force: force,
+        has: stationDirectoryNotifier.value.isNotEmpty,
+        fetched: _lastDirectoryFetchTime,
+        client: client,
+      );
+    }
     final now = DateTime.now();
     if (!force &&
         stationDirectoryNotifier.value.isNotEmpty &&
@@ -596,12 +730,28 @@ class CmaLocalWeatherService {
           )
           .timeout(const Duration(seconds: 20));
       if (response.statusCode == 200) {
-        final parsed = await HostedAuxParse.run('cmaDirectory', (
-          response.bodyBytes,
-          null as double?,
-          null as double?,
-        ), _directory);
-        final list = parsed.$1;
+        List<CmaStationSummary> list;
+        Iterable<String> rainStationIds;
+        if (kIsWeb) {
+          final parsed = NativeCmaLocalWeatherOwner.parseDirectoryForWeb(
+            response.bodyBytes,
+          );
+          if (parsed == null) return;
+          list = _summariesFromNative(parsed['summaries'] as List? ?? const []);
+          rainStationIds = (parsed['rainStationIds'] as List? ?? const [])
+              .whereType<String>();
+        } else {
+          final parsed = await HostedAuxParse.run('cmaDirectory', (
+            response.bodyBytes,
+            null as double?,
+            null as double?,
+          ), _directory);
+          list = parsed.$1;
+          rainStationIds = list
+              .where((s) => s.isRaining)
+              .take(40)
+              .map((s) => s.id);
+        }
         if (list.isNotEmpty) {
           stationDirectoryNotifier.value = list;
           _lastDirectoryFetchTime = DateTime.now();
@@ -609,10 +759,6 @@ class CmaLocalWeatherService {
             '[CMAWeather] loaded ${list.length} station summaries for map/sidebar',
           );
           // 自动在后台启动全国降雨站的高精度预加载，用户操作前已就绪
-          final rainStationIds = list
-              .where((s) => s.isRaining)
-              .take(40)
-              .map((s) => s.id);
           preloadStations(rainStationIds);
         }
       }
@@ -626,12 +772,158 @@ class CmaLocalWeatherService {
   }
 
   final http.Client _client;
+  NativeCmaLocalWeatherOwner? _owner;
+  bool _ownerUnavailable = false;
   final ValueNotifier<CmaLocalWeatherState> stateNotifier =
       ValueNotifier<CmaLocalWeatherState>(const CmaLocalWeatherState());
+
+  @visibleForTesting
+  bool get usesNativeOwnerForTest => _owner != null;
+
+  @visibleForTesting
+  void advanceNativeOwnerForTest(int elapsedMs) =>
+      _owner!.advanceForTest(elapsedMs);
 
   /// 接收 Android 前台服务已经完成请求和解析的状态快照。
   void ingestExternalState(CmaLocalWeatherState state) {
     stateNotifier.value = state;
+    _owner?.ingestExternalState(state.observation != null);
+  }
+
+  Future<Map<String, Object?>> _readPrefsRaw() async {
+    final prefs = await SharedPreferences.getInstance();
+    return {
+      'anchorLat': prefs.getDouble(_cacheAnchorLatKey),
+      'anchorLng': prefs.getDouble(_cacheAnchorLngKey),
+      'stationId': prefs.getString(_cacheStationIdKey),
+      'stationName': prefs.getString(_cacheStationNameKey),
+      'stationLat': prefs.getDouble(_cacheStationLatKey),
+      'stationLng': prefs.getDouble(_cacheStationLngKey),
+    };
+  }
+
+  Future<void> _savePrefsRaw(
+    double latitude,
+    double longitude,
+    Map<String, dynamic> station,
+  ) async {
+    final prefs = await SharedPreferences.getInstance();
+    await Future.wait([
+      prefs.setDouble(_cacheAnchorLatKey, latitude),
+      prefs.setDouble(_cacheAnchorLngKey, longitude),
+      prefs.setString(_cacheStationIdKey, station['id'] as String),
+      prefs.setString(_cacheStationNameKey, station['name'] as String),
+      prefs.setDouble(
+        _cacheStationLatKey,
+        (station['latitude'] as num).toDouble(),
+      ),
+      prefs.setDouble(
+        _cacheStationLngKey,
+        (station['longitude'] as num).toDouble(),
+      ),
+    ]);
+  }
+
+  static CmaWeatherStation _stationFromNative(Map<String, dynamic> raw) =>
+      CmaWeatherStation(
+        id: raw['id'] as String,
+        name: raw['name'] as String,
+        latitude: (raw['latitude'] as num).toDouble(),
+        longitude: (raw['longitude'] as num).toDouble(),
+      );
+
+  static DateTime? _dateTimeFromNative(Object? raw) =>
+      raw is String && raw.isNotEmpty ? DateTime.tryParse(raw) : null;
+
+  @visibleForTesting
+  static CmaLocalWeatherObservation observationFromNativeForTest(
+    Map<String, dynamic> raw,
+  ) => _observationFromNative(raw);
+
+  static CmaLocalWeatherObservation _observationFromNative(
+    Map<String, dynamic> raw,
+  ) => CmaLocalWeatherObservation(
+    station: _stationFromNative(raw['station'] as Map<String, dynamic>),
+    locationPath: raw['locationPath'] as String? ?? '',
+    precipitation: _cmaValidMetric((raw['precipitation'] as num?)?.toDouble()),
+    temperature: _cmaValidMetric((raw['temperature'] as num?)?.toDouble()),
+    pressure: _cmaValidMetric((raw['pressure'] as num?)?.toDouble()),
+    humidity: _cmaValidMetric((raw['humidity'] as num?)?.toDouble()),
+    windDirection: _cmaValidText(raw['windDirection']),
+    windDirectionDegree: _cmaValidMetric((raw['windDirectionDegree'] as num?)?.toDouble()),
+    windSpeed: _cmaValidMetric((raw['windSpeed'] as num?)?.toDouble()),
+    windScale: _cmaValidText(raw['windScale']),
+    feelsLike: _cmaValidMetric((raw['feelsLike'] as num?)?.toDouble()),
+    observedAt: raw['useCurrentWallTime'] == true
+        ? DateTime.now()
+        : _dateTimeFromNative(raw['observedAt']),
+    alarms: List<CmaWeatherAlarm>.unmodifiable([
+      for (final item in (raw['alarms'] as List? ?? const []))
+        CmaWeatherAlarm(
+          id: (item as Map)['id'] as String? ?? '',
+          title: item['title'] as String? ?? '',
+          signalType: item['signalType'] as String? ?? '',
+          signalLevel: item['signalLevel'] as String? ?? '',
+          severity: item['severity'] as String? ?? '',
+          effective: _dateTimeFromNative(item['effective']),
+        ),
+    ]),
+  );
+
+  void _publishNativeState(Map<String, dynamic> wire) {
+    if (_disposed) return;
+    final status = switch (wire['status']) {
+      'noLocation' => CmaLocalWeatherStatus.noLocation,
+      'resolvingStation' => CmaLocalWeatherStatus.resolvingStation,
+      'loading' => CmaLocalWeatherStatus.loading,
+      'ready' => CmaLocalWeatherStatus.ready,
+      'failed' => CmaLocalWeatherStatus.failed,
+      _ => CmaLocalWeatherStatus.idle,
+    };
+    final stationWire = wire['station'] as Map<String, dynamic>?;
+    final obsWire = wire['observation'] as Map<String, dynamic>?;
+    stateNotifier.value = CmaLocalWeatherState(
+      status: status,
+      station: stationWire == null ? null : _stationFromNative(stationWire),
+      observation: obsWire == null ? null : _observationFromNative(obsWire),
+    );
+  }
+
+  static List<CmaStationSummary> _summariesFromNative(List<dynamic> rows) =>
+      List<CmaStationSummary>.unmodifiable([
+        for (final raw in rows.cast<Map<String, dynamic>>())
+          CmaStationSummary(
+            id: raw['id'] as String,
+            name: raw['name'] as String,
+            latitude: (raw['latitude'] as num).toDouble(),
+            longitude: (raw['longitude'] as num).toDouble(),
+            temperature: (raw['temperature'] as num?)?.toDouble(),
+            weather: raw['weather'] as String? ?? '',
+            weatherCode: (raw['weatherCode'] as num?)?.toInt(),
+            windDirection: raw['windDirection'] as String? ?? '',
+            windScale: raw['windScale'] as String? ?? '',
+            minTemperature: (raw['minTemperature'] as num?)?.toDouble(),
+            provinceCode: raw['provinceCode'] as String? ?? '',
+            adminCode: raw['adminCode'] as String? ?? '',
+          ),
+      ]);
+
+  void _publishNativeDirectory(List<dynamic> rows) {
+    if (_disposed || rows.isEmpty) return;
+    stationDirectoryNotifier.value = _summariesFromNative(rows);
+    _lastDirectoryFetchTime = DateTime.now();
+  }
+
+  void _publishNativeObservationCache(
+    String stationId,
+    Map<String, dynamic> obsWire,
+  ) {
+    if (_disposed) return;
+    final nextObsMap = Map<String, CmaLocalWeatherObservation>.from(
+      stationObservationMapNotifier.value,
+    );
+    nextObsMap[stationId] = _observationFromNative(obsWire);
+    stationObservationMapNotifier.value = Map.unmodifiable(nextObsMap);
   }
 
   Timer? _timer;
@@ -643,8 +935,17 @@ class CmaLocalWeatherService {
   int _locationRevision = 0;
 
   Future<void> startForLocation(double latitude, double longitude) async {
-    if (_disposed ||
-        !latitude.isFinite ||
+    if (_disposed) return;
+    if (_ownerUnavailable) {
+      stateNotifier.value = const CmaLocalWeatherState(
+        status: CmaLocalWeatherStatus.failed,
+      );
+      return;
+    }
+    if (_owner case final owner?) {
+      return owner.startForLocation(latitude, longitude);
+    }
+    if (!latitude.isFinite ||
         !longitude.isFinite ||
         latitude < -90 ||
         latitude > 90 ||
@@ -705,7 +1006,11 @@ class CmaLocalWeatherService {
   }
 
   void clearLocation() {
-    if (_disposed) return;
+    if (_disposed || _ownerUnavailable) return;
+    if (_owner case final owner?) {
+      owner.clearLocation();
+      return;
+    }
     _locationRevision++;
     _timer?.cancel();
     _timer = null;
@@ -718,7 +1023,11 @@ class CmaLocalWeatherService {
   }
 
   void pause({bool clearState = true}) {
-    if (_disposed) return;
+    if (_disposed || _ownerUnavailable) return;
+    if (_owner case final owner?) {
+      owner.pause(clearState);
+      return;
+    }
     _locationRevision++;
     _timer?.cancel();
     _timer = null;
@@ -729,8 +1038,10 @@ class CmaLocalWeatherService {
   }
 
   Future<void> refreshNow() async {
+    if (_disposed || _ownerUnavailable) return;
+    if (_owner case final owner?) return owner.refreshNow();
     final station = _station;
-    if (_disposed || station == null) return;
+    if (station == null) return;
     final revision = _locationRevision;
     final requestKey = '$revision:${station.id}';
     if (!_activeObservationRequests.add(requestKey)) return;
@@ -753,7 +1064,11 @@ class CmaLocalWeatherService {
       if (response.statusCode != 200) {
         throw StateError('HTTP ${response.statusCode}');
       }
-      final observation=await HostedAuxParse.run('cmaObservation',(response.bodyBytes,station,true),_observation);
+      final observation = await HostedAuxParse.run('cmaObservation', (
+        response.bodyBytes,
+        station,
+        true,
+      ), _observation);
       if (observation == null) {
         throw const FormatException('invalid observation payload');
       }
@@ -817,10 +1132,15 @@ class CmaLocalWeatherService {
     }
   }
 
-  static CmaLocalWeatherObservation? _observation((List<int>,CmaWeatherStation,bool) input){
-    final decoded=decodeApiJsonBytes(input.$1);
-    if(decoded is! Map){if(input.$3)throw const FormatException('response is not map');return null;}
-    return cmaObservationFromJson(Map<String,dynamic>.from(decoded),input.$2);
+  static CmaLocalWeatherObservation? _observation(
+    (List<int>, CmaWeatherStation, bool) input,
+  ) {
+    final decoded = decodeApiJsonBytes(input.$1);
+    if (decoded is! Map) {
+      if (input.$3) throw const FormatException('response is not map');
+      return null;
+    }
+    return cmaObservationFromJson(Map<String, dynamic>.from(decoded), input.$2);
   }
 
   @visibleForTesting
@@ -946,9 +1266,14 @@ class CmaLocalWeatherService {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
-    _locationRevision++;
-    _timer?.cancel();
-    _timer = null;
+    if (_owner case final owner?) {
+      owner.dispose();
+      _owner = null;
+    } else {
+      _locationRevision++;
+      _timer?.cancel();
+      _timer = null;
+    }
     _client.close();
     stateNotifier.dispose();
   }

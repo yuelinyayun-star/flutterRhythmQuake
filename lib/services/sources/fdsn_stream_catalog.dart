@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'fdsn_seedlink_info.dart';
+import 'native_fdsn_station_api.dart';
 
 typedef FdsnAvailableStation = ({
   String network,
@@ -14,6 +15,20 @@ List<FdsnAvailableStation> parseFdsnStreamCatalog(
   (String, DateTime, int) input,
 ) {
   if (input.$3 <= 0) return const [];
+  if (NativeFdsnStationApi.selected) {
+    final rows = NativeFdsnStationApi.transform(
+      10,
+      jsonEncode([input.$1, input.$2.microsecondsSinceEpoch, input.$3]),
+    );
+    return [
+      for (final row in rows.cast<List<dynamic>>())
+        (
+          network: row[0] as String,
+          station: row[1] as String,
+          selector: row[2] as String,
+        ),
+    ];
+  }
   final groups =
       <String, List<({String location, String channel, DateTime end})>>{};
   final names = <String, (String, String)>{};

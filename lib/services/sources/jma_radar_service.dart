@@ -1,7 +1,11 @@
+import '../web_rust_weather_gate_stub.dart'
+    if (dart.library.js_interop) '../web_rust_weather_gate_web.dart';
 import 'hosted_aux_parse.dart';
 import 'source_http_client.dart';
+
 import 'dart:async';
 import 'dart:typed_data';
+
 import 'api_json_decoder.dart';
 
 import 'package:flutter/foundation.dart'
@@ -10,6 +14,8 @@ import 'package:http/http.dart' as http;
 
 import 'web_source_proxy.dart';
 import 'native_jma_tile_owner.dart';
+import 'web_jma_directory_owner_stub.dart'
+    if (dart.library.js_interop) 'web_jma_directory_owner_web.dart';
 
 class JmaRadarFrame {
   const JmaRadarFrame({
@@ -64,6 +70,13 @@ class JmaRadarService {
   final Uri? _testEndpoint;
   final Duration? _testTimeout;
   NativeJmaTileOwner? _native;
+  WebJmaDirectoryOwner? _webDirectory;
+  // Production Web always uses Rust; injected test transport is selected only by its named constructor.
+  bool get _useWebDirectory => identical(this, _instance) && kIsWeb;
+  WebJmaDirectoryOwner _directory() => _webDirectory ??= WebJmaDirectoryOwner(
+    satellite: false,
+    onFrame: _bindNativeFrame,
+  );
   bool get usesNativeBackend => _nativeMode;
   Future<Uint8List?> loadNativeTile(Uri url, Future<void> cancel) =>
       _native?.tile(url.path, cancel) ?? Future.value(null);
@@ -105,6 +118,12 @@ class JmaRadarService {
   bool get isRunning => _started;
 
   void start({Duration interval = refreshInterval, int startupAttempts = 3}) {
+    if (_useWebDirectory) {
+      if (!webRustWeatherAvailable('__rqJmaWebDirectoryWasm')) return;
+      _directory().start(interval, attempts: startupAttempts);
+      _started = true;
+      return;
+    }
     if (_started) {
       if (_latestFrame == null) {
         unawaited(fetchNow(maxAttempts: startupAttempts));
@@ -130,6 +149,11 @@ class JmaRadarService {
   }
 
   void stop({bool clear = false}) {
+    if (_useWebDirectory) {
+      _started = false;
+      _webDirectory?.stop(clear: clear);
+      return;
+    }
     if (_nativeMode) {
       if (!_started && (!clear || (_native == null && _latestFrame == null)))
         return;
@@ -157,6 +181,10 @@ class JmaRadarService {
   }
 
   Future<void> fetchNow({int maxAttempts = 1}) async {
+    if (_useWebDirectory) {
+      if (_started) await _webDirectory?.fetch(attempts: maxAttempts);
+      return;
+    }
     if (_nativeMode) {
       if (_started) await _native?.fetch(attempts: maxAttempts);
       return;
@@ -225,6 +253,14 @@ class JmaRadarService {
   }
 
   Future<void> dispose() async {
+    if (_useWebDirectory) {
+      stop(clear: true);
+      _webDirectory?.dispose();
+      _webDirectory = null;
+      _client?.close();
+      await _frameController.close();
+      return;
+    }
     stop(clear: true);
     _native?.dispose();
     _native = null;

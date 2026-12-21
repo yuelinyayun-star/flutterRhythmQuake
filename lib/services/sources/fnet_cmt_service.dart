@@ -1,5 +1,9 @@
+import 'fnet_request_plan_unavailable.dart';
 import 'hosted_aux_parse.dart';
+import 'native_fnet_cmt_catalog.dart'
+    if (dart.library.io) 'native_fnet_cmt_catalog_io.dart';
 import 'source_http_client.dart';
+
 import 'dart:async';
 
 import 'package:euc/euc.dart';
@@ -25,19 +29,74 @@ class FnetCmtService {
   factory FnetCmtService() => _instance;
   FnetCmtService._internal()
     : _clientFactory = createSourceHttpClient,
-      _retryDelay = const Duration(seconds: 3);
+      _retryDelay = null,
+      nativeCatalogForTest = null,
+      nativeScheduleForTest = null,
+      nativeCacheForTest = null;
 
   @visibleForTesting
   FnetCmtService.forTest({
     required http.Client Function() clientFactory,
-    Duration retryDelay = Duration.zero,
+    Duration? retryDelay = Duration.zero,
+    this.nativeCatalogForTest,
+    this.nativeScheduleForTest,
+    this.nativeCacheForTest,
   }) : _clientFactory = clientFactory,
        _retryDelay = retryDelay;
 
   final http.Client Function() _clientFactory;
-  final Duration _retryDelay;
-  static const _requestTimeout = Duration(seconds: 15);
+  final Duration? _retryDelay;
+  Duration get _effectiveRetryDelay =>
+      _retryDelay ??
+      (_nativeSchedule
+          ? Duration(milliseconds: NativeFnetCmtCatalog.schedule(8))
+          : const Duration(seconds: 3));
+  final bool? nativeCatalogForTest;
+  bool get _nativeCatalog =>
+      NativeFnetCmtCatalog.supported &&
+      (nativeCatalogForTest ?? NativeFnetCmtCatalog.selectedByBuild);
+  final bool? nativeScheduleForTest;
+  bool get _nativeSchedule =>
+      NativeFnetCmtCatalog.supported &&
+      (nativeScheduleForTest ?? NativeFnetCmtCatalog.scheduleSelectedByBuild);
+
+  final bool? nativeCacheForTest;
+  bool get _nativeCache =>
+      NativeFnetCmtCatalog.supported &&
+      (nativeCacheForTest ?? NativeFnetCmtCatalog.cacheSelectedByBuild);
+
+  Duration get _requestTimeout => _nativeSchedule
+      ? Duration(milliseconds: NativeFnetCmtCatalog.schedule(1))
+      : const Duration(seconds: 15);
+
+  int _bit(bool b) => b ? 1 : 0;
+  bool _idle(bool running) => _nativeSchedule
+      ? NativeFnetCmtCatalog.schedule(5, _bit(running)) == 1
+      : !running;
+  bool _httpOk(int status) => _nativeSchedule
+      ? NativeFnetCmtCatalog.schedule(2, status) == 1
+      : status == 200;
+  bool _sameGeneration(int generation) => _nativeSchedule
+      ? NativeFnetCmtCatalog.schedule(3, generation, _scheduleGeneration) == 1
+      : generation == _generation;
+  bool _matches(bool fact) => _nativeSchedule
+      ? NativeFnetCmtCatalog.schedule(6, _bit(fact)) == 1
+      : fact;
+  bool _retry(bool first, Map<String, dynamic>? detail, int count) {
+    // Preserve legacy short-circuit/order: only read/detail-check the first row.
+    if (!first) return false;
+    final incomplete = !_hasCompleteDetail(detail);
+    return _nativeSchedule
+        ? NativeFnetCmtCatalog.schedule(4, _bit(incomplete), count) == 1
+        : incomplete && count < 2;
+  }
+
   int _generation = 0;
+  // Selected mode carries Rust state snapshots without interpreting transitions.
+  static const List<Object> _initialScheduleState = [0, false, false];
+  List<Object>? _scheduleState;
+  int get _scheduleGeneration =>
+      (_scheduleState ?? _initialScheduleState)[0] as int;
 
   static const String _baseUrl = 'https://www.fnet.bosai.go.jp';
   static const String _initUrl = '$_baseUrl/fnet/event/joho.php';
@@ -56,48 +115,108 @@ class FnetCmtService {
   final Map<String, ({String reviewType, Map<String, dynamic> fields})>
   _detailCache = {};
 
+  /// Used by multi-source hosts: a missing optional request plan cannot stop
+  /// unrelated providers. Direct callers still see the exact preflight error.
+  void startHosted() {
+    try {
+      start();
+    } on FnetRequestPlanUnavailable catch (e) {
+      print(e);
+      onStatusChanged?.call(false);
+    }
+  }
+
   void start() {
-    if (_timer?.isActive == true) return;
-    _timer = Timer.periodic(const Duration(seconds: 300), (_) => fetch());
+    // Selected candidate preflight must fail before creating timers or clients.
+    if (_nativeCatalog) NativeFnetCmtCatalog.requireAbi();
+    if (_nativeSchedule) NativeFnetCmtCatalog.requireScheduleAbi();
+    if (_nativeCache) NativeFnetCmtCatalog.requireCacheAbi();
+    if (!_idle(_timer?.isActive == true)) return;
+    final period = _nativeSchedule
+        ? Duration(milliseconds: NativeFnetCmtCatalog.schedule(0))
+        : const Duration(seconds: 300);
+    _timer = Timer.periodic(period, (_) => fetch());
     fetch();
   }
 
   void stop() {
-    _generation++;
+    if (_nativeSchedule) {
+      final state = _scheduleState;
+      if (state != null) {
+        _scheduleState = NativeFnetCmtCatalog.lifecycle(1, state)!;
+      }
+    } else {
+      _generation++;
+    }
     _timer?.cancel();
     _timer = null;
-    _initialized = false;
-    _fetching = false;
+    if (!_nativeSchedule) {
+      _initialized = false;
+      _fetching = false;
+    }
   }
 
-  bool get initialized => _initialized;
+  bool get initialized => _nativeSchedule
+      ? (_scheduleState ?? _initialScheduleState)[1] as bool
+      : _initialized;
 
   Future<void> fetch() async {
-    if (_fetching) return;
-    _fetching = true;
-    final generation = _generation;
+    if (_nativeCatalog) NativeFnetCmtCatalog.requireAbi();
+    if (_nativeSchedule) NativeFnetCmtCatalog.requireScheduleAbi();
+    if (_nativeCache) NativeFnetCmtCatalog.requireCacheAbi();
+    final int generation;
+    if (_nativeSchedule) {
+      final entered = NativeFnetCmtCatalog.lifecycle(
+        0,
+        _scheduleState ?? _initialScheduleState,
+      );
+      if (entered == null) return;
+      _scheduleState = entered;
+      generation = _scheduleGeneration;
+    } else {
+      if (_fetching) return;
+      _fetching = true;
+      generation = _generation;
+    }
     final client = _clientFactory();
     try {
       // 1. 初始化 session：F-net 要求先访问 joho.php 才能请求 sret.php
       await _initSession(client);
+      if (!_sameGeneration(generation)) return;
 
       // 2. 请求列表页
       final list = await _fetchList(client);
       if (list.isEmpty) return;
-      if (generation != _generation) return;
+      if (!_sameGeneration(generation)) return;
 
       // 3. 对新事件或 reviewType 变化的事件获取详细数据
       final currentIds = <String>{};
       for (final item in list) {
         final eventId = item['eventId']?.toString() ?? '';
         final reviewType = item['reviewType']?.toString() ?? 'auto';
-        if (eventId.isEmpty) continue;
-        currentIds.add(eventId);
+        if (_nativeCache) {
+          final cached = _detailCache[eventId];
+          final action = NativeFnetCmtCatalog.cacheAction(
+            eventId, cached?.reviewType, reviewType,
+          );
+          if (action == 0) continue;
+          currentIds.add(eventId);
+          if (action == 2) {
+            item.addAll(cached!.fields);
+            continue;
+          }
+        } else {
+          if (eventId.isEmpty) continue;
+          currentIds.add(eventId);
 
-        final cached = _detailCache[eventId];
-        if (cached != null && cached.reviewType == reviewType) {
-          item.addAll(cached.fields);
-          continue;
+          final cached = _detailCache[eventId];
+          if (cached != null &&
+              (_nativeSchedule
+                  ? NativeFnetCmtCatalog.sameReview(cached.reviewType, reviewType)
+                  : cached.reviewType == reviewType)) {
+            item.addAll(cached.fields);
+            continue;
+          }
         }
 
         var detail = await _fetchDetail(client, eventId);
@@ -105,21 +224,22 @@ class FnetCmtService {
         // historical details must not generate a burst of retry requests.
         for (
           var retry = 0;
-          identical(item, list.first) &&
-              !_hasCompleteDetail(detail) &&
-              retry < 2;
+          _retry(identical(item, list.first), detail, retry);
           retry++
         ) {
-          if (generation != _generation) return;
-          await Future<void>.delayed(_retryDelay);
-          if (generation != _generation) return;
+          if (!_sameGeneration(generation)) return;
+          await Future<void>.delayed(_effectiveRetryDelay);
+          if (!_sameGeneration(generation)) return;
           detail = await _fetchDetail(client, eventId);
         }
-        if (generation != _generation) return;
+        if (!_sameGeneration(generation)) return;
         if (detail != null) {
           item.addAll(detail);
         }
-        if (_hasCompleteDetail(detail)) {
+        final storeDetail = _nativeCache
+            ? NativeFnetCmtCatalog.complete(detail)
+            : _hasCompleteDetail(detail);
+        if (storeDetail) {
           _detailCache[eventId] = (
             reviewType: reviewType,
             fields: Map<String, dynamic>.from(detail!),
@@ -127,19 +247,40 @@ class FnetCmtService {
         }
       }
       // 清理不在当前列表中的旧 ID，避免缓存无限增长
-      _detailCache.removeWhere((id, _) => !currentIds.contains(id));
+      if (_nativeCache) {
+        for (final id in NativeFnetCmtCatalog.expiredCacheKeys(
+          _detailCache.keys, currentIds,
+        )) {
+          _detailCache.remove(id);
+        }
+      } else {
+        _detailCache.removeWhere((id, _) => !_matches(currentIds.contains(id)));
+      }
 
       if (list.isNotEmpty) {
         onListUpdated?.call(list);
-        _initialized = true;
+        if (!_sameGeneration(generation)) return;
+        if (_nativeSchedule) {
+          _scheduleState = NativeFnetCmtCatalog.lifecycle(2, _scheduleState!)!;
+        } else {
+          _initialized = true;
+        }
       }
       onStatusChanged?.call(true);
     } catch (e) {
+      if (!_sameGeneration(generation)) return;
       print('F-net CMT fetch error: $e');
       onStatusChanged?.call(false);
     } finally {
       client.close();
-      _fetching = false;
+      // A restarted poll owns its own in-flight flag.
+      if (_sameGeneration(generation)) {
+        if (_nativeSchedule) {
+          _scheduleState = NativeFnetCmtCatalog.lifecycle(3, _scheduleState!)!;
+        } else {
+          _fetching = false;
+        }
+      }
     }
   }
 
@@ -148,7 +289,7 @@ class FnetCmtService {
     final resp = await client
         .get(Uri.parse('$_initUrl?LANG=en'), headers: _headers())
         .timeout(_requestTimeout);
-    if (resp.statusCode != 200) {
+    if (!_httpOk(resp.statusCode)) {
       throw Exception('F-net CMT init session HTTP ${resp.statusCode}');
     }
   }
@@ -157,32 +298,34 @@ class FnetCmtService {
   Future<List<Map<String, dynamic>>> _fetchList(http.Client client) async {
     final now = DateTime.now().toUtc();
 
-    final postData = [
-      'init=1',
-      'page=1',
-      'one_page_view=50',
-      'sy=${now.year}',
-      'sm=${now.month.toString().padLeft(2, '0')}',
-      'sd=01',
-      'sh=00',
-      'si=00',
-      'ey=${now.year}',
-      'em=${now.month.toString().padLeft(2, '0')}',
-      'ed=31',
-      'eh=23',
-      'ei=59',
-      'time_sort=desc',
-      'smag=',
-      'emag=',
-      'sdep=',
-      'edep=',
-      'slat=',
-      'elat=',
-      'slng=',
-      'elng=',
-      'status[]=1',
-      'status[]=2',
-    ].join('&');
+    final postData = _nativeSchedule
+        ? NativeFnetCmtCatalog.listRequestBody(now.year, now.month)
+        : [
+            'init=1',
+            'page=1',
+            'one_page_view=50',
+            'sy=${now.year}',
+            'sm=${now.month.toString().padLeft(2, '0')}',
+            'sd=01',
+            'sh=00',
+            'si=00',
+            'ey=${now.year}',
+            'em=${now.month.toString().padLeft(2, '0')}',
+            'ed=31',
+            'eh=23',
+            'ei=59',
+            'time_sort=desc',
+            'smag=',
+            'emag=',
+            'sdep=',
+            'edep=',
+            'slat=',
+            'elat=',
+            'slng=',
+            'elng=',
+            'status[]=1',
+            'status[]=2',
+          ].join('&');
     final resp = await client
         .post(
           Uri.parse('$_listUrl?LANG=en'),
@@ -193,11 +336,15 @@ class FnetCmtService {
           body: postData,
         )
         .timeout(_requestTimeout);
-    if (resp.statusCode != 200) {
+    if (!_httpOk(resp.statusCode)) {
       print('F-net CMT list HTTP ${resp.statusCode}');
       return [];
     }
-    return HostedAuxParse.run('fnetCmt', resp.bodyBytes, _parseResponse);
+    return HostedAuxParse.run(
+      'fnetCmt',
+      resp.bodyBytes,
+      _nativeCatalog ? NativeFnetCmtCatalog.list : _parseResponse,
+    );
   }
 
   static List<Map<String, dynamic>> _parseResponse(List<int> bytes) =>
@@ -210,19 +357,21 @@ class FnetCmtService {
   ) async {
     try {
       // rawId 格式为 "fnet_cmt_20260803143900"，提取数字部分
-      final id = rawId.replaceAll(RegExp(r'^fnet_cmt_'), '');
+      final id = _nativeSchedule
+          ? NativeFnetCmtCatalog.detailRequestId(rawId)
+          : rawId.replaceAll(RegExp(r'^fnet_cmt_'), '');
       final resp = await client
           .get(
             Uri.parse('$_detailUrl?_id=$id&_upd=&LANG=ja'),
             headers: _headers(referer: '$_initUrl?LANG=ja'),
           )
           .timeout(_requestTimeout);
-      if (resp.statusCode != 200) return null;
+      if (!_httpOk(resp.statusCode)) return null;
 
       return await HostedAuxParse.run(
         'fnetCmtDetail',
         resp.bodyBytes,
-        _parseDetailResponse,
+        _nativeCatalog ? NativeFnetCmtCatalog.detail : _parseDetailResponse,
       );
     } catch (e) {
       print('F-net CMT detail fetch error: $e');
@@ -289,7 +438,8 @@ class FnetCmtService {
     return result;
   }
 
-  static bool _hasCompleteDetail(Map<String, dynamic>? detail) {
+  bool _hasCompleteDetail(Map<String, dynamic>? detail) {
+    if (_nativeCatalog) return NativeFnetCmtCatalog.complete(detail);
     if (detail == null || '${detail['location'] ?? ''}'.trim().isEmpty) {
       return false;
     }

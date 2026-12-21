@@ -1,3 +1,4 @@
+import 'native_jma_local_weather_owner.dart';
 import 'source_http_client.dart';
 import 'dart:async';
 import 'api_json_decoder.dart';
@@ -54,6 +55,17 @@ class JmaWeatherAlarm {
   String get displayText => label;
 }
 
+/// Formats a JMA AMeDAS visibility reading (in meters) for UI display.
+/// Returns `null` when missing, non-finite, or negative.
+/// Values >= 1000 m are converted to km (e.g., 20000 -> "20.0 km");
+/// values in [0, 1000) m are kept in meters (e.g., 500 -> "500 m").
+String? formatJmaVisibilityMeters(double? meters) {
+  if (meters == null || !meters.isFinite || meters < 0) return null;
+  if (meters >= 1000) {
+    return '${(meters / 1000.0).toStringAsFixed(1)} km';
+  }
+  return '${meters.toStringAsFixed(0)} m';
+}
 class JmaLocalWeatherObservation {
   const JmaLocalWeatherObservation({
     required this.station,
@@ -614,8 +626,51 @@ const Map<String, String> _jmaWarningLabels = {
 };
 
 class JmaLocalWeatherService {
-  JmaLocalWeatherService({http.Client? client})
-    : _client = client ?? createSourceHttpClient();
+  JmaLocalWeatherService({
+    http.Client? client,
+    bool? nativeOwnerForTest,
+    bool manualNativeClockForTest = false,
+  }) : _client = client ?? createSourceHttpClient() {
+    final useNative =
+        nativeOwnerForTest ??
+        (NativeJmaLocalWeatherOwner.windowsDefault ||
+            NativeJmaLocalWeatherOwner.androidDefault ||
+            NativeJmaLocalWeatherOwner.webDefault);
+    if (useNative && !NativeJmaLocalWeatherOwner.supported) {
+      if (kIsWeb) {
+        _ownerUnavailable = true;
+        stateNotifier.value = const JmaLocalWeatherState(
+          status: JmaLocalWeatherStatus.failed,
+        );
+        return;
+      }
+      if (client == null) _client.close();
+      throw UnsupportedError('Rust JMA local weather owner unavailable');
+    }
+    if (useNative) {
+      try {
+        _owner = NativeJmaLocalWeatherOwner(
+          readPrefs: _readPrefsRaw,
+          savePrefs: _savePrefsRaw,
+          get: (uri) => _client.get(sourceUri(uri), headers: _requestHeaders),
+          onState: _publishNativeState,
+          manualClock: manualNativeClockForTest,
+        );
+      } catch (error) {
+        if (kIsWeb) {
+          _ownerUnavailable = true;
+          stateNotifier.value = const JmaLocalWeatherState(
+            status: JmaLocalWeatherStatus.failed,
+          );
+          return;
+        }
+        if (client == null) _client.close();
+        throw StateError(
+          'Could not start Rust JMA local weather owner: $error',
+        );
+      }
+    }
+  }
 
   static const String _baseUrl = 'https://www.jma.go.jp/bosai';
   static const Duration refreshInterval = Duration(minutes: 10);
@@ -637,12 +692,114 @@ class JmaLocalWeatherService {
       kIsWeb ? const {'Accept': 'application/json, text/plain, */*'} : _headers;
 
   final http.Client _client;
+  NativeJmaLocalWeatherOwner? _owner;
+  bool _ownerUnavailable = false;
   final ValueNotifier<JmaLocalWeatherState> stateNotifier =
       ValueNotifier<JmaLocalWeatherState>(const JmaLocalWeatherState());
+
+  @visibleForTesting
+  bool get usesNativeOwnerForTest => _owner != null;
+
+  @visibleForTesting
+  void advanceNativeOwnerForTest(int elapsedMs) =>
+      _owner!.advanceForTest(elapsedMs);
 
   /// 接收 Android 前台服务已经完成请求和解析的状态快照。
   void ingestExternalState(JmaLocalWeatherState state) {
     stateNotifier.value = state;
+    _owner?.ingestExternalState(state.observation != null);
+  }
+
+  Future<Map<String, Object?>> _readPrefsRaw() async {
+    final prefs = await SharedPreferences.getInstance();
+    return {
+      'anchorLat': prefs.getDouble(_cacheAnchorLatKey),
+      'anchorLng': prefs.getDouble(_cacheAnchorLngKey),
+      'stationId': prefs.getString(_cacheStationIdKey),
+      'stationName': prefs.getString(_cacheStationNameKey),
+      'stationLat': prefs.getDouble(_cacheStationLatKey),
+      'stationLng': prefs.getDouble(_cacheStationLngKey),
+    };
+  }
+
+  Future<void> _savePrefsRaw(
+    double latitude,
+    double longitude,
+    Map<String, dynamic> station,
+  ) async {
+    final prefs = await SharedPreferences.getInstance();
+    await Future.wait([
+      prefs.setDouble(_cacheAnchorLatKey, latitude),
+      prefs.setDouble(_cacheAnchorLngKey, longitude),
+      prefs.setString(_cacheStationIdKey, station['id'] as String),
+      prefs.setString(_cacheStationNameKey, station['name'] as String),
+      prefs.setDouble(
+        _cacheStationLatKey,
+        (station['latitude'] as num).toDouble(),
+      ),
+      prefs.setDouble(
+        _cacheStationLngKey,
+        (station['longitude'] as num).toDouble(),
+      ),
+    ]);
+  }
+
+  static JmaAmedasStation _stationFromNative(Map<String, dynamic> raw) =>
+      JmaAmedasStation(
+        id: raw['id'] as String,
+        name: raw['name'] as String,
+        latitude: (raw['latitude'] as num).toDouble(),
+        longitude: (raw['longitude'] as num).toDouble(),
+        altitude: (raw['altitude'] as num?)?.toDouble(),
+      );
+
+  static DateTime? _dateTimeFromNative(Object? raw) =>
+      raw is String && raw.isNotEmpty ? DateTime.tryParse(raw) : null;
+
+  static JmaLocalWeatherObservation _observationFromNative(
+    Map<String, dynamic> raw,
+  ) => JmaLocalWeatherObservation(
+    station: _stationFromNative(raw['station'] as Map<String, dynamic>),
+    locationPath: raw['locationPath'] as String? ?? '',
+    precipitation: (raw['precipitation'] as num?)?.toDouble(),
+    precipitation10m: (raw['precipitation10m'] as num?)?.toDouble(),
+    temperature: (raw['temperature'] as num?)?.toDouble(),
+    pressure: (raw['pressure'] as num?)?.toDouble(),
+    humidity: (raw['humidity'] as num?)?.toDouble(),
+    windDirection: raw['windDirection'] as String? ?? '',
+    windDirectionDegree: (raw['windDirectionDegree'] as num?)?.toDouble(),
+    windSpeed: (raw['windSpeed'] as num?)?.toDouble(),
+    visibility: (raw['visibility'] as num?)?.toDouble(),
+    observedAt: _dateTimeFromNative(raw['observedAt']),
+    forecastSummary: raw['forecastSummary'] as String? ?? '',
+    alarms: List<JmaWeatherAlarm>.unmodifiable([
+      for (final item in (raw['alarms'] as List? ?? const []))
+        JmaWeatherAlarm(
+          code: (item as Map)['code'] as String? ?? '',
+          label: item['label'] as String? ?? '',
+          status: item['status'] as String? ?? '',
+          severityRank: (item['severityRank'] as num?)?.toInt() ?? 2,
+        ),
+    ]),
+  );
+
+  void _publishNativeState(Map<String, dynamic> wire) {
+    if (_disposed) return;
+    final status = switch (wire['status']) {
+      'noLocation' => JmaLocalWeatherStatus.noLocation,
+      'resolvingStation' => JmaLocalWeatherStatus.resolvingStation,
+      'loading' => JmaLocalWeatherStatus.loading,
+      'ready' => JmaLocalWeatherStatus.ready,
+      'failed' => JmaLocalWeatherStatus.failed,
+      _ => JmaLocalWeatherStatus.idle,
+    };
+    final stationWire = wire['station'] as Map<String, dynamic>?;
+    final obsWire = wire['observation'] as Map<String, dynamic>?;
+    stateNotifier.value = JmaLocalWeatherState(
+      status: status,
+      station: stationWire == null ? null : _stationFromNative(stationWire),
+      observation: obsWire == null ? null : _observationFromNative(obsWire),
+    );
   }
 
   Timer? _timer;
@@ -656,8 +813,17 @@ class JmaLocalWeatherService {
   int _locationRevision = 0;
 
   Future<void> startForLocation(double latitude, double longitude) async {
-    if (_disposed ||
-        !latitude.isFinite ||
+    if (_disposed) return;
+    if (_ownerUnavailable) {
+      stateNotifier.value = const JmaLocalWeatherState(
+        status: JmaLocalWeatherStatus.failed,
+      );
+      return;
+    }
+    if (_owner case final owner?) {
+      return owner.startForLocation(latitude, longitude);
+    }
+    if (!latitude.isFinite ||
         !longitude.isFinite ||
         latitude < -90 ||
         latitude > 90 ||
@@ -734,7 +900,11 @@ class JmaLocalWeatherService {
   }
 
   void clearLocation() {
-    if (_disposed) return;
+    if (_disposed || _ownerUnavailable) return;
+    if (_owner case final owner?) {
+      owner.clearLocation();
+      return;
+    }
     _locationRevision++;
     _timer?.cancel();
     _timer = null;
@@ -747,7 +917,11 @@ class JmaLocalWeatherService {
   }
 
   void pause({bool clearState = true}) {
-    if (_disposed) return;
+    if (_disposed || _ownerUnavailable) return;
+    if (_owner case final owner?) {
+      owner.pause(clearState);
+      return;
+    }
     _locationRevision++;
     _timer?.cancel();
     _timer = null;
@@ -758,13 +932,12 @@ class JmaLocalWeatherService {
   }
 
   Future<void> refreshNow() async {
+    if (_disposed || _ownerUnavailable) return;
+    if (_owner case final owner?) return owner.refreshNow();
     final station = _station;
     final anchorLat = _anchorLatitude;
     final anchorLng = _anchorLongitude;
-    if (_disposed ||
-        station == null ||
-        anchorLat == null ||
-        anchorLng == null) {
+    if (station == null || anchorLat == null || anchorLng == null) {
       return;
     }
 
@@ -991,9 +1164,14 @@ class JmaLocalWeatherService {
   void dispose() {
     if (_disposed) return;
     _disposed = true;
-    _locationRevision++;
-    _timer?.cancel();
-    _timer = null;
+    if (_owner case final owner?) {
+      owner.dispose();
+      _owner = null;
+    } else {
+      _locationRevision++;
+      _timer?.cancel();
+      _timer = null;
+    }
     _client.close();
     stateNotifier.dispose();
   }

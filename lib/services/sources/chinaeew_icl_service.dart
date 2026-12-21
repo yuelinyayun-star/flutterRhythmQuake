@@ -7,6 +7,10 @@ import '../../models/source_status.dart';
 import '../../models/unified_quake_data.dart';
 import '../quake_event_adapter.dart';
 import 'base_source.dart';
+import 'native_icl_product_stub.dart'
+    if (dart.library.io) 'native_icl_product_io.dart';
+import 'native_chinaeew_icl_http_stub.dart'
+    if (dart.library.io) 'native_chinaeew_icl_http_io.dart';
 
 class ChinaEewIclService extends BaseSourceService {
   static final ChinaEewIclService _instance = ChinaEewIclService._internal();
@@ -20,6 +24,28 @@ class ChinaEewIclService extends BaseSourceService {
   );
   static const pollInterval = Duration(seconds: 30);
   static const _seenReportLimit = 200;
+
+  static int _policy(int op, int a, int b, int fallback) =>
+      NativeChinaEewIclHttp.enabled
+          ? NativeChinaEewIclHttp.apply(op, a, b)
+          : fallback;
+
+  static bool _current(int generation, int? owner) =>
+      owner != null &&
+      _policy(2, generation, owner, generation == owner ? 1 : 0) == 1;
+
+  static bool _okStatus(int status) =>
+      _policy(0, status, 0, status == 200 ? 1 : 0) == 1;
+
+  static bool _validEnvelope(Object? decoded) {
+    if (decoded is! Map) return false;
+    final validCode = decoded['code'] == 0;
+    final hasList = decoded['data'] is List;
+    return _policy(1, validCode ? 1 : 0, hasList ? 1 : 0,
+        validCode && hasList ? 1 : 0) == 1;
+  }
+
+  static Duration get _timeout => Duration(seconds: _policy(6, 0, 0, 15));
 
   http.Client client = http.Client();
   final _stateController = StreamController<void>.broadcast();
@@ -53,6 +79,8 @@ class ChinaEewIclService extends BaseSourceService {
   @override
   void connect() {
     if (_enabled) return;
+    NativeChinaEewIclHttp.requireAbi();
+    if (NativeChinaEewIclHttp.enabled) NativeIclProduct.requireAbi();
     _enabled = true;
     _hasBaseline = false;
     _seenReports.clear();
@@ -68,8 +96,8 @@ class ChinaEewIclService extends BaseSourceService {
 
   Future<void> _poll(int generation) async {
     if (!_enabled ||
-        generation != _generation ||
-        _inFlightGeneration == generation) {
+        !_current(generation, _generation) ||
+        _current(generation, _inFlightGeneration)) {
       return;
     }
     _inFlightGeneration = generation;
@@ -77,44 +105,46 @@ class ChinaEewIclService extends BaseSourceService {
     try {
       final response = await client
           .get(listEndpoint)
-          .timeout(const Duration(seconds: 15));
-      if (response.statusCode != 200) {
+          .timeout(_timeout);
+      if (!_okStatus(response.statusCode)) {
         throw StateError('HTTP ${response.statusCode}');
       }
       final decoded = decodeApiJsonBytes(response.bodyBytes);
-      if (decoded is! Map || decoded['code'] != 0 || decoded['data'] is! List) {
+      if (!_validEnvelope(decoded)) {
         throw const FormatException('Invalid ICL warning list');
       }
-      if (!_enabled || generation != _generation) return;
-      final entries = (decoded['data'] as List).whereType<Map>().toList();
+      if (!_enabled || !_current(generation, _generation)) return;
+      final entries = ((decoded as Map)['data'] as List).whereType<Map>().toList();
       listedEvents = entries.length;
       latestListedEvent = entries.isEmpty
           ? null
           : QuakeEventAdapter.convertChinaEewIcl(
               Map<String, dynamic>.from(entries.first),
               isSnapshot: true,
+              nativeProduct: NativeChinaEewIclHttp.enabled,
             );
       final baseline = !_hasBaseline;
       for (final entry in entries) {
-        if (!_enabled || generation != _generation) return;
+        if (!_enabled || !_current(generation, _generation)) return;
         final summary = Map<String, dynamic>.from(entry);
         final id = summary['eventId']?.toString();
         final revision = (summary['updates'] as num?)?.toInt();
-        if (id == null || id.isEmpty || revision == null || revision < 1) {
+        if (id == null || id.isEmpty || revision == null) continue;
+        final previous = _seenReports[id] ?? 0;
+        if (_policy(3, revision, previous, revision >= 1 && revision > previous ? 1 : 0) != 1) {
           continue;
         }
-        final previous = _seenReports[id];
-        if (previous != null && revision <= previous) continue;
         _seenReports[id] = revision;
-        if (_seenReports.length > _seenReportLimit) {
-          final removeCount = _seenReports.length - _seenReportLimit;
+        final removeCount = _policy(4, _seenReports.length, 0,
+            _seenReports.length - _seenReportLimit);
+        if (removeCount > 0) {
           final oldest = _seenReports.keys.take(removeCount).toList();
           _seenReports.removeWhere((key, _) => oldest.contains(key));
         }
         if (baseline || !_isRecent(summary['updateAt'])) continue;
         final body = await _matchingDetail(id, revision) ?? summary;
-        if (!_enabled || generation != _generation) return;
-        final event = QuakeEventAdapter.convertChinaEewIcl(body);
+        if (!_enabled || !_current(generation, _generation)) return;
+        final event = QuakeEventAdapter.convertChinaEewIcl(body, nativeProduct: NativeChinaEewIclHttp.enabled);
         if (event == null) continue;
         emitUnified(event);
         receivedReports++;
@@ -124,13 +154,14 @@ class ChinaEewIclService extends BaseSourceService {
       lastError = null;
       _setStatus(SourceStatus.connected);
     } catch (error) {
-      if (!_enabled || generation != _generation) return;
+      if (!_enabled || !_current(generation, _generation)) return;
       lastError = error is FormatException ? '报文格式未识别' : '预警列表连接失败';
       _setStatus(SourceStatus.error);
     } finally {
-      if (_inFlightGeneration == generation) _inFlightGeneration = null;
-      if (_enabled && generation == _generation) {
-        _pollTimer = Timer(pollInterval, () => unawaited(_poll(generation)));
+      if (_current(generation, _inFlightGeneration)) _inFlightGeneration = null;
+      if (_enabled && _current(generation, _generation)) {
+        _pollTimer = Timer(Duration(seconds: _policy(7, 0, 0, pollInterval.inSeconds)),
+            () => unawaited(_poll(generation)));
       }
     }
   }
@@ -140,14 +171,16 @@ class ChinaEewIclService extends BaseSourceService {
       final uri = Uri.parse('${listEndpoint.origin}/v1/earlywarnings/$id');
       final response = await client
           .get(uri)
-          .timeout(const Duration(seconds: 15));
-      if (response.statusCode != 200) return null;
+          .timeout(_timeout);
+      if (!_okStatus(response.statusCode)) return null;
       final decoded = decodeApiJsonBytes(response.bodyBytes);
-      if (decoded is! Map || decoded['code'] != 0 || decoded['data'] is! List) {
+      if (!_validEnvelope(decoded)) {
         return null;
       }
-      for (final entry in (decoded['data'] as List).reversed) {
-        if (entry is Map && entry['updates'] == revision) {
+      for (final entry in ((decoded as Map)['data'] as List).reversed) {
+        if (entry is Map &&
+            _policy(2, entry['updates'] == revision ? 1 : 0, 1,
+                entry['updates'] == revision ? 1 : 0) == 1) {
           return Map<String, dynamic>.from(entry);
         }
       }
@@ -164,8 +197,11 @@ class ChinaEewIclService extends BaseSourceService {
       isUtc: true,
     );
     final age = DateTime.now().toUtc().difference(timestamp);
-    return age >= const Duration(seconds: -30) &&
-        age <= const Duration(minutes: 2);
+    return _policy(5, age.inMicroseconds, 0,
+        age >= const Duration(seconds: -30) &&
+                age <= const Duration(minutes: 2)
+            ? 1
+            : 0) == 1;
   }
 
   @override

@@ -11,6 +11,7 @@ import 'native_seedlink_codec.dart';
 import 'package:http/http.dart' as http;
 import 'fdsn_channel_sensitivity.dart';
 import 'fdsn_channel_catalog.dart';
+import 'native_fdsn_station_api.dart';
 import 'fdsn_stream_catalog.dart';
 import 'fdsn_seedlink_info.dart';
 import 'fdsn_station_service.dart';
@@ -390,9 +391,20 @@ class FdsnMotionService {
 
     _initialDiscoveryComplete = true;
     _installStreams(streams);
-    final incomplete = enabledSources.any((s) => _discoveryComplete[s] != true);
+    final minutes = NativeFdsnStationApi.selected
+        ? NativeFdsnStationApi.transform(
+                18,
+                jsonEncode([
+                  for (final source in enabledSources)
+                    _discoveryComplete[source] == true,
+                ]),
+              ).single
+              as int
+        : enabledSources.any((source) => _discoveryComplete[source] != true)
+        ? 1
+        : 15;
     _discoveryRetry?.cancel();
-    _discoveryRetry = Timer(Duration(minutes: incomplete ? 1 : 15), () {
+    _discoveryRetry = Timer(Duration(minutes: minutes), () {
       _discoveryRetry = null;
       if (_isCurrentRun(generation)) {
         unawaited(_startConnections(stationLimit, enabledSources, generation));
@@ -405,8 +417,24 @@ class FdsnMotionService {
       streams.map((s) => (s.source, s.network, s.station)),
     );
     final groups = <String, List<FdsnSeedLinkStream>>{};
-    for (final stream in streams) {
-      groups.putIfAbsent('${stream.host}:${stream.port}', () => []).add(stream);
+    if (NativeFdsnStationApi.selected) {
+      final plan = NativeFdsnStationApi.transform(
+        17,
+        jsonEncode([
+          for (final stream in streams) [stream.host, stream.port],
+        ]),
+      );
+      for (final group in plan.cast<List<dynamic>>()) {
+        groups[group[0] as String] = [
+          for (final id in (group[1] as List<dynamic>).cast<int>()) streams[id],
+        ];
+      }
+    } else {
+      for (final stream in streams) {
+        groups
+            .putIfAbsent('${stream.host}:${stream.port}', () => [])
+            .add(stream);
+      }
     }
 
     // A source can lose every station to a more direct provider after discovery.
@@ -428,9 +456,20 @@ class FdsnMotionService {
         final existing = previous.streams
             .map((s) => '${s.network}.${s.station}:${s.selector}')
             .toSet();
-        if (setEquals(wanted, existing) &&
-            previous.port == first.port &&
-            previous.secure == first.secure) {
+        final samePort = previous.port == first.port;
+        final sameSecurityMode = previous.secure == first.secure;
+        if (NativeFdsnStationApi.selected
+            ? NativeFdsnStationApi.transform(
+                    19,
+                    jsonEncode([
+                      wanted.toList(),
+                      existing.toList(),
+                      samePort,
+                      sameSecurityMode,
+                    ]),
+                  ).single
+                  as bool
+            : setEquals(wanted, existing) && samePort && sameSecurityMode) {
           continue;
         }
         _connections.remove(previous);
@@ -613,16 +652,28 @@ class FdsnMotionService {
         );
         if (!_isCurrentRun(generation)) return <FdsnSeedLinkStream>[];
         final lastDiscovery = _discoveredAt[source.source];
-        if (lastDiscovery == null ||
-            DateTime.now().difference(lastDiscovery) >
-                FdsnSeedLinkInfo.maxDataAge) {
+        if (NativeFdsnStationApi.selected
+            ? (lastDiscovery == null ||
+                  NativeFdsnStationApi.gate(
+                    11,
+                    1,
+                    DateTime.now().microsecondsSinceEpoch,
+                    lastDiscovery.microsecondsSinceEpoch,
+                  ))
+            : lastDiscovery == null ||
+                  DateTime.now().difference(lastDiscovery) >
+                      FdsnSeedLinkInfo.maxDataAge) {
           _discovered.remove(source.source);
         }
-        if (loaded.isNotEmpty || _discoveryComplete[source.source] == true) {
+        final complete = _discoveryComplete[source.source] == true;
+        if (NativeFdsnStationApi.selected
+            ? NativeFdsnStationApi.gate(12, loaded.length, complete ? 1 : 0)
+            : loaded.isNotEmpty || complete) {
           final previous = _discovered[source.source];
-          _discovered[source.source] =
-              _discoveryComplete[source.source] == true || previous == null
+          _discovered[source.source] = complete || previous == null
               ? loaded
+              : NativeFdsnStationApi.selected
+              ? _mergeNativeDiscovery(previous, loaded)
               : {
                   for (final stream in previous)
                     '${stream.network}.${stream.station}': stream,
@@ -635,12 +686,17 @@ class FdsnMotionService {
             _discovered[source.source] ?? const <FdsnSeedLinkStream>[];
         pending.remove(source.source);
         if (!_initialDiscoveryComplete) {
-          final ready = enabledSources.where(
-            (name) =>
-                !pending.contains(name) &&
-                (name != 'EarthScope' ||
-                    !pending.any((name) => name != 'EarthScope')),
-          );
+          final ready = NativeFdsnStationApi.selected
+              ? NativeFdsnStationApi.transform(
+                  16,
+                  jsonEncode([enabledSources.toList(), pending.toList()]),
+                ).cast<String>()
+              : enabledSources.where(
+                  (name) =>
+                      !pending.contains(name) &&
+                      (name != 'EarthScope' ||
+                          !pending.any((name) => name != 'EarthScope')),
+                );
           _installStreams(
             _selectStreams([
               for (final name in ready) _discovered[name] ?? const [],
@@ -658,6 +714,28 @@ class FdsnMotionService {
     List<List<FdsnSeedLinkStream>> lists,
     int stationLimit,
   ) {
+    if (NativeFdsnStationApi.selected) {
+      final flat = lists.expand((e) => e).toList(growable: false);
+      List<Object> row(FdsnSeedLinkStream s) => [
+        s.source,
+        s.network,
+        s.station,
+        s.selector,
+        FdsnSourceCatalog.find(s.source)?.priority ?? 0,
+      ];
+      final ids = NativeFdsnStationApi.transform(
+        14,
+        jsonEncode([
+          [for (final list in lists) list.map(row).toList(growable: false)],
+          [
+            for (final connection in _connections)
+              for (final stream in connection.streams) row(stream),
+          ],
+          stationLimit,
+        ]),
+      );
+      return [for (final id in ids.cast<int>()) flat[id]];
+    }
     final available = <String, FdsnSeedLinkStream>{
       for (final list in lists)
         for (final stream in list)
@@ -721,6 +799,20 @@ class FdsnMotionService {
     return merged;
   }
 
+  static List<FdsnSeedLinkStream> _mergeNativeDiscovery(
+    List<FdsnSeedLinkStream> previous,
+    List<FdsnSeedLinkStream> loaded,
+  ) {
+    final streams = [...previous, ...loaded];
+    final ids = NativeFdsnStationApi.transform(
+      15,
+      jsonEncode([
+        for (final stream in streams) '${stream.network}.${stream.station}',
+      ]),
+    );
+    return [for (final id in ids.cast<int>()) streams[id]];
+  }
+
   @visibleForTesting
   List<FdsnSeedLinkStream> selectStreamsForTesting(
     List<List<FdsnSeedLinkStream>> lists,
@@ -733,7 +825,14 @@ class FdsnMotionService {
     int limit,
   ) async {
     _discoveryComplete[source.source] = false;
-    if (source.host == 'rtserve.earthscope.org' && _channelCatalog != null) {
+    final officialHttpHost = source.host == 'rtserve.earthscope.org';
+    if (NativeFdsnStationApi.selected
+        ? NativeFdsnStationApi.gate(
+            13,
+            officialHttpHost ? 1 : 0,
+            _channelCatalog == null ? 0 : 1,
+          )
+        : officialHttpHost && _channelCatalog != null) {
       try {
         final response = await _channelCatalog!.client
             .get(
@@ -742,7 +841,9 @@ class FdsnMotionService {
             )
             .timeout(const Duration(seconds: 60));
         if (!_isCurrentRun(generation)) return const [];
-        if (response.statusCode == 200) {
+        if (NativeFdsnStationApi.selected
+            ? NativeFdsnStationApi.gate(2, response.statusCode)
+            : response.statusCode == 200) {
           final stations = await compute(parseFdsnStreamCatalog, (
             utf8.decode(response.bodyBytes),
             DateTime.now().toUtc(),
@@ -781,6 +882,22 @@ class FdsnMotionService {
       limit: limit,
       clock: () => DateTime.now().toUtc(),
     );
+    String? completionReason() {
+      if (!NativeFdsnStationApi.selected) {
+        return info.complete
+            ? 'complete'
+            : info.enough
+            ? 'limit'
+            : null;
+      }
+      // Same priority: complete stream wins even when limit has been reached.
+      if (NativeFdsnStationApi.gate(14, 0, info.complete ? 1 : 0))
+        return 'complete';
+      return NativeFdsnStationApi.gate(14, 0, info.enough ? 1 : 0)
+          ? 'limit'
+          : null;
+    }
+
     final done = Completer<void>();
     var finishReason = 'socket-closed';
     var bytesReceived = 0;
@@ -822,8 +939,9 @@ class FdsnMotionService {
           timeoutTimer = Timer(const Duration(seconds: 90), idleTimeout);
           try {
             info.addBytes(chunk);
-            if (info.complete || info.enough) {
-              finishReason = info.complete ? 'complete' : 'limit';
+            final reason = completionReason();
+            if (reason != null) {
+              finishReason = reason;
               complete();
             }
           } catch (e) {
@@ -854,7 +972,7 @@ class FdsnMotionService {
     }
 
     if (!_isCurrentRun(generation)) return const [];
-    _discoveryComplete[source.source] = info.complete || info.enough;
+    _discoveryComplete[source.source] = completionReason() != null;
     final streams = [
       for (final s in info.stations)
         FdsnSeedLinkStream(

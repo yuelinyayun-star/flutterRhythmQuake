@@ -23,6 +23,9 @@ import 'native_ka_history.dart';
 import 'nied_array_observation_processor.dart';
 import 'nied_background_worker.dart';
 import 'nied_monitor.dart';
+import 'native_nied_live_policy.dart';
+import 'native_nied_topology.dart';
+import 'nied_native_monitor_fixture.dart';
 import 'nied_source_estimation_worker.dart';
 import 'nied_source_station_frame.dart';
 import 'nied_yahoo_service.dart';
@@ -95,11 +98,29 @@ class NiedPipelineFrame {
   final int? ingressRevision;
 }
 
+/// Raw, Rust-owned observations for the isolated loopback host, deliberately
+/// not a [NiedPipelineFrame]. Optional KA/detection data has no effect or history sink.
+final class NiedNativeLoopbackBatch {
+  NiedNativeLoopbackBatch(
+    this.source,
+    this.dataTime,
+    this.revision,
+    Map<String, dynamic> prepared,
+  ) : prepared = Map.unmodifiable(prepared);
+
+  final String source;
+  final DateTime dataTime;
+  final int revision;
+  final Map<String, dynamic> prepared;
+}
+
 /// One owner from live HTTP/WS ingress through KA, detection, inference input,
 /// timers and archive projection. The host only forwards display/effect output.
 class NiedRealtimePipeline {
   static NiedRealtimePipeline? active;
-  bool get acceptsGifInjection => _source == 'lmoni' || _source == 'kmoni';
+  static NiedRealtimePipeline? _nativeLoopbackLease;
+  bool get acceptsGifInjection =>
+      _nativeLoopback == null && (_source == 'lmoni' || _source == 'kmoni');
   static bool get supported => !kIsWeb && NativeKaHistorySession.supported;
   void Function(NiedPipelineFrame)? onFrame;
   void Function(NiedSourceEstimationResult)? onEstimate;
@@ -142,7 +163,77 @@ class NiedRealtimePipeline {
     this.testPrefecturesJson,
     this.externalIngress = false,
     this.yahooBridgeGeneration,
-  });
+  }) : _nativeLoopback = null,
+       _nativeLoopbackDetection = false,
+       _nativeLoopbackArchive = false;
+
+  /// Windows Debug + local HTTP fixture only. Production constructors remain
+  /// on the old pipeline and never route these batches into effects.
+  @visibleForTesting
+  NiedRealtimePipeline.forNativeLoopback({
+    required int loopbackPort,
+    bool automatic = true,
+    bool detection = false,
+    bool useExistingReplayArchive = false,
+    String? journalRoot,
+    DateTime Function()? now,
+    Duration Function()? elapsed,
+  }) : testMode = true,
+       testPrefecturesJson = null,
+       externalIngress = false,
+       yahooBridgeGeneration = null,
+       _nativeLoopbackDetection = detection,
+       _nativeLoopbackArchive = useExistingReplayArchive,
+       _nativeLoopback = NiedMonitorService.forNativeFixture(
+         loopbackPort: loopbackPort,
+         automatic: automatic,
+         orderedPrepared: true,
+         detection: detection,
+         detectionArchive: useExistingReplayArchive,
+         journalRoot: journalRoot,
+         now: now,
+         elapsed: elapsed,
+       );
+
+  final NiedMonitorService? _nativeLoopback;
+  final bool _nativeLoopbackDetection;
+  final bool _nativeLoopbackArchive;
+  StreamSubscription<Map<String, dynamic>>? _nativeLoopbackSub;
+  Future<void>? _nativeLoopbackClosing;
+  int _lastNativeLoopbackRevision = 0;
+  Map<String, dynamic>? _nativeLoopbackState;
+
+  /// Only actual Rust observation publications. Transport state/diagnostics
+  /// never create a batch, and partial rows never reach ordinary onFrame.
+  @visibleForTesting
+  void Function(NiedNativeLoopbackBatch)? onNativeLoopbackBatch;
+
+  /// Rust expiry and observation batches share ordered delivery here.
+  /// The consumer may inspect actions, but this host never dispatches them.
+  @visibleForTesting
+  void Function(Map<String, dynamic> result, bool observation)?
+  onNativeLoopbackDetection;
+
+  /// Optional inspect-only sink when direct recording is NOT selected.
+  /// A direct archive is appended in Rust, never on both paths.
+  @visibleForTesting
+  void Function(int type, Map<String, dynamic> record)?
+  onNativeLoopbackArchiveIntent;
+
+  @visibleForTesting
+  Map<String, dynamic>? get nativeLoopbackState => _nativeLoopbackState;
+
+  @visibleForTesting
+  Future<void> get nativeLoopbackClosed =>
+      _nativeLoopbackClosing ?? Future.value();
+
+  @visibleForTesting
+  Future<void> tickNativeLoopbackForTest() =>
+      _nativeLoopback!.advanceNativeFixtureClock();
+
+  @visibleForTesting
+  void setNativeLoopbackPhysicalPermissionForTest(bool enabled) =>
+      _nativeLoopback!.setPhysicalLayersEnabled(enabled);
 
   bool get isRunning => _source != null;
 
@@ -153,6 +244,29 @@ class NiedRealtimePipeline {
     required bool estimate,
   }) async {
     if (_disposed) return;
+    if (_nativeLoopback case final monitor?) {
+      await _startNativeLoopback(
+        monitor,
+        source,
+        replay,
+        sensitivity,
+        estimate,
+      );
+      return;
+    }
+    if (_nativeLoopbackLease != null) {
+      throw StateError('An isolated Rust NIED owner is active or closing');
+    }
+    if (!testMode &&
+        !externalIngress &&
+        (source == 'lmoni' || source == 'kmoni') &&
+        NativeNiedLivePolicy.required &&
+        !NativeNiedLivePolicy.supported) {
+      stop();
+      onStatus?.call(WhewsSocketState.error);
+      onError?.call(StateError(NiedMonitorService.livePolicyUnavailableMessage));
+      return;
+    }
     _restartTimer?.cancel();
     _restartTimer = null;
     final same =
@@ -170,12 +284,176 @@ class NiedRealtimePipeline {
     if (_source == source) _sendSettings();
   }
 
+  Future<void> _startNativeLoopback(
+    NiedMonitorService monitor,
+    String source,
+    NiedReplayConfig replay,
+    int sensitivity,
+    bool estimate,
+  ) async {
+    if ((source != 'lmoni' && source != 'kmoni') ||
+        (replay.enabled && replay.startJst == null) ||
+        (estimate && !_nativeLoopbackDetection)) {
+      throw UnsupportedError(
+        'Rust loopback only supports the selected Lmoni/Kmoni fixture',
+      );
+    }
+    if (_nativeLoopbackArchive &&
+        (!_nativeLoopbackDetection ||
+            !NiedReplayLogger.instance.hasNiedDebugArchiveRoot)) {
+      throw UnsupportedError(
+        'NIED direct archive requires an isolated temporary logger root',
+      );
+    }
+    if (_source == source &&
+        _replay.enabled == replay.enabled &&
+        _replay.startJst == replay.startJst &&
+        _replay.stepSeconds == replay.stepSeconds) {
+      _sensitivity = sensitivity;
+      _estimate = estimate;
+      if (_nativeLoopbackDetection) {
+        monitor.configureNativeFixtureDetection(sensitivity, estimate);
+      }
+      return;
+    }
+    if (isRunning) stop();
+    final revision = ++_generation;
+    await nativeLoopbackClosed;
+    await _previousOwner.wait();
+    if (_disposed || _generation != revision) return;
+    if ((_nativeLoopbackLease != null &&
+            !identical(_nativeLoopbackLease, this)) ||
+        (active != null && !identical(active, this))) {
+      throw StateError('Another NIED pipeline already owns ingress');
+    }
+    _nativeLoopbackLease = this;
+    active = this;
+    _source = source;
+    _replay = replay;
+    _nativeLoopbackState = null;
+    _lastNativeLoopbackRevision = 0;
+    _sensitivity = sensitivity;
+    _estimate = estimate;
+    _nativeLoopbackSub = monitor.nativeFixtureFrames.listen((state) {
+      if (revision != _generation || _source != source) return;
+      void ack() {
+        if (revision != _generation) return;
+        if (state['niedJournalEpoch'] case final int epoch) {
+          monitor.ackNativeFixturePublication(
+            epoch,
+            state['niedJournalSequence'] as int,
+          );
+        }
+      }
+
+      try {
+        if (state['niedDetectionLab'] case final Map detection) {
+          if (detection['error'] case final String error) {
+            onError?.call(StateError(error));
+            stop();
+            return;
+          }
+          final result = Map<String, dynamic>.unmodifiable(detection);
+          final observation = state['niedObservationBatch'] == true;
+          // A hold's internal delta is retained by the Rust owner, just as the
+          // old Dart detector did not emit an application frame for that delta.
+          if (!observation && (result['idlePublications'] as List).isEmpty) {
+            ack();
+            return;
+          }
+          onNativeLoopbackDetection?.call(result, observation);
+          if (revision != _generation) return;
+          if (result['niedArchiveEnqueueFailures'] case final int count) {
+            onError?.call(
+              StateError(
+                'NIED archive worker rejected $count record intent(s)',
+              ),
+            );
+          }
+          if (onNativeLoopbackArchiveIntent case final sink?
+              when !_nativeLoopbackArchive) {
+            for (final record in result['archiveIntents'] as List) {
+              if (revision != _generation) return;
+              sink(3, Map<String, dynamic>.unmodifiable(record as Map));
+            }
+          }
+        }
+        if (state['niedDetectionOnly'] == true) {
+          ack();
+          return;
+        }
+        if (state['niedObservationBatch'] != true) {
+          _nativeLoopbackState = Map.unmodifiable(state);
+          if (state['niedObservationDeliveryError'] case final String error) {
+            onError?.call(StateError(error));
+            stop();
+          }
+          return;
+        }
+        final id = state['niedPublicationRevision'];
+        final stamp = niedFixtureJst(state['dataTimeMs']);
+        if (id is! int || id <= _lastNativeLoopbackRevision || stamp == null) {
+          return;
+        }
+        _lastNativeLoopbackRevision = id;
+        onNativeLoopbackBatch?.call(
+          NiedNativeLoopbackBatch(source, stamp, id, state),
+        );
+        ack();
+      } catch (error) {
+        onError?.call(error);
+        stop();
+      }
+    });
+    try {
+      monitor.configureEndpoint(source);
+      monitor.configureReplay(replay);
+      if (_nativeLoopbackDetection) {
+        monitor.configureNativeFixtureDetection(sensitivity, estimate);
+      }
+      if (_nativeLoopbackArchive) {
+        _syncNativeLoopbackArchive();
+      }
+      monitor.start();
+      if (_nativeLoopbackArchive) {
+        NiedReplayLogger.instance.niedDebugArchiveLifecycle.addListener(
+          _syncNativeLoopbackArchive,
+        );
+      }
+    } catch (_) {
+      stop();
+      rethrow;
+    }
+  }
+
+  void _syncNativeLoopbackArchive() {
+    if (_source == null || !_nativeLoopbackArchive) return;
+    _nativeLoopback!.configureNativeFixtureDetectionArchive(
+      NiedReplayLogger.instance.debugNiedArchiveTicket(),
+    );
+  }
+
   void setSensitivity(int value) {
     _sensitivity = value;
+    if (_nativeLoopbackDetection) {
+      _nativeLoopback!.configureNativeFixtureDetection(value, _estimate);
+      return;
+    }
     _sendSettings();
   }
 
   void setEstimateEnabled(bool value) {
+    if (_nativeLoopbackDetection) {
+      if (_estimate == value) return;
+      _estimate = value;
+      _nativeLoopback!.configureNativeFixtureDetection(_sensitivity, value);
+      return;
+    }
+    if (value && _nativeLoopback != null) {
+      throw UnsupportedError(
+        'Detection and inference are not attached to the fixture',
+      );
+    }
     if (_estimate == value) return;
     _estimate = value;
     _sendSettings();
@@ -198,14 +476,22 @@ class NiedRealtimePipeline {
     ));
   }
 
-  Future<void> acceptHostedColumns(NiedSourceStationFrame columns, {required bool recording}) {
+  Future<void> acceptHostedColumns(
+    NiedSourceStationFrame columns, {
+    required bool recording,
+  }) {
     if (!externalIngress || !isRunning) {
-      return Future.error(StateError('NIED external column owner is not running'));
+      return Future.error(
+        StateError('NIED external column owner is not running'),
+      );
     }
-    return _request('hostedColumns',(columns,recording));
+    return _request('hostedColumns', (columns, recording));
   }
 
-  Future<void> acceptHostedArray(WhewsStationFrame frame, {required bool recording}) {
+  Future<void> acceptHostedArray(
+    WhewsStationFrame frame, {
+    required bool recording,
+  }) {
     if (!externalIngress || frame.source != _source) {
       return Future.error(StateError('Mismatched NIED array owner'));
     }
@@ -261,6 +547,9 @@ class NiedRealtimePipeline {
   }
 
   Future<void> _request(String kind, Object payload) async {
+    if (_nativeLoopback != null) {
+      throw UnsupportedError('The Rust fixture owns all source ingress');
+    }
     final generation = _generation;
     final port = await _ensureStarted();
     if (port == null || generation != _generation) return;
@@ -386,9 +675,15 @@ class NiedRealtimePipeline {
             yahooBridgeGeneration,
             // APK assets are not filesystem siblings of app_process. Read once
             // through the owning FlutterEngine, then parse boundaries in the worker.
-            testPrefecturesJson ?? (externalIngress && !kIsWeb &&
-                defaultTargetPlatform==TargetPlatform.android && (source=='whews' || source=='jian')
-                ? await rootBundle.loadString('assets/maps/japan_prefectures.geojson') : null),
+            testPrefecturesJson ??
+                (externalIngress &&
+                        !kIsWeb &&
+                        defaultTargetPlatform == TargetPlatform.android &&
+                        (source == 'whews' || source == 'jian')
+                    ? await rootBundle.loadString(
+                        'assets/maps/japan_prefectures.geojson',
+                      )
+                    : null),
             NiedReplayLogger.instance.isEnabled,
             StationHistoryCapture.instance.recording,
           ),
@@ -419,6 +714,28 @@ class NiedRealtimePipeline {
   }
 
   void stop() {
+    if (_nativeLoopback case final monitor?) {
+      if (_nativeLoopbackArchive) {
+        NiedReplayLogger.instance.niedDebugArchiveLifecycle.removeListener(
+          _syncNativeLoopbackArchive,
+        );
+        monitor.configureNativeFixtureDetectionArchive(null);
+      }
+      _generation++;
+      _source = null;
+      _nativeLoopbackState = null;
+      if (identical(active, this)) active = null;
+      cancelSourceSubscription(_nativeLoopbackSub);
+      _nativeLoopbackSub = null;
+      if (identical(_nativeLoopbackLease, this)) {
+        monitor.stop();
+        _nativeLoopbackClosing = monitor.nativeFixtureClosed.then((_) {
+          if (identical(_nativeLoopbackLease, this))
+            _nativeLoopbackLease = null;
+        });
+      }
+      return;
+    }
     _restartTimer?.cancel();
     _restartTimer = null;
     _generation++;
@@ -465,6 +782,7 @@ class NiedRealtimePipeline {
   void dispose() {
     _disposed = true;
     stop();
+    _nativeLoopback?.dispose();
   }
 }
 
@@ -502,6 +820,10 @@ void _niedPipelineMain(_Configuration config) {
   StationImageDecoder.cpuOnly = true;
   final logger = NiedReplayLogger.instance;
   logger.externalRecordSink = (type, record) => output.send((type, record));
+  logger.externalDetectionSourceWire = NiedReplayLogger.useRustDetectionSource;
+  logger.externalFrameSourceWire = NiedReplayLogger.useRustFrameSource;
+  logger.externalEpicenterSourceWire = NiedReplayLogger.useRustEpicenterSource;
+  logger.externalTriggerSourceWire = NiedReplayLogger.useRustTriggerSource;
   logger.externalGifSink = (time, url, bytes, layer) =>
       output.send((time, url, bytes, layer));
   logger.setExternalRecordingEnabled(logging);
@@ -513,6 +835,14 @@ void _niedPipelineMain(_Configuration config) {
     recording,
     prefecturesJson: prefecturesJson,
     yahooBridgeGeneration: yahooBridgeGeneration,
+    requireRustArrayDirectory: NativeNiedTopology.requiresArrayDirectory &&
+        (!testMode || const bool.fromEnvironment('RQ_NIED_TEST_REQUIRE_RUST_RANK')),
+    requireRustRanking: SrevSourceProjection.requiresRustWideSelection &&
+        (!testMode || const bool.fromEnvironment('RQ_NIED_TEST_REQUIRE_RUST_RANK')),
+    requireForegroundProjection: !externalIngress &&
+        (testMode
+            ? const bool.fromEnvironment('RQ_NIED_TEST_REQUIRE_FOREGROUND_PROJECTION')
+            : SrevSourceProjection.androidForegroundNeedsRust),
   );
   final input = ReceivePort();
   Future<void> commands = Future.value();
@@ -548,12 +878,15 @@ void _niedPipelineMain(_Configuration config) {
     final (id, kind, payload) = message as (int, String, Object);
     commands = commands.then((_) async {
       try {
-        if(kind=='hostedColumns'){
-          final (columns, recording) = payload as (NiedSourceStationFrame, bool);
-          owner.recording=recording;
-          final stations=NiedSourceStationDecoder().apply(columns);
+        if (kind == 'hostedColumns') {
+          final (columns, recording) =
+              payload as (NiedSourceStationFrame, bool);
+          owner.recording = recording;
+          final stations = NiedSourceStationDecoder().apply(columns);
           // External detector owns and mutates these runtime histories, including on source teardown.
-          for(final station in stations) { station.recentLevel=<int>[]; }
+          for (final station in stations) {
+            station.recentLevel = <int>[];
+          }
           owner.accept(stations);
         } else if (kind == 'hostedArray') {
           final (frame, recording) = payload as (WhewsStationFrame, bool);
@@ -565,7 +898,11 @@ void _niedPipelineMain(_Configuration config) {
           if (frame.coordinates.isEmpty) {
             owner.array.configure(const []);
             owner.inference.reset();
-            owner.accept(const [], hostedObservation:false, transitionAt:frame.transitionAt);
+            owner.accept(
+              const [],
+              hostedObservation: false,
+              transitionAt: frame.transitionAt,
+            );
           } else {
             await owner.processArray(frame, frame.receivedAt!);
           }
@@ -586,17 +923,22 @@ void _niedPipelineMain(_Configuration config) {
         } else if (kind == 'endInjection') {
           owner.resetForInjection();
           if (!testMode && !externalIngress) {
-            owner.monitor.configureEndpoint(source);
-            owner.monitor.configureReplay(replay);
-            owner.monitor.start();
+            owner.startMonitor(replay);
           }
         } else if (kind == 'hostedYahoo') {
-          final (rows, revision, recording) = payload as (TransferableTypedData, int?, bool);
-          final raw = const StandardMessageCodec().decodeMessage(rows.materialize().asByteData());
+          final (rows, revision, recording) =
+              payload as (TransferableTypedData, int?, bool);
+          final raw = const StandardMessageCodec().decodeMessage(
+            rows.materialize().asByteData(),
+          );
           owner.recording = recording;
-          owner.accept(ForegroundStationPayload.decodeNied(raw), ingressRevision: revision);
+          owner.accept(
+            ForegroundStationPayload.decodeNied(raw),
+            ingressRevision: revision,
+          );
         } else if (kind == 'externalFrame') {
-          final (raw, revision, recording) = payload as (Map<String, dynamic>, int?, bool);
+          final (raw, revision, recording) =
+              payload as (Map<String, dynamic>, int?, bool);
           owner.recording = recording;
           final original = raw['originalJson'];
           if (original is Map) {
@@ -632,6 +974,9 @@ class _NiedPipelineOwner {
     this.recording, {
     this.prefecturesJson,
     this.yahooBridgeGeneration,
+    required this.requireRustRanking,
+    required this.requireRustArrayDirectory,
+    required this.requireForegroundProjection,
   }) {
     configure(sensitivity, estimateEnabled);
     detector.onDetectionSnapshotChanged = (snapshot) {
@@ -664,7 +1009,16 @@ class _NiedPipelineOwner {
   final whews = WhewsStationService(kind: WhewsStationKind.nied);
   final jian = JianStationService(kind: WhewsStationKind.nied);
   final detector = ShakeDetectionService.forSource('nied', nativeOwner: true);
-  final inference = SrevSourceProjection();
+  late final inference = SrevSourceProjection(
+    useForegroundNativeContract: requireForegroundProjection,
+  );
+  final bool requireForegroundProjection;
+  bool _foregroundProjectionCapabilityReported = false;
+  final bool requireRustRanking;
+  final bool requireRustArrayDirectory;
+  bool _rankCapabilityReported = false;
+  bool _arrayDirectoryCapabilityReported = false;
+  bool _frameOutputCapabilityReported = false;
   int _hypFrames = 0, _hypUs = 0, _maxHypUs = 0;
   final array = NiedArrayObservationProcessor();
   final encoder = NiedSourceStationEncoder();
@@ -682,6 +1036,21 @@ class _NiedPipelineOwner {
 
   void configure(int sensitivity, bool estimate) {
     detector.setSensitivity(sensitivity);
+    if (estimate && requireForegroundProjection &&
+        !SrevSourceProjection.supportsForegroundNativeContract) {
+      if (!_foregroundProjectionCapabilityReported) {
+        _foregroundProjectionCapabilityReported = true;
+        output.send(('error', 'NIED SREV estimation disabled: Rust foreground projection ABI is unavailable'));
+      }
+      estimate = false;
+    }
+    if (estimate && requireRustRanking && !SrevSourceProjection.useRustWideSelectionState) {
+      if (!_rankCapabilityReported) {
+        _rankCapabilityReported = true;
+        output.send(('error', 'NIED SREV estimation disabled: Rust source ranking v2 is unavailable'));
+      }
+      estimate = false;
+    }
     detector.solveSrev = estimate;
     if (estimateEnabled && !estimate) {
       inference.reset();
@@ -735,10 +1104,20 @@ class _NiedPipelineOwner {
         yahoo.configureReplay(replay);
         yahoo.start();
       default:
-        image.start();
-        monitor.configureEndpoint(source);
-        monitor.configureReplay(replay);
-        monitor.start();
+        if (!NativeNiedLivePolicy.required || NativeNiedLivePolicy.supported) {
+          image.start();
+        }
+        startMonitor(replay);
+    }
+  }
+
+  void startMonitor(NiedReplayConfig replay) {
+    monitor.configureEndpoint(source);
+    monitor.configureReplay(replay);
+    monitor.start();
+    if (monitor.liveStartError case final error?) {
+      output.send(WhewsSocketState.error);
+      output.send(('error', error));
     }
   }
 
@@ -752,7 +1131,37 @@ class _NiedPipelineOwner {
 
   Future<void> processArray(WhewsStationFrame frame, DateTime received) async {
     if (closed || frame.source != source) return;
-    if (frame.coordinates.isEmpty) {
+    final jian = source == 'jian';
+    final int? arrayDecision;
+    if (NativeNiedTopology.requiresArrayDirectory && NativeNiedTopology.arrayDirectorySupported) {
+      Object? wire(double d) => d.isNaN ? null : d.isFinite ? d : d.toString();
+      arrayDecision = NativeNiedTopology.arrayDirectory({
+        'jian': jian,
+        'values': frame.values.length,
+        'coordinates': [
+          for (final x in frame.coordinates) [wire(x.latitude), wire(x.longitude)],
+        ],
+        'old': [
+          for (final station in array.stations)
+            [wire(station.coordinate.latitude), wire(station.coordinate.longitude),
+              if (jian) ...[station.code, station.name, station.prefecture, station.network]],
+        ],
+        if (jian) 'codes': [for (final x in frame.codes) x.trim()],
+        if (jian) 'names': [for (final x in frame.names) x.trim()],
+        if (jian) 'regions': [for (final x in frame.regions) x.trim()],
+        if (jian) 'types': [for (final x in frame.stationTypes) x.trim()],
+      });
+    } else {
+      if (requireRustArrayDirectory) {
+        if (!_arrayDirectoryCapabilityReported) {
+          _arrayDirectoryCapabilityReported = true;
+          output.send(('error', 'NIED array source disabled: Rust station directory unavailable'));
+        }
+        return;
+      }
+      arrayDecision = null;
+    }
+    if (arrayDecision == 3 || (arrayDecision == null && frame.coordinates.isEmpty)) {
       stations = const [];
       detector.reset(detachStations: true);
       emit();
@@ -760,30 +1169,36 @@ class _NiedPipelineOwner {
         output.send(inference.project(const [], stations, received));
       return;
     }
-    if (frame.values.length != frame.coordinates.length ||
-        (source == 'jian' &&
-            (frame.codes.length != frame.coordinates.length ||
-                frame.names.length != frame.coordinates.length ||
-                frame.regions.length != frame.coordinates.length ||
-                frame.stationTypes.length != frame.coordinates.length ||
-                frame.codes.any((code) => code.trim().isEmpty)))) {
-      return;
-    }
-    var same = array.stations.length == frame.coordinates.length;
-    if (same) {
-      for (var i = 0; i < frame.coordinates.length; i++) {
-        final station = array.stations[i];
-        if (station.coordinate != frame.coordinates[i] ||
-            (source == 'jian' &&
-                (station.code != frame.codes[i].trim() ||
-                    (frame.names[i].trim().isNotEmpty &&
-                        station.name != frame.names[i].trim()) ||
-                    (frame.regions[i].trim().isNotEmpty &&
-                        station.prefecture != frame.regions[i].trim()) ||
-                    (frame.stationTypes[i].trim().isNotEmpty &&
-                        station.network != frame.stationTypes[i].trim())))) {
-          same = false;
-          break;
+    if (arrayDecision == 0) return;
+    bool same;
+    if (arrayDecision != null) {
+      same = arrayDecision == 1;
+    } else {
+      if (frame.values.length != frame.coordinates.length ||
+          (source == 'jian' &&
+              (frame.codes.length != frame.coordinates.length ||
+                  frame.names.length != frame.coordinates.length ||
+                  frame.regions.length != frame.coordinates.length ||
+                  frame.stationTypes.length != frame.coordinates.length ||
+                  frame.codes.any((code) => code.trim().isEmpty)))) {
+        return;
+      }
+      same = array.stations.length == frame.coordinates.length;
+      if (same) {
+        for (var i = 0; i < frame.coordinates.length; i++) {
+          final station = array.stations[i];
+          if (station.coordinate != frame.coordinates[i] ||
+              (source == 'jian' &&
+                  (station.code != frame.codes[i].trim() ||
+                      (frame.names[i].trim().isNotEmpty &&
+                          station.name != frame.names[i].trim()) ||
+                      (frame.regions[i].trim().isNotEmpty &&
+                          station.prefecture != frame.regions[i].trim()) ||
+                      (frame.stationTypes[i].trim().isNotEmpty &&
+                          station.network != frame.stationTypes[i].trim())))) {
+            same = false;
+            break;
+          }
         }
       }
     }
@@ -838,7 +1253,13 @@ class _NiedPipelineOwner {
     await Future<void>.delayed(Duration.zero);
   }
 
-  void accept(List<NiedStation> value, {int? ingressRevision, DateTime? receiptOverride, DateTime? transitionAt, bool hostedObservation = true}) {
+  void accept(
+    List<NiedStation> value, {
+    int? ingressRevision,
+    DateTime? receiptOverride,
+    DateTime? transitionAt,
+    bool hostedObservation = true,
+  }) {
     if (closed) return;
     stations = value;
     processing = true;
@@ -861,7 +1282,12 @@ class _NiedPipelineOwner {
         if (_hypUs > _maxHypUs) _maxHypUs = _hypUs;
       }
     }
-    emit(ingressRevision: ingressRevision, hostedObservation: hostedObservation, receiptOverride: receiptOverride, transitionAt:transitionAt);
+    emit(
+      ingressRevision: ingressRevision,
+      hostedObservation: hostedObservation,
+      receiptOverride: receiptOverride,
+      transitionAt: transitionAt,
+    );
     if (estimateEnabled) {
       final time =
           value.fold<DateTime?>(null, (old, s) {
@@ -893,12 +1319,26 @@ class _NiedPipelineOwner {
     emit();
   }
 
-  void emit({int? ingressRevision, bool hostedObservation = false, DateTime? receiptOverride, DateTime? transitionAt}) {
+  void emit({
+    int? ingressRevision,
+    bool hostedObservation = false,
+    DateTime? receiptOverride,
+    DateTime? transitionAt,
+  }) {
     if (closed) return;
     final frame = encoder.capture(stations, includeCatalogue: true);
-    if(yahooBridgeGeneration!=null && _encodedVersion!=frame.catalogueVersion) {
-      _encodedCatalogue=HostedNiedRows.encodeCatalogue(frame);
-      _encodedVersion=frame.catalogueVersion;
+    if (yahooBridgeGeneration != null &&
+        _encodedVersion != frame.catalogueVersion) {
+      _encodedCatalogue = HostedNiedRows.encodeCatalogue(frame);
+      _encodedVersion = frame.catalogueVersion;
+    }
+    final nativeFrameOutput = SrevSourceProjection.requiresRustWideSelection &&
+        NativeNiedTopology.frameOutputSupported;
+    final omitDerivedSinks = requireRustRanking && !nativeFrameOutput;
+    if (omitDerivedSinks && !_frameOutputCapabilityReported &&
+        (stations.isNotEmpty || hostedObservation || transitionAt != null)) {
+      _frameOutputCapabilityReported = true;
+      output.send(('error', 'NIED hosted recording and OBS input disabled: Rust frame output unavailable'));
     }
     final history = recording
         ? _niedFrameHistory(stations, source, detection)
@@ -906,53 +1346,108 @@ class _NiedPipelineOwner {
     DateTime? time;
     DateTime? receipt = receiptOverride;
     final automation = <ObsStationInputSample>[];
-    for (final station in stations) {
-      final observedReceipt = station.lastReceivedAt;
-      if (hostedObservation && receiptOverride == null && observedReceipt != null &&
-          (receipt == null || observedReceipt.isAfter(receipt))) receipt = observedReceipt;
-      final stamp = station.lastDataTime;
-      if (stamp != null && (time == null || stamp.isAfter(time))) time = stamp;
-      if (station.isActive) {
-        automation.add(
-          ObsStationInputSample(
-            stationId: station.code,
-            stationName: station.name,
-            active: true,
-            intensityLevel: JpShindoScale.jmaIndexFromKanameishiLevel(
-              station.kaLevel,
+    if (nativeFrameOutput) {
+      const noStamp = -9223372036854775808;
+      final (dataRow, receiptRow, obsRows) = NativeNiedTopology.frameOutput([
+        for (final s in stations) ...[
+          s.lastDataTime?.microsecondsSinceEpoch ?? noStamp,
+          s.lastReceivedAt?.microsecondsSinceEpoch ?? noStamp,
+          s.lastUpdate?.microsecondsSinceEpoch ?? noStamp,
+          s.isActive ? 1 : 0,
+          s.kaLevel,
+          s.detectState,
+        ],
+      ], hostedObservation && receiptOverride == null);
+      if (dataRow >= 0) time = stations[dataRow].lastDataTime;
+      if (receiptRow >= 0) receipt = stations[receiptRow].lastReceivedAt;
+      for (final (row, observedKind, level, quarters, flags) in obsRows) {
+        final station = stations[row];
+        automation.add(ObsStationInputSample(
+          stationId: station.code,
+          stationName: station.name,
+          active: true,
+          intensityLevel: level,
+          intensity: quarters / 4,
+          latitude: station.coordinate.latitude,
+          longitude: station.coordinate.longitude,
+          observedAt: switch (observedKind) {
+            0 => station.lastDataTime!,
+            1 => station.lastUpdate!,
+            _ => DateTime.now(),
+          },
+          rising: (flags & 1) != 0,
+          strong: (flags & 2) != 0,
+        ));
+      }
+    } else {
+      for (final station in stations) {
+        final observedReceipt = station.lastReceivedAt;
+        if (!omitDerivedSinks && hostedObservation &&
+            receiptOverride == null &&
+            observedReceipt != null &&
+            (receipt == null || observedReceipt.isAfter(receipt)))
+          receipt = observedReceipt;
+        final stamp = station.lastDataTime;
+        if (stamp != null && (time == null || stamp.isAfter(time))) time = stamp;
+        if (!omitDerivedSinks && station.isActive) {
+          automation.add(
+            ObsStationInputSample(
+              stationId: station.code,
+              stationName: station.name,
+              active: true,
+              intensityLevel: JpShindoScale.jmaIndexFromKanameishiLevel(
+                station.kaLevel,
+              ),
+              intensity: JpShindoScale.rawShindoFromKanameishiLevel(
+                station.kaLevel,
+              ),
+              latitude: station.coordinate.latitude,
+              longitude: station.coordinate.longitude,
+              observedAt:
+                  station.lastDataTime ?? station.lastUpdate ?? DateTime.now(),
+              rising: station.detectState == 1,
+              strong: station.detectState >= 6,
             ),
-            intensity: JpShindoScale.rawShindoFromKanameishiLevel(
-              station.kaLevel,
-            ),
-            latitude: station.coordinate.latitude,
-            longitude: station.coordinate.longitude,
-            observedAt:
-                station.lastDataTime ?? station.lastUpdate ?? DateTime.now(),
-            rising: station.detectState == 1,
-            strong: station.detectState >= 6,
-          ),
-        );
+          );
+        }
       }
     }
-    final archiveStamp=receipt??transitionAt;
-    final receivedAt = yahooBridgeGeneration == null ? DateTime.now() : archiveStamp ?? DateTime.now();
+    final archiveStamp = omitDerivedSinks ? null : (receipt ?? transitionAt);
+    final receivedAt = yahooBridgeGeneration == null
+        ? DateTime.now()
+        : archiveStamp ?? DateTime.now();
     final original = StationHistoryCapture.instance.original('$source.nied');
     final generation = yahooBridgeGeneration;
-    final yahooDisplay = generation == null || time == null ? null :
-        MapDragTrace.measure('RQ/stations.yahooOwner.encode', () {
-          final bytes = NiedDisplayFrame.encodeStations(
-            stations, generation: generation, frameStampMicros: time!.microsecondsSinceEpoch);
-          if (bytes == null) return null;
-          final station = NiedDisplayFrame.decode(bytes);
-          if (station == null) return null;
-          final grid = NiedDisplayDetectionFrame.encode(detection,
-            generation: generation, catalogueSignature: station.catalogueSignature,
-            frameStampMicros: station.frameStampMicros);
-          return grid == null ? null : (bytes, grid);
-        });
-    final yahooArchive = generation == null || history == null || archiveStamp == null ? null :
-        MapDragTrace.measure('RQ/stations.yahooOwner.archivePrepare', () =>
-          StationHistoryFrame(receivedAt: archiveStamp, snapshot: history, originalJson: transitionAt == null ? original : null));
+    final yahooDisplay = generation == null || time == null
+        ? null
+        : MapDragTrace.measure('RQ/stations.yahooOwner.encode', () {
+            final bytes = NiedDisplayFrame.encodeStations(
+              stations,
+              generation: generation,
+              frameStampMicros: time!.microsecondsSinceEpoch,
+            );
+            if (bytes == null) return null;
+            final station = NiedDisplayFrame.decode(bytes);
+            if (station == null) return null;
+            final grid = NiedDisplayDetectionFrame.encode(
+              detection,
+              generation: generation,
+              catalogueSignature: station.catalogueSignature,
+              frameStampMicros: station.frameStampMicros,
+            );
+            return grid == null ? null : (bytes, grid);
+          });
+    final yahooArchive =
+        generation == null || history == null || archiveStamp == null
+        ? null
+        : MapDragTrace.measure(
+            'RQ/stations.yahooOwner.archivePrepare',
+            () => StationHistoryFrame(
+              receivedAt: archiveStamp,
+              snapshot: history,
+              originalJson: transitionAt == null ? original : null,
+            ),
+          );
     output.send(
       NiedPipelineFrame(
         source,
@@ -979,7 +1474,9 @@ class _NiedPipelineOwner {
         ingressRevision,
         yahooDisplay,
         yahooArchive,
-        generation == null ? null : HostedNiedRows.encode(frame,separateCatalogue:true),
+        generation == null
+            ? null
+            : HostedNiedRows.encode(frame, separateCatalogue: true),
         receipt,
         _encodedCatalogue,
         transitionAt,

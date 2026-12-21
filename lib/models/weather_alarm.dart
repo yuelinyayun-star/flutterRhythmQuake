@@ -69,9 +69,11 @@ class WeatherAlarm {
     Map<String, dynamic> json, {
     WeatherAlarmSource source = WeatherAlarmSource.fan,
     String apiTypeLabel = '',
+    DateTime? receivedAtUtc,
   }) {
     return WeatherAlarm(
       apiTypeLabel: apiTypeLabel,
+      receivedAtUtc: receivedAtUtc,
       id: json['id']?.toString() ?? '',
       headline: json['headline']?.toString() ?? json['title']?.toString() ?? '',
       effective: json['effective']?.toString() ?? '',
@@ -105,6 +107,8 @@ class WeatherAlarm {
 
   String get revisionKey =>
       '$id|$effective|$headline|$type|$description|$expires';
+
+  static DateTime? parseSourceClockUtc(String value) => _parseChinaStandardTime(value);
 
   static DateTime? _parseChinaStandardTime(String value) {
     final trimmed = value.trim();

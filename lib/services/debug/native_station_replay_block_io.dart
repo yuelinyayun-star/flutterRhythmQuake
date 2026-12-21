@@ -3,7 +3,9 @@ import 'dart:convert';
 import 'dart:ffi';
 import 'dart:isolate';
 import 'dart:typed_data';
+
 import 'package:ffi/ffi.dart';
+
 import '../../models/source_payload.dart';
 import '../../models/station_history_frame.dart';
 import '../sources/native_station_core_library_io.dart';
@@ -12,13 +14,20 @@ import '../sources/native_station_core_library_io.dart';
 class NativeStationReplayBlock {
   static bool get supported => StationCoreLibrary.supported;
   static final _api = _Bindings();
+  static int _validatedModels = 0;
+  static int get validatedModelsForTest => _validatedModels;
   static T _input<T>(
     Map block,
+    bool validateModel,
     T Function(Pointer<Uint8>, int, Pointer<Uint8>, int, Pointer<Uint8>, int)
     call,
   ) => using((arena) {
     final data = block['data'] as String, hash = block['sha256'] as String;
-    final index = JsonUtf8Encoder().convert(block['frames']);
+    final index = JsonUtf8Encoder().convert(
+      validateModel
+          ? {'modelValidation': 1, 'rows': block['frames']}
+          : block['frames'],
+    );
     final d = data.toNativeUtf8(allocator: arena).cast<Uint8>();
     final h = hash.toNativeUtf8(allocator: arena).cast<Uint8>();
     final i = arena<Uint8>(index.length);
@@ -29,37 +38,64 @@ class NativeStationReplayBlock {
     Uint8List bytes,
     int expanded,
     bool error,
+    bool requestedModel,
   ) {
     if (error) throw FormatException(utf8.decode(bytes));
+    final marker = requestedModel
+        ? ByteData.sublistView(bytes).getUint32(20, Endian.little)
+        : 0;
+    if (requestedModel && marker != 0x52504d01 && marker != 0x52504d02) {
+      throw const FormatException(
+        'Missing native station replay model validation',
+      );
+    }
     final roots = PackedSourceJson(bytes).root as List;
+    if (marker == 0x52504d01) _validatedModels++;
     return (
-      [for (final frame in roots) StationHistoryFrame.fromMap(frame as Map)],
+      [
+        for (final frame in roots.cast<Map>())
+          if (marker == 0x52504d01)
+            StationHistoryFrame.fromNativeReplayIndex(
+              receivedMicros: DateTime.parse(frame['receivedAt'] as String)
+                  .microsecondsSinceEpoch,
+              snapshot: frame['snapshot'] as Map<String, dynamic>,
+              originalJson: frame['originalJson'] as Map<String, dynamic>?,
+            )
+          else
+            StationHistoryFrame.fromMap(frame),
+      ],
       expanded,
     );
   }
 
-  static (List<StationHistoryFrame>, int) decode(Map block) =>
-      _input(block, (d, n, h, hn, i, inCount) {
-        final owner = _api.sync(d, n, h, hn, i, inCount);
-        if (owner == nullptr)
-          throw const FormatException('Native station block input rejected');
-        try {
-          return using((arena) {
-            final length = arena<Size>(),
-                expanded = arena<Int64>(),
-                error = arena<Uint32>();
-            final data = _api.result(owner, length, expanded, error);
-            return _views(
-              Uint8List.fromList(data.asTypedList(length.value)),
-              expanded.value,
-              error.value != 0,
-            );
-          });
-        } finally {
-          _api.free(owner);
-        }
+  static (List<StationHistoryFrame>, int) decode(
+    Map block, {
+    bool validateModel = false,
+  }) => _input(block, validateModel, (d, n, h, hn, i, inCount) {
+    final owner = _api.sync(d, n, h, hn, i, inCount);
+    if (owner == nullptr)
+      throw const FormatException('Native station block input rejected');
+    try {
+      return using((arena) {
+        final length = arena<Size>(),
+            expanded = arena<Int64>(),
+            error = arena<Uint32>();
+        final data = _api.result(owner, length, expanded, error);
+        return _views(
+          Uint8List.fromList(data.asTypedList(length.value)),
+          expanded.value,
+          error.value != 0,
+          validateModel,
+        );
       });
-  static Future<(List<StationHistoryFrame>, int)> decodeAsync(Map block) async {
+    } finally {
+      _api.free(owner);
+    }
+  });
+  static Future<(List<StationHistoryFrame>, int)> decodeAsync(
+    Map block, {
+    bool validateModel = false,
+  }) async {
     final port = ReceivePort();
     final result = Completer<(List<StationHistoryFrame>, int)>();
     port.listen((dynamic message) {
@@ -71,6 +107,7 @@ class NativeStationReplayBlock {
             message[1] as Uint8List,
             message[2] as int,
             message[3] as bool,
+            validateModel,
           ),
         );
       } catch (error, stack) {
@@ -82,6 +119,7 @@ class NativeStationReplayBlock {
     try {
       final code = _input(
         block,
+        validateModel,
         (d, n, h, hn, i, inCount) => _api.async(
           d,
           n,

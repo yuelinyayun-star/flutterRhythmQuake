@@ -17,6 +17,8 @@ import 'web_source_proxy.dart';
 import 'station_image_decoder.dart';
 import 'nied_background_worker.dart';
 import 'native_station_image_decoder.dart';
+import 'native_lmoni_lpgm_feed.dart'
+    if (dart.library.io) 'native_lmoni_lpgm_feed_io.dart';
 
 class LpgmStationReading {
   final String code;
@@ -76,6 +78,38 @@ class LpgmMonitorService {
   static const Duration _metadataTimeout = Duration(seconds: 3);
   static const Duration _imageTimeout = Duration(seconds: 3);
   static const Duration _metadataRefreshInterval = Duration(seconds: 60);
+
+  bool get _nativeFeed =>
+      NativeLmoniLpgmFeed.supported && NativeLmoniLpgmFeed.selected;
+  String? nativeFeedError;
+  bool _feedReady() {
+    if (!_nativeFeed) return true;
+    try {
+      NativeLmoniLpgmFeed.requireAbi();
+      nativeFeedError = null;
+      return true;
+    } on StateError catch (error) {
+      nativeFeedError = error.message;
+      debugPrint(nativeFeedError);
+      return false;
+    }
+  }
+  Object? _feedRule(String op, Map<String,Object?> fields) =>
+      NativeLmoniLpgmFeed.command(op, fields);
+  bool _httpAccepted(int status) => _nativeFeed
+      ? (_feedRule('http', {'status':status}) as Map)['admitted'] as bool
+      : status == 200;
+  Duration _httpTimeout({required bool image}) {
+    if (!_nativeFeed) return image ? _imageTimeout : _metadataTimeout;
+    final raw = _feedRule('http',const {}) as Map;
+    return Duration(seconds:raw[image ? 'imageSeconds' : 'metadataSeconds'] as int);
+  }
+  String _formatLiveStamp(DateTime time) {
+    if (!_nativeFeed) return _formatStamp(time);
+    return _feedRule('format', {'civil':[
+      time.year,time.month,time.day,time.hour,time.minute,time.second,
+    ]}) as String;
+  }
 
   static const double _isolatedHighSva = 5.0;
   static const double _supportingRiseMinSva = 0.1;
@@ -167,7 +201,7 @@ class LpgmMonitorService {
   LpgmInputFrame? get latestInputFrame => _latestInputFrame;
 
   Future<void> start({Duration interval = const Duration(seconds: 1)}) async {
-    if (_running && _interval == interval) return;
+    if ((_running && _interval == interval) || !_feedReady()) return;
     if (_running) {
       stop();
     }
@@ -201,7 +235,7 @@ class LpgmMonitorService {
   }
 
   Future<void> refreshDebugFrame() async {
-    if (!_frameController.hasListener) return;
+    if (!_frameController.hasListener || !_feedReady()) return;
     try {
       final stamp = await _fetchLatestStamp();
       if (stamp == null) return;
@@ -230,7 +264,9 @@ class LpgmMonitorService {
     try {
       final stamp = await _stampForTick(generation);
       if (!_isCurrentRun(generation)) return;
-      if (stamp == null || stamp == _lastStamp) return;
+      if (stamp == null || (_nativeFeed
+          ? _feedRule('sameStamp',{'first':stamp,'second':_lastStamp}) as bool
+          : stamp == _lastStamp)) return;
       final time = _parseStamp(stamp);
       if (time == null) return;
       final frame = await _fetchGif(_buildRtImageUrl(stamp));
@@ -271,10 +307,16 @@ class LpgmMonitorService {
 
   Future<String?> _stampForTick(int generation) async {
     final anchor = _liveFrameAnchorJst;
-    final refreshDue =
-        anchor == null ||
-        !_metadataRefreshClock.isRunning ||
-        _metadataRefreshClock.elapsed >= _metadataRefreshInterval;
+    final refreshDue = _nativeFeed
+        ? _feedRule('refresh', {
+            'hasAnchor':anchor != null,
+            'clockRunning':_metadataRefreshClock.isRunning,
+            'elapsed':anchor==null || !_metadataRefreshClock.isRunning
+                ? null : _metadataRefreshClock.elapsed.inMicroseconds,
+          }) as bool
+        : anchor == null ||
+            !_metadataRefreshClock.isRunning ||
+            _metadataRefreshClock.elapsed >= _metadataRefreshInterval;
     if (refreshDue) {
       _metadataRefreshClock
         ..reset()
@@ -289,7 +331,7 @@ class LpgmMonitorService {
     }
 
     final current = _projectLiveFrameTime();
-    return current == null ? null : _formatStamp(current);
+    return current == null ? null : _formatLiveStamp(current);
   }
 
   Future<void> _refreshLiveFrameAnchor(int generation) async {
@@ -298,7 +340,12 @@ class LpgmMonitorService {
     final latest = _parseStamp(stamp);
     if (latest == null) return;
     final current = _liveFrameAnchorJst;
-    if (current != null && !latest.isAfter(current)) return;
+    if (_nativeFeed
+        ? !(_feedRule('newAnchor', {
+            'old':current?.microsecondsSinceEpoch,
+            'incoming':latest.microsecondsSinceEpoch,
+          }) as bool)
+        : current != null && !latest.isAfter(current)) return;
     _liveFrameAnchorJst = latest;
     _liveFrameAnchorClock
       ..reset()
@@ -309,7 +356,9 @@ class LpgmMonitorService {
     final anchor = _liveFrameAnchorJst;
     if (anchor == null) return null;
     return anchor.add(
-      Duration(seconds: _liveFrameAnchorClock.elapsed.inSeconds),
+      Duration(seconds: _nativeFeed
+          ? _feedRule('project', {'elapsed':_liveFrameAnchorClock.elapsed.inMicroseconds}) as int
+          : _liveFrameAnchorClock.elapsed.inSeconds),
     );
   }
 
@@ -323,14 +372,20 @@ class LpgmMonitorService {
       ..reset();
   }
 
-  bool _isCurrentRun(int generation) =>
-      _running && _runGeneration == generation;
+  bool _isCurrentRun(int generation) => _nativeFeed
+      ? _feedRule('generation', {
+          'running':_running,'old':_runGeneration,'incoming':generation,
+        }) as bool
+      : _running && _runGeneration == generation;
 
   Future<String?> _fetchLatestStamp() async {
     final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final url = '$_latestUrl?_=$nowMs';
+    final url = _nativeFeed
+        ? _feedRule('metadataUrl',{'millis':nowMs}) as String
+        : '$_latestUrl?_=$nowMs';
     final text = await _fetchText(url);
     if (text == null) return null;
+    if (_nativeFeed) return _feedRule('metadata',{'body':text}) as String?;
     String latest;
     try {
       final decoded = decodeApiJson(text);
@@ -634,6 +689,13 @@ class LpgmMonitorService {
   }
 
   DateTime? _parseStamp(String stamp) {
+    if (_nativeFeed) {
+      final raw = _feedRule('stamp',{'stamp':stamp}) as List?;
+      if (raw==null) return null;
+      final c=raw.cast<int>();
+      // Preserve the previous local-wall DateTime rollover and DST behavior.
+      return DateTime(c[0],c[1],c[2],c[3],c[4],c[5]);
+    }
     if (stamp.length != 14) return null;
     try {
       final y = int.parse(stamp.substring(0, 4));
@@ -649,6 +711,7 @@ class LpgmMonitorService {
   }
 
   String _buildRtImageUrl(String stamp) {
+    if (_nativeFeed) return _feedRule('imageUrl',{'stamp':stamp}) as String;
     final ymd = stamp.substring(0, 8);
     return 'https://www.lmoni.bosai.go.jp/monitor/data/data/map_img/RealTimeImg/abrspmx_s/$ymd/$stamp.abrspmx_s.gif';
   }
@@ -677,8 +740,8 @@ class LpgmMonitorService {
       try {
         final response = await http
             .get(sourceUri(Uri.parse(url)))
-            .timeout(_metadataTimeout);
-        return response.statusCode == 200
+            .timeout(_httpTimeout(image:false));
+        return _httpAccepted(response.statusCode)
             ? utf8.decode(response.bodyBytes)
             : null;
       } catch (_) {
@@ -687,21 +750,21 @@ class LpgmMonitorService {
     }
     HttpClientRequest? request;
     try {
-      request = await _client.getUrl(Uri.parse(url)).timeout(_metadataTimeout);
+      request = await _client.getUrl(Uri.parse(url)).timeout(_httpTimeout(image:false));
       request.headers.set('Referer', 'https://www.lmoni.bosai.go.jp/monitor/');
       request.headers.set('User-Agent', _ua);
       request.headers.set('Cache-Control', 'no-cache');
       request.headers.set('Pragma', 'no-cache');
-      final res = await request.close().timeout(_metadataTimeout);
-      if (res.statusCode != 200) {
+      final res = await request.close().timeout(_httpTimeout(image:false));
+      if (!_httpAccepted(res.statusCode)) {
         await readHttpResponseBytes(
           res,
-          timeout: _metadataTimeout,
+          timeout: _httpTimeout(image:false),
           discard: true,
         );
         return null;
       }
-      final bytes = await readHttpResponseBytes(res, timeout: _metadataTimeout);
+      final bytes = await readHttpResponseBytes(res, timeout: _httpTimeout(image:false));
       return utf8.decode(bytes);
     } catch (_) {
       request?.abort();
@@ -722,11 +785,11 @@ class LpgmMonitorService {
       if (kIsWeb) {
         final response = await http
             .get(sourceUri(Uri.parse(url)))
-            .timeout(_imageTimeout);
-        if (response.statusCode != 200) return null;
+            .timeout(_httpTimeout(image:true));
+        if (!_httpAccepted(response.statusCode)) return null;
         bytes = response.bodyBytes;
       } else {
-        request = await _client.getUrl(Uri.parse(url)).timeout(_imageTimeout);
+        request = await _client.getUrl(Uri.parse(url)).timeout(_httpTimeout(image:true));
         request.headers.set(
           'Referer',
           'https://www.lmoni.bosai.go.jp/monitor/',
@@ -734,16 +797,16 @@ class LpgmMonitorService {
         request.headers.set('User-Agent', _ua);
         request.headers.set('Cache-Control', 'no-cache');
         request.headers.set('Pragma', 'no-cache');
-        final res = await request.close().timeout(_imageTimeout);
-        if (res.statusCode != 200) {
+        final res = await request.close().timeout(_httpTimeout(image:true));
+        if (!_httpAccepted(res.statusCode)) {
           await readHttpResponseBytes(
             res,
-            timeout: _imageTimeout,
+            timeout: _httpTimeout(image:true),
             discard: true,
           );
           return null;
         }
-        bytes = await readHttpResponseBytes(res, timeout: _imageTimeout);
+        bytes = await readHttpResponseBytes(res, timeout: _httpTimeout(image:true));
       }
       // Native monitoring passes the untouched image to the persistent data
       // owner. No Skia decode, full-image RGB loop or SVA calculation on UI.

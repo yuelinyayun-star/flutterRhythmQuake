@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:http/http.dart' as http;
 
 import '../../utils/fe_regions.dart';
+import 'native_cenc_cmt.dart' if (dart.library.io) 'native_cenc_cmt_io.dart';
+import 'native_cenc_cmt_types.dart';
 
 /// CENC 大震震源机制 CMT 产品服务
 ///
@@ -22,7 +24,25 @@ import '../../utils/fe_regions.dart';
 class CencCmtService {
   static final CencCmtService _instance = CencCmtService._internal();
   factory CencCmtService() => _instance;
-  CencCmtService._internal();
+  CencCmtService._internal() : _get = http.get, _nativeForTest = null;
+
+  CencCmtService.forTest({
+    required Future<http.Response> Function(Uri) get,
+    bool? nativeForTest,
+  }) : _get = get, _nativeForTest = nativeForTest;
+
+  final Future<http.Response> Function(Uri) _get;
+  final bool? _nativeForTest;
+  bool get _native =>
+      NativeCencCmt.supported && (_nativeForTest ?? NativeCencCmt.selectedByBuild);
+  static const List<Object> _initialRuntime = [0, false];
+  List<Object>? _runtime;
+  int get _currentGeneration => _native
+      ? (_runtime ?? _initialRuntime)[0] as int
+      : _generation;
+  bool _sameGeneration(int generation) => _native
+      ? NativeCencCmt.generationMatches(_currentGeneration, generation)
+      : _generation == generation;
 
   /// CENC CMT 产品页面（HTML 表单查询）
   static const String _baseUrl =
@@ -39,76 +59,196 @@ class CencCmtService {
   int _generation = 0;
 
   /// 启动轮询（5 分钟一次）
+  void startHosted() {
+    try {
+      start();
+    } on CencCmtNativeUnavailable catch (error) {
+      print(error);
+      onStatusChanged?.call(false);
+    }
+  }
+
   void start() {
-    if (_timer?.isActive == true) return;
-    _timer = Timer.periodic(const Duration(seconds: 300), (_) => fetch());
+    if (_native) NativeCencCmt.requireAbi();
+    final active = _timer?.isActive == true;
+    if (_native ? !NativeCencCmt.idle(active) : active) return;
+    final period = _native ? NativeCencCmt.period : const Duration(seconds: 300);
+    _timer = Timer.periodic(period, (_) => fetch());
     fetch();
   }
 
   void stop() {
-    _generation++;
+    if (_native) {
+      final state = _runtime;
+      if (state != null) _runtime = NativeCencCmt.transition(1, state);
+    } else {
+      _generation++;
+    }
     _timer?.cancel();
     _timer = null;
-    _initialized = false;
+    if (!_native) _initialized = false;
   }
 
   /// 标记是否已完成首次加载（首次只填充 eqlist 桶，不推送主 UI）
-  bool get initialized => _initialized;
+  bool get initialized => _native
+      ? (_runtime ?? _initialRuntime)[1] as bool
+      : _initialized;
 
   /// 拉取并合并自动产出与人工复核两套目录
   Future<void> fetch() async {
-    final generation = _generation;
+    if (_native) {
+      NativeCencCmt.requireAbi();
+      _runtime = NativeCencCmt.transition(0, _runtime ?? _initialRuntime);
+    }
+    final generation = _currentGeneration;
     try {
-      final results = await Future.wait([
-        _fetchCatalog('auto', 'automatic'),
-        _fetchCatalog('review', 'reviewed'),
+      final plan = _native ? NativeCencCmt.requests : [
+        (
+          uri: Uri.parse('$_baseUrl?PAGEID=earthquake_dzzyjz&cmtype=auto'),
+          mode: 'auto',
+          review: 'automatic',
+        ),
+        (
+          uri: Uri.parse('$_baseUrl?PAGEID=earthquake_dzzyjz&cmtype=review'),
+          mode: 'review',
+          review: 'reviewed',
+        ),
+      ];
+      final outcomes = await Future.wait([
+        for (final request in plan) _fetchCatalog(request),
       ]);
-      final autoList = results[0];
-      final reviewList = results[1];
-
-      // 合并：人工复核覆盖自动产出（按 eventId）
-      final merged = <String, Map<String, dynamic>>{};
-      for (final item in autoList) {
-        final id = item['eventId']?.toString() ?? '';
-        if (id.isNotEmpty) merged[id] = item;
+      if (!_sameGeneration(generation)) return;
+      if (!outcomes.any((outcome) => outcome.ok)) {
+        onStatusChanged?.call(false);
+        return;
       }
-      for (final item in reviewList) {
-        final id = item['eventId']?.toString() ?? '';
-        if (id.isNotEmpty) merged[id] = item;
-      }
-
-      if (generation != _generation) return;
-      final list = merged.values.toList();
+      final results = [for (final outcome in outcomes) outcome.items];
+      final list = _native ? NativeCencCmt.merge(results) : _mergeLegacy(results);
       if (list.isNotEmpty) {
         onListUpdated?.call(list);
+        if (!_sameGeneration(generation)) return;
         // 仅在有数据时标记已初始化，避免首次 fetch 为空时下次
         // 有数据走增量推送（应走首次填充 eqlist 桶逻辑）
-        _initialized = true;
+        if (_native) {
+          _runtime = NativeCencCmt.transition(2, _runtime!);
+        } else {
+          _initialized = true;
+        }
       }
-      if (generation == _generation) onStatusChanged?.call(true);
+      if (_sameGeneration(generation)) onStatusChanged?.call(true);
     } catch (e) {
-      if (generation != _generation) return;
+      if (!_sameGeneration(generation)) return;
       print('CENC CMT fetch error: $e');
       onStatusChanged?.call(false);
     }
   }
 
-  Future<List<Map<String, dynamic>>> _fetchCatalog(
-    String cmtype,
-    String reviewType,
+  List<Map<String, dynamic>> _mergeLegacy(
+    List<List<Map<String, dynamic>>> directories,
+  ) {
+    final merged = <String, Map<String, dynamic>>{};
+    for (final directory in directories) {
+      for (final item in directory) {
+        final id = item['eventId']?.toString() ?? '';
+        if (id.isNotEmpty) merged[id] = item;
+      }
+    }
+    return merged.values.toList();
+  }
+
+  Future<({bool ok, List<Map<String, dynamic>> items})> _fetchCatalog(
+    CencNativeCmtRequest request,
   ) async {
     try {
-      final resp = await http
-          .get(Uri.parse('$_baseUrl?PAGEID=earthquake_dzzyjz&cmtype=$cmtype'))
-          .timeout(const Duration(seconds: 15));
-      if (resp.statusCode != 200) {
-        print('CENC CMT HTTP ${resp.statusCode} ($cmtype)');
-        return [];
+      final resp = await _get(request.uri).timeout(
+        _native ? NativeCencCmt.timeout : const Duration(seconds: 15),
+      );
+      final accepted = _native
+          ? NativeCencCmt.acceptsStatus(resp.statusCode)
+          : resp.statusCode == 200;
+      if (!accepted) {
+        print('CENC CMT HTTP ' + resp.statusCode.toString() + ' (' + request.mode + ')');
+        return (ok: false, items: const <Map<String, dynamic>>[]);
       }
-      return _parseHtml(resp.body, reviewType);
+      final List<Map<String, dynamic>> items;
+      if (!_native) {
+        items = _parseHtml(resp.body, request.review);
+      } else {
+        final rows = NativeCencCmt.parse(resp.body, request.review);
+        // The shared, loaded FE index remains the existing resolver. Drop
+        // resolution errors per row before merging, as the Dart builder did.
+        items = [
+          for (final row in rows)
+            if (_bindRegion(row)) row,
+        ];
+      }
+      if (items.isEmpty && !_isRecognizableEmptyCatalogHtml(resp.body)) {
+        print(
+          'CENC CMT non-catalogue HTTP ${resp.statusCode} (${request.mode})',
+        );
+        return (ok: false, items: const <Map<String, dynamic>>[]);
+      }
+      return (ok: true, items: items);
     } catch (e) {
-      print('CENC CMT $cmtype fetch error: $e');
-      return [];
+      print('CENC CMT ' + request.mode + ' fetch error: ' + e.toString());
+      return (ok: false, items: const <Map<String, dynamic>>[]);
+    }
+  }
+
+  /// Structural check for an HTTP 200 response that yielded 0 CMT rows.
+  /// Distinguishes a recognizable empty CMT catalog table from maintenance,
+  /// login/auth, empty-body, or other non-catalog HTML pages.
+  bool _isRecognizableEmptyCatalogHtml(String html) {
+    final trimmed = html.trim();
+    if (trimmed.isEmpty) return false;
+    if (RegExp(
+      r'''<input\b[^>]*type\s*=\s*["']?password["']?|<form\b[^>]*(?:login|signin|passport|auth)''',
+      caseSensitive: false,
+    ).hasMatch(trimmed)) {
+      return false;
+    }
+    final tableMatches = RegExp(
+      r'<table\b[^>]*>(.*?)</table>',
+      caseSensitive: false,
+      dotAll: true,
+    ).allMatches(trimmed);
+    if (tableMatches.isEmpty) return false;
+
+    final cellPattern = RegExp(
+      r'<td\b[^>]*>(.*?)</td>',
+      caseSensitive: false,
+      dotAll: true,
+    );
+    final headerOrEmptyNoticePattern = RegExp(
+      r'发震时刻|震中纬度|震中经度|震源深度|矩心深度|断层面|震源机制|Mw震级|速报震级|暂无数据|无记录|无相关数据|没有找到',
+      caseSensitive: false,
+    );
+
+    for (final match in tableMatches) {
+      final tableBody = match.group(1) ?? '';
+      final tdMatches = cellPattern.allMatches(tableBody).toList();
+      if (tdMatches.isEmpty) {
+        // Empty <table></table> or header-only (<th>) table with no data cells.
+        return true;
+      }
+      final tdTexts = tdMatches
+          .map((m) => _stripTags(m.group(1) ?? '').trim())
+          .where((t) => t.isNotEmpty)
+          .toList();
+      if (tdTexts.isEmpty) return true;
+      if (tdTexts.any(headerOrEmptyNoticePattern.hasMatch)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  bool _bindRegion(Map<String, dynamic> row) {
+    try {
+      row['location'] = getFEName((row['latitude'] as num).toDouble(), (row['longitude'] as num).toDouble());
+      return true;
+    } catch (_) {
+      return false;
     }
   }
 

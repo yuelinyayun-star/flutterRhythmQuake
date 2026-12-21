@@ -1,9 +1,17 @@
 import 'package:shared_preferences/shared_preferences.dart';
+
 import '../models/station_history_frame.dart';
 import '../models/unified_quake_data.dart';
 import 'history_storage_stub.dart'
     if (dart.library.io) 'history_storage_io.dart'
     as platform;
+
+/// Windows file owner's ordered commit policy. The caller performs only
+/// the returned index write and record/frame removals through the same worker.
+abstract class HistoryNativeCommitStorage {
+  bool get usesNativeCommitPlan;
+  Future<Map<String, dynamic>> planHistoryCommit(Map<String, dynamic> input);
+}
 
 abstract class HistoryStorage {
   Future<Object?> read(String key);
@@ -65,4 +73,63 @@ class PreferenceHistoryStorage implements HistoryStorage {
   @override
   Future<bool> remove(String key) =>
       prefs.containsKey(key) ? prefs.remove(key) : Future.value(true);
+}
+
+enum HistorySaveSignal {
+  report(1),
+  station(2),
+  flush(3),
+  flushAndCancelTimer(4),
+  saved(5),
+  failed(6),
+  close(7);
+
+  const HistorySaveSignal(this.code);
+  final int code;
+}
+
+/// The Windows file owner emits tickets; the frontend acknowledges only
+/// completion of the existing serial persistence operation.
+abstract class HistorySaveClock {
+  Future<bool> send(HistorySaveSignal signal, [int ticket = 0]);
+  void release();
+}
+
+HistorySaveClock? openHistorySaveClock(void Function(int) ticket) =>
+    platform.openHistorySaveClock(ticket);
+
+/// Consistent frames-v1 manifest and snapshot, committed by the existing file owner.
+abstract class HistoryNativeManifestStorage {
+  bool get usesNativeManifest;
+  Future<String> writeNativeManifest(String key, Map<String, Object?> input);
+}
+
+/// One known legacy standalone frame plane; a false result names the
+/// separately encoded legacy station-table compatibility route.
+abstract class HistoryLegacyStationMigration {
+  bool get usesNativeLegacyStations;
+  bool get usesNativeLegacyStationTables;
+  Future<bool> migrateStandaloneStation(
+    String archiveKey,
+    String preferenceKey,
+  );
+}
+
+/// Windows startup reader for the original no-index preferences document.
+abstract class HistoryLegacyPreferenceMigration {
+  bool get usesNativeLegacyPreferences;
+  Future<Map<String, dynamic>> legacyPreferencePlan(
+    String primaryKey,
+    String? alias,
+  );
+}
+
+/// File report with its independently stored snapshot identity checked.
+abstract class HistoryNativeReportProjection {
+  bool get usesNativeReportProjection;
+  Future<UnifiedQuakeData> readVerifiedHistoryReport(
+    String recordKey,
+    String digest,
+    String signature,
+  );
 }

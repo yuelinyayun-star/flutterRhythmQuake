@@ -1,5 +1,9 @@
+import '../web_rust_weather_gate_stub.dart'
+    if (dart.library.js_interop) '../web_rust_weather_gate_web.dart';
 import 'hosted_aux_parse.dart';
+
 import 'dart:async';
+
 import 'api_json_decoder.dart';
 
 import 'package:flutter/foundation.dart';
@@ -8,6 +12,7 @@ import 'package:http/http.dart' as http;
 import '../../core/calculator.dart';
 import '../../models/weather_alarm.dart';
 import 'web_source_proxy.dart';
+import 'china_local_alert_owner.dart';
 
 enum ChinaWeatherAdminLevel { province, city, county }
 
@@ -62,6 +67,58 @@ class ChinaWeatherAlertService {
     ..sort((a, b) => b.length.compareTo(a.length));
 
   Timer? _timer;
+  static const _rustLocalCandidate = kIsWeb
+      ? bool.fromEnvironment(
+          'RQ_WEB_CHINA_LOCAL_ALERT_CANDIDATE',
+          defaultValue: true,
+        )
+      : bool.fromEnvironment('RQ_CHINA_LOCAL_WEATHER_ALERT_RUST_CANDIDATE');
+  ChinaLocalAlertOwner? _rust;
+  ChinaLocalAlertOwner _rustOwner() => _rust ??= ChinaLocalAlertOwner(
+    get: (uri) => http.get(
+      sourceUri(uri),
+      headers: sourceHeaders(const {
+        'Referer': 'https://www.weather.com.cn/alarm/index.shtml',
+        'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      }),
+    ),
+    config: () => {
+      'lat': _lat.isFinite ? _lat : _lat.toString(),
+      'lon': _lng.isFinite ? _lng : _lng.toString(),
+      'keywords': _keywords,
+      'area': _resolvedAdminArea,
+      'level': _adminLevel.index,
+      'lower': _includeLowerLevels,
+    },
+    onEvent: (row) {
+      switch (row['type']) {
+        case 'province':
+          _detectedProvince = row['value'] as String?;
+        case 'alarm':
+          final value = row['value'] as Map<String, dynamic>?;
+          double? coord(Object? n) => switch (n) {
+            num v => v.toDouble(),
+            String s => double.tryParse(s),
+            _ => null,
+          };
+          onLocalAlarmChanged?.call(
+            value == null
+                ? null
+                : WeatherAlarm(
+                    id: value['id'] as String,
+                    headline: value['headline'] as String,
+                    effective: value['effective'] as String,
+                    description: value['description'] as String,
+                    latitude: coord(value['lat']),
+                    longitude: coord(value['lon']),
+                    type: value['code'] as String,
+                    source: WeatherAlarmSource.chinaWeatherLocal,
+                  ),
+          );
+      }
+    },
+  );
   double _lat = 29.30;
   double _lng = 120.09;
   List<String> _keywords = const [];
@@ -103,6 +160,11 @@ class ChinaWeatherAlertService {
   }
 
   void start({int intervalSeconds = 90}) {
+    if (_rustLocalCandidate) {
+      if (kIsWeb && !webRustWeatherAvailable('__rqChinaLocalAlertWasm')) return;
+      _rustOwner().start(intervalSeconds * 1000);
+      return;
+    }
     _timer?.cancel();
     fetchNow();
     _timer = Timer.periodic(Duration(seconds: intervalSeconds), (_) {
@@ -111,19 +173,26 @@ class ChinaWeatherAlertService {
   }
 
   void stop() {
+    if (_rustLocalCandidate) {
+      _rust?.stop();
+      return;
+    }
     _timer?.cancel();
     _timer = null;
   }
 
   Future<void> fetchNow() async {
+    if (_rustLocalCandidate) {
+      if (kIsWeb && !webRustWeatherAvailable('__rqChinaLocalAlertWasm')) return;
+      return _rustOwner().fetch();
+    }
     try {
       final resp = await http
           .get(
             sourceUri(Uri.parse(_endpoint)),
             headers: sourceHeaders(const {
               'Referer': 'https://www.weather.com.cn/alarm/index.shtml',
-              'User-Agent':
-                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
             }),
           )
           .timeout(const Duration(seconds: 12));
@@ -404,32 +473,35 @@ class ChinaWeatherAlertService {
             sourceUri(Uri.parse('$_detailBase$file')),
             headers: sourceHeaders(const {
               'Referer': 'https://www.weather.com.cn/alarm/index.shtml',
-              'User-Agent':
-                  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
             }),
           )
           .timeout(const Duration(seconds: 10));
       if (resp.statusCode != 200) return null;
 
-      return await HostedAuxParse.run('chinaWeatherDetail',resp.bodyBytes,_decodeAlarmDetail);
+      return await HostedAuxParse.run(
+        'chinaWeatherDetail',
+        resp.bodyBytes,
+        _decodeAlarmDetail,
+      );
     } catch (_) {
       return null;
     }
   }
 
-  static _AlarmDetail? _decodeAlarmDetail(List<int> bytes){
-      final obj = decodeApiJsonIngressBytes(
-        bytes,
-        allowMalformed: true,
-        envelope: JsonWireEnvelope.weatherAlarmAssignment,
-      );
-      if (obj is! Map) return null;
+  static _AlarmDetail? _decodeAlarmDetail(List<int> bytes) {
+    final obj = decodeApiJsonIngressBytes(
+      bytes,
+      allowMalformed: true,
+      envelope: JsonWireEnvelope.weatherAlarmAssignment,
+    );
+    if (obj is! Map) return null;
 
-      return _AlarmDetail(
-        head: obj['head']?.toString() ?? '',
-        issueTime: obj['ISSUETIME']?.toString() ?? '',
-        issueContent: obj['ISSUECONTENT']?.toString() ?? '',
-      );
+    return _AlarmDetail(
+      head: obj['head']?.toString() ?? '',
+      issueTime: obj['ISSUETIME']?.toString() ?? '',
+      issueContent: obj['ISSUECONTENT']?.toString() ?? '',
+    );
   }
 
   bool _matchAdminLevel(String area) {

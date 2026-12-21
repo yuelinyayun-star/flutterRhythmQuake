@@ -240,7 +240,7 @@ class StationDashboard extends StatelessWidget {
 
   double _scale(BuildContext c) {
     if (phoneMode) return 1;
-    return UiScale.compact(c);
+    return UiScale.main(c);
   }
 
   double _s(double v, BuildContext c) => v * _scale(c);

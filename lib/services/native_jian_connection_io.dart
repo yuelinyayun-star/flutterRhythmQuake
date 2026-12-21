@@ -1,11 +1,13 @@
 import 'dart:convert';
 import 'dart:ffi';
+import 'dart:io';
 import 'package:ffi/ffi.dart';
 import 'sources/native_station_core_library_io.dart';
 import 'native_jian_connection_portable.dart' as portable;
 
 abstract final class NativeJianConnection {
   static bool get supported => StationCoreLibrary.supported;
+  static bool get windowsReportDispatch => Platform.isWindows && supported;
   static final _library = StationCoreLibrary.library;
   static final _prepare = _library
       .lookupFunction<

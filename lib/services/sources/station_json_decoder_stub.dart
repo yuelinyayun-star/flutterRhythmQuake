@@ -17,6 +17,15 @@ class StationJsonDecoder {
     _palertIds = next;
   }
 
+  ({dynamic body, int kind}) decodeWolfxEnvelope(String input) =>
+      throw UnsupportedError('Native Wolfx envelope unavailable');
+
+  static void requireWhewsEnvelopeAbi() =>
+      throw UnsupportedError('Native WHEWS envelope unavailable');
+
+  ({dynamic body, int kind}) decodeWhewsEnvelope(Object input) =>
+      throw UnsupportedError('Native WHEWS envelope unavailable');
+
   PAlertWireResponse decodePAlertUtf8(
     List<int> input, {
     bool Function(dynamic)? shouldExtract,

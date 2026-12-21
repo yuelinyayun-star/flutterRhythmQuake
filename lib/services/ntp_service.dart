@@ -1,9 +1,12 @@
 import 'dart:async';
+
 import 'sources/api_json_decoder.dart';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
+import 'native_ntp_clock_anchor_stub.dart'
+    if (dart.library.io) 'native_ntp_clock_anchor_io.dart';
 import 'ntp_client_web.dart'
     if (dart.library.io) 'ntp_client_io.dart'
     as ntp_client;
@@ -28,7 +31,95 @@ enum NtpSyncState { local, synced, stale }
 class NtpService {
   static final NtpService _instance = NtpService._internal();
   factory NtpService() => _instance;
-  NtpService._internal();
+  NtpService._internal() : this._withHost(DateTime.now, null, null, null);
+
+  @visibleForTesting
+  NtpService.withTestHost(
+    DateTime Function() wallClock,
+    Future<int> Function(String, Duration) getOffset, {
+    bool? useNative,
+    int Function()? monotonicUs,
+  }) : this._withHost(
+         wallClock,
+         getOffset,
+         null,
+         null,
+         useNative: useNative,
+         monotonicUs: monotonicUs,
+       );
+
+  /// The actual socket transport, confined to a loopback test port.
+  @visibleForTesting
+  NtpService.withTestUdp(
+    int port, {
+    bool? useNative,
+    void Function(String)? recordAttempt,
+    DateTime Function()? wallClock,
+  }) : this._withHost(
+         wallClock ?? DateTime.now,
+         null,
+         port,
+         recordAttempt,
+         useNative: useNative,
+       );
+  NtpService._withHost(
+    this._wallClock,
+    this._getOffset,
+    this._loopbackPort,
+    this._recordAttempt, {
+    bool? useNative,
+    int Function()? monotonicUs,
+  }) : _requiresNativeClock = useNative ?? NativeNtpClockAnchor.supported,
+       _monotonicUs = monotonicUs ?? _systemMonotonicUs() {
+    if (_requiresNativeClock) {
+      try {
+        _nativeClock = NativeNtpClockAnchor();
+      } on StateError catch (error) {
+        _clockUnavailableReason = error.message;
+        debugPrint('NTP clock disabled: $error');
+      }
+    }
+  }
+
+  static int Function() _systemMonotonicUs() {
+    final stopwatch = Stopwatch()..start();
+    return () => stopwatch.elapsedMicroseconds;
+  }
+
+  final int Function() _monotonicUs;
+  final DateTime Function() _wallClock;
+  final Future<int> Function(String, Duration)? _getOffset;
+  final int? _loopbackPort;
+  final void Function(String)? _recordAttempt;
+  final bool _requiresNativeClock;
+  NativeNtpClockAnchor? _nativeClock;
+  String? _clockUnavailableReason;
+
+  /// A native installation issue, distinct from unavailable network time.
+  String? get clockUnavailableReason => _clockUnavailableReason;
+
+  Future<int> _transportOffset(String server, Duration timeout) {
+    if (_getOffset case final testOffset?) return testOffset(server, timeout);
+    _recordAttempt?.call(server);
+    final host = _loopbackPort == null ? server : '127.0.0.1';
+    final port = _loopbackPort ?? 123;
+    if (_requiresNativeClock) {
+      final clock = _nativeClock!;
+      return ntp_client.getNativeNtpOffset(
+        lookUpAddress: host,
+        timeout: timeout,
+        port: port,
+        wallClock: _wallClock,
+        encode: clock.encodePacket,
+        decode: clock.decodePacket,
+      );
+    }
+    return ntp_client.getNtpOffset(
+      lookUpAddress: host,
+      timeout: timeout,
+      port: port,
+    );
+  }
 
   static const Duration _syncInterval = Duration(hours: 1);
   static const Duration _retryDelay = Duration(seconds: 30);
@@ -54,22 +145,35 @@ class NtpService {
   Future<void>? _syncTask;
   Timer? _periodicTimer;
   Timer? _retryTimer;
+  Timer? _nativeWake;
+  int? _nativeWakeAt;
   final ValueNotifier<int> clockRevision = ValueNotifier(0);
 
-  int get deviceOffset => _deviceOffset;
+  int get deviceOffset =>
+      _requiresNativeClock ? (_nativeClock?.offset ?? 0) : _deviceOffset;
 
   /// Preserve the host's actual clock sample when starting a data isolate.
   void restoreClockSample(int offset, DateTime? syncedAt, bool synced) {
+    if (_nativeClock case final clock?) {
+      clock.restore(offset, syncedAt, synced);
+      return;
+    }
+    if (_requiresNativeClock) return;
     _deviceOffset = offset;
     _lastSyncedAt = syncedAt;
     _isSynced = synced;
   }
 
-  DateTime? get lastSyncedAt => _lastSyncedAt;
-  bool get hasUsableOffset => _hasUsableOffset;
+  DateTime? get lastSyncedAt =>
+      _requiresNativeClock ? _nativeClock?.sample : _lastSyncedAt;
+  bool get hasUsableOffset => syncState != NtpSyncState.local;
   bool get isSynced => syncState == NtpSyncState.synced;
 
   NtpSyncState get syncState {
+    if (_nativeClock case final clock?) {
+      return NtpSyncState.values[clock.state(_wallClock())];
+    }
+    if (_requiresNativeClock) return NtpSyncState.local;
     if (!_hasUsableOffset) return NtpSyncState.local;
     return _isSynced ? NtpSyncState.synced : NtpSyncState.stale;
   }
@@ -77,15 +181,20 @@ class NtpService {
   bool get _hasUsableOffset {
     final syncedAt = _lastSyncedAt;
     if (syncedAt == null) return false;
-    return DateTime.now().difference(syncedAt) <= _maxOffsetAge;
+    return _wallClock().difference(syncedAt) <= _maxOffsetAge;
   }
 
   /// 获取经过修正后的当前时间
   ///
   /// 返回NTP校准后的时间
   DateTime get now {
-    final localNow = DateTime.now();
-    if (!_hasUsableOffset) return localNow;
+    final localNow = _wallClock();
+    if (_nativeClock case final clock?) {
+      return localNow.add(
+        Duration(milliseconds: clock.usableOffset(_wallClock())),
+      );
+    }
+    if (_requiresNativeClock || !_hasUsableOffset) return localNow;
     return localNow.add(Duration(milliseconds: _deviceOffset));
   }
 
@@ -100,21 +209,27 @@ class NtpService {
   /// - time.apple.com: 苹果时间服务器
   /// - ntp.aliyun.com: 阿里云NTP服务器
   Future<void> syncTime({String lookUpAddress = 'pool.ntp.org'}) {
+    if (_clockUnavailableReason != null) return Future<void>.value();
     return _syncTask ??= _performSync(lookUpAddress).whenComplete(() {
       _syncTask = null;
     });
   }
 
   Future<void> _performSync(String lookUpAddress) async {
-    _retryTimer?.cancel();
-    _retryTimer = null;
+    if (_nativeClock case final clock?) {
+      clock.cancelRetry(_monotonicUs());
+      _armNativeWake(clock);
+    } else {
+      _retryTimer?.cancel();
+      _retryTimer = null;
+    }
     Object? lastError;
     try {
       for (final url in _httpTimeUrls) {
         try {
           debugPrint('--- 正在同步 HTTP 时间自: $url ---');
           await _syncHttpTime(url);
-          debugPrint('--- HTTP 时间同步成功! 当前偏移量: $_deviceOffset ms ---');
+          debugPrint('--- HTTP 时间同步成功! 当前偏移量: $deviceOffset ms ---');
           debugPrint('--- 修正后时间: ${now.toIso8601String()} ---');
           return;
         } catch (e) {
@@ -129,21 +244,17 @@ class NtpService {
         throw lastError ?? StateError('HTTP time source unavailable');
       }
 
-      final servers = <String>[
-        lookUpAddress,
-        ..._ntpServers.where((server) => server != lookUpAddress),
-      ];
-      for (final server in servers) {
+      final attempts = _requiresNativeClock
+          ? _nativeClock!.serverAttempts(lookUpAddress)
+          : _legacyServerAttempts(lookUpAddress);
+      for (final (:server, :timeout) in attempts) {
         try {
           debugPrint('--- 正在同步 NTP 时间自: $server ---');
-          final offset = await ntp_client.getNtpOffset(
-            lookUpAddress: server,
-            timeout: const Duration(seconds: 5),
-          );
+          final offset = await _transportOffset(server, timeout);
 
           _applyOffset(offset);
 
-          debugPrint('--- NTP 同步成功! 当前偏移量: $_deviceOffset ms ---');
+          debugPrint('--- NTP 同步成功! 当前偏移量: $deviceOffset ms ---');
           debugPrint('--- 修正后时间: ${now.toIso8601String()} ---');
           return;
         } catch (e) {
@@ -155,16 +266,30 @@ class NtpService {
       throw lastError ?? StateError('所有时间同步源均失败');
     } catch (e) {
       debugPrint('--- 时间同步失败: $e ---');
-      _isSynced = false;
+      if (_nativeClock case final clock?) {
+        clock.fail();
+      } else {
+        _isSynced = false;
+      }
       clockRevision.value++;
       _scheduleRetry();
     }
   }
 
+  static Iterable<({String server, Duration timeout})> _legacyServerAttempts(
+    String requested,
+  ) sync* {
+    const timeout = Duration(seconds: 5);
+    yield (server: requested, timeout: timeout);
+    for (final server in _ntpServers.where((server) => server != requested)) {
+      yield (server: server, timeout: timeout);
+    }
+  }
+
   Future<void> _syncHttpTime(String url) async {
-    final startedAt = DateTime.now();
+    final startedAt = _wallClock();
     final response = await http.get(Uri.parse(url)).timeout(_httpTimeout);
-    final endedAt = DateTime.now();
+    final endedAt = _wallClock();
     if (response.statusCode != 200) {
       throw StateError('HTTP ${response.statusCode}');
     }
@@ -188,13 +313,44 @@ class NtpService {
   }
 
   void _applyOffset(int offset) {
-    _deviceOffset = offset;
-    _isSynced = true;
-    _lastSyncedAt = DateTime.now();
+    if (_nativeClock case final clock?) {
+      clock.accept(offset, _wallClock());
+    } else {
+      _deviceOffset = offset;
+      _isSynced = true;
+      _lastSyncedAt = _wallClock();
+    }
     clockRevision.value++;
   }
 
+  void _armNativeWake(NativeNtpClockAnchor clock) {
+    final now = _monotonicUs();
+    final deadline = clock.wakeAt(now);
+    if (deadline == _nativeWakeAt) return;
+    _nativeWake?.cancel();
+    _nativeWakeAt = deadline;
+    if (deadline == null) {
+      _nativeWake = null;
+      return;
+    }
+    final remainingUs = deadline - now;
+    // The VM's OS timer may truncate to milliseconds. Round the single
+    // requested wait up rather than loop if it cannot represent the deadline.
+    final delayMs = remainingUs <= 0 ? 0 : (remainingUs + 999) ~/ 1000;
+    _nativeWake = Timer(Duration(milliseconds: delayMs), () {
+      _nativeWake = null;
+      _nativeWakeAt = null;
+      if (clock.takeWake(_monotonicUs())) syncTime();
+      _armNativeWake(clock);
+    });
+  }
+
   void _scheduleRetry() {
+    if (_nativeClock case final clock?) {
+      clock.scheduleRetry(_monotonicUs());
+      _armNativeWake(clock);
+      return;
+    }
     if (_retryTimer?.isActive == true) return;
     _retryTimer = Timer(_retryDelay, () {
       _retryTimer = null;
@@ -207,7 +363,16 @@ class NtpService {
   /// 建议每小时执行一次，防止系统时钟漂移。
   /// 立即执行一次同步，然后每小时重复。
   void startPeriodicSync() {
-    if (_periodicTimer?.isActive == true) return;
+    if (_nativeClock case final clock?) {
+      if (clock.hasPeriodic) return;
+      syncTime();
+      clock.startPeriodic(_monotonicUs());
+      _armNativeWake(clock);
+      return;
+    }
+    if (_clockUnavailableReason != null || _periodicTimer?.isActive == true) {
+      return;
+    }
     syncTime();
     _periodicTimer = Timer.periodic(_syncInterval, (timer) {
       syncTime();

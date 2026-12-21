@@ -14,6 +14,10 @@ mod observations;
 mod sidebar;
 #[path = "tsunami_wave_data.rs"]
 mod wave_data;
+pub(crate) fn whews_nmefc_snapshot_prefers(previous: &Value, incoming: &Value) -> bool {
+    nmefc::accept(&nmefc::parse(previous), &nmefc::parse(incoming))["accepted"] == true
+}
+
 const GRADES: [&str; 5] = ["none", "forecast", "watch", "warning", "majorWarning"];
 const LABELS: [&str; 5] = [
     "津波なし",
@@ -469,6 +473,35 @@ fn project(message: &Value, now_ms: i64) -> Value {
     observations::append_groups(message, &mut groups, show_forecast);
     json!({"groups":groups})
 }
+fn official_http_route(c: &Value) -> bool {
+    let host = c["host"].as_str().unwrap_or_default();
+    let path = c["path"].as_str().unwrap_or_default();
+    let noaa = matches!(host, "www.tsunami.gov" | "tsunami.gov");
+    let segments = c["segments"].as_array();
+    let has = |needle: &str| segments.is_some_and(|rows| {
+        rows.iter().any(|r| r.as_str() == Some(needle))
+    });
+    let last = |needle: &str| segments.and_then(|rows| rows.last())
+        .and_then(Value::as_str) == Some(needle);
+    let event = c["event"].as_str().unwrap_or_default();
+    let report = c["report"].as_str().unwrap_or_default();
+    match c["kind"].as_str().unwrap_or_default() {
+        "noaaDetail" => noaa && path.starts_with("/events/") && path.ends_with(".json"),
+        "incoisDetail" => host == "tsunami.incois.gov.in"
+            && path.starts_with("/itews/DSSProducts/OPR/")
+            && has("NTWC") && path.ends_with(".json"),
+        "bulletin" => c["hasUserInfo"] == false && match c["source"].as_str().unwrap_or_default() {
+            "nmefc" => host == "obs.nmefc.cn"
+                && path.starts_with("/Warning/TsunamiAdvice/") && path.ends_with(".html")
+                && last(&format!("{event}_{report}.html")),
+            "ptwc" | "ntwc" => noaa && path.starts_with("/events/")
+                && path.ends_with(".txt") && has(event) && has(report),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 pub fn execute(c: &Value) -> Value {
     let mut result = match c["op"].as_str().unwrap_or("") {
         "gaugePlan" => gauges::prepare(c).unwrap_or_else(|e| json!({"error":e})),
@@ -482,6 +515,14 @@ pub fn execute(c: &Value) -> Value {
             }
         }
         "noaaIsCurrent" => json!({"current":wave_data::is_current(&c["previous"],&c["incoming"])}),
+        "officialHttpAvailable" => json!({"allowed":true}),
+        "officialHttpRoute" => json!({"allowed":official_http_route(c)}),
+        "officialHttpStatus" => json!({"allowed":c["status"].as_i64() == Some(200)}),
+        "officialHttpNoaaBulletin" => {
+            let body = c["body"].as_str().unwrap_or_default();
+            json!({"allowed":body.contains("TSUNAMI") &&
+                !body.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{FEFF}').starts_with('<')})
+        },
         "noaaDetail" => wave_data::noaa_detail(c).unwrap_or_else(|e| json!({"error":e})),
         "incoisDetail" => wave_data::incois_detail(c).unwrap_or_else(|e| json!({"error":e})),
         "nmefcParse" => nmefc::parse(&c["payload"]),
@@ -706,5 +747,36 @@ mod tests {
         assert_eq!(compact_height("巨大"), "巨大");
         assert_eq!(compact_height("０．２ｍ未満"), "0.2m未満");
         assert_eq!(epoch(&json!(0)), "1970-01-01T00:00:00.000Z");
+    }
+}
+
+#[cfg(test)]
+mod official_http_policy_tests {
+    use super::execute;
+    use serde_json::json;
+
+    #[test]
+    fn preserves_official_route_and_response_boundaries() {
+        let allow = |c| execute(&c)["allowed"] == true;
+        assert!(allow(json!({"op":"officialHttpRoute","kind":"noaaDetail","host":"tsunami.gov","path":"/events/x.json"})));
+        assert!(!allow(json!({"op":"officialHttpRoute","kind":"noaaDetail","host":"example.invalid","path":"/events/x.json"})));
+        assert!(allow(json!({"op":"officialHttpRoute","kind":"incoisDetail","host":"tsunami.incois.gov.in","path":"/itews/DSSProducts/OPR/NTWC/x.json","segments":["NTWC","x.json"]})));
+        assert!(!allow(json!({"op":"officialHttpRoute","kind":"incoisDetail","host":"tsunami.incois.gov.in","path":"/itews/DSSProducts/OPR/notNTWC/x.json","segments":["notNTWC","x.json"]})));
+        let mut bulletin = json!({"op":"officialHttpRoute","kind":"bulletin","host":"obs.nmefc.cn",
+            "source":"nmefc","hasUserInfo":false,"event":"E","report":"2",
+            "path":"/Warning/TsunamiAdvice/E_2.html","segments":["Warning","TsunamiAdvice","E_2.html"]});
+        assert!(allow(bulletin.clone()));
+        bulletin["report"] = json!("3");
+        assert!(!allow(bulletin));
+        let mut noaa = json!({"op":"officialHttpRoute","kind":"bulletin","host":"www.tsunami.gov",
+            "source":"ntwc","hasUserInfo":false,"event":"E","report":"2",
+            "path":"/events/E/2/bulletin.txt","segments":["events","E","2","bulletin.txt"]});
+        assert!(allow(noaa.clone()));
+        noaa["hasUserInfo"] = json!(true);
+        assert!(!allow(noaa));
+        assert!(allow(json!({"op":"officialHttpStatus","status":200})));
+        assert!(!allow(json!({"op":"officialHttpStatus","status":206})));
+        assert!(allow(json!({"op":"officialHttpNoaaBulletin","body":"  TSUNAMI WARNING"})));
+        assert!(!allow(json!({"op":"officialHttpNoaaBulletin","body":"\u{FEFF} <html>TSUNAMI</html>"})));
     }
 }

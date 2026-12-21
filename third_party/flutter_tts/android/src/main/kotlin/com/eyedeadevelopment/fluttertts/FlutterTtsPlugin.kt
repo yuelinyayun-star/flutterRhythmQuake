@@ -35,16 +35,18 @@ import java.util.UUID
 class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
     private var handler: Handler? = null
     private var methodChannel: MethodChannel? = null
-    private var speakResult: Result? = null
+    // Callbacks arrive on binder threads. Only the main handler may settle
+    // a pending speak request, and only for the UUID submitted with that request.
+    private var pendingSpeech: Pair<String, Result>? = null
+    private var stopGeneration = 0L
     private var synthResult: Result? = null
     private var awaitSpeakCompletion = false
-    private var speaking = false
     private var awaitSynthCompletion = false
     private var synth = false
     private var context: Context? = null
     private var tts: TextToSpeech? = null
     private val tag = "TTS"
-    private val pendingMethodCalls = ArrayList<Runnable>()
+    private val pendingMethodCalls = ArrayList<DeferredCall>()
     private val utterances = HashMap<String, String>()
     private var bundle: Bundle? = null
     private var silencems = 0
@@ -90,6 +92,12 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
     private val utteranceProgressListener: UtteranceProgressListener =
         object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String) {
+                handler?.post { handleStart(utteranceId) }
+            }
+
+            private fun handleStart(utteranceId: String) {
+                if (!utteranceId.startsWith(SYNTHESIZE_TO_FILE_PREFIX) &&
+                    !utterances.containsKey(utteranceId)) return
                 if (utteranceId.startsWith(SYNTHESIZE_TO_FILE_PREFIX)) {
                     invokeMethod("synth.onStart", true)
                 } else {
@@ -102,11 +110,15 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
                     }
                 }
                 if (Build.VERSION.SDK_INT < 26) {
-                    onProgress(utteranceId, 0, utterances[utteranceId]!!.length)
+                    utterances[utteranceId]?.let { onProgress(utteranceId, 0, it.length) }
                 }
             }
 
             override fun onDone(utteranceId: String) {
+                handler?.post { handleDone(utteranceId) }
+            }
+
+            private fun handleDone(utteranceId: String) {
                 if (utteranceId.startsWith(SILENCE_PREFIX)) return
                 if (utteranceId.startsWith(SYNTHESIZE_TO_FILE_PREFIX)) {
                     closeParcelFileDescriptor(false)
@@ -116,94 +128,109 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
                     }
                     invokeMethod("synth.onComplete", true)
                 } else {
-                    Log.d(tag, "Utterance ID has completed: $utteranceId")
-                    if (awaitSpeakCompletion && queueMode == TextToSpeech.QUEUE_FLUSH) {
-                        speakCompletion(1)
-                    }
+                    if (!finishSpeech(utteranceId, 1)) return
                     invokeMethod("speak.onComplete", true)
                 }
                 lastProgress = 0
                 pauseText = null
-                utterances.remove(utteranceId)
                 releaseAudioFocus()
             }
 
             override fun onStop(utteranceId: String, interrupted: Boolean) {
-                Log.d(
-                    tag,
-                    "Utterance ID has been stopped: $utteranceId. Interrupted: $interrupted"
-                )
-                if (awaitSpeakCompletion) {
-                    speaking = false
+                handler?.post {
+                    if (!finishSpeech(utteranceId, 0)) return@post
+                    notifyStopped()
                 }
-                if (isPaused) {
-                    invokeMethod("speak.onPause", true)
-                } else {
-                    invokeMethod("speak.onCancel", true)
-                }
-                releaseAudioFocus()
             }
 
             private fun onProgress(utteranceId: String?, startAt: Int, endAt: Int) {
                 if (utteranceId != null && !utteranceId.startsWith(SYNTHESIZE_TO_FILE_PREFIX)) {
-                    val text = utterances[utteranceId]
+                    val text = utterances[utteranceId] ?: return
+                    if (startAt < 0 || endAt < startAt || endAt > text.length) return
                     val data = HashMap<String, String?>()
                     data["text"] = text
                     data["start"] = startAt.toString()
                     data["end"] = endAt.toString()
-                    data["word"] = text!!.substring(startAt, endAt)
+                    data["word"] = text.substring(startAt, endAt)
                     invokeMethod("speak.onProgress", data)
                 }
             }
 
             // Requires Android 26 or later
             override fun onRangeStart(utteranceId: String, startAt: Int, endAt: Int, frame: Int) {
-                if (!utteranceId.startsWith(SYNTHESIZE_TO_FILE_PREFIX)) {
+                handler?.post {
+                    val text = utterances[utteranceId] ?: return@post
+                    if (startAt < 0 || endAt < startAt || endAt > text.length) return@post
                     lastProgress = startAt
-                    super.onRangeStart(utteranceId, startAt, endAt, frame)
                     onProgress(utteranceId, startAt, endAt)
                 }
             }
 
             @Deprecated("")
             override fun onError(utteranceId: String) {
-                if (utteranceId.startsWith(SYNTHESIZE_TO_FILE_PREFIX)) {
-                    closeParcelFileDescriptor(true)
-                    if (awaitSynthCompletion) {
-                        synth = false
-                    }
-                    invokeMethod("synth.onError", "Error from TextToSpeech (synth)")
-                } else {
-                    if (awaitSpeakCompletion) {
-                        speaking = false
-                    }
-                    invokeMethod("speak.onError", "Error from TextToSpeech (speak)")
-                }
-                releaseAudioFocus()
+                handler?.post { handleError(utteranceId, "") }
             }
 
             override fun onError(utteranceId: String, errorCode: Int) {
+                handler?.post { handleError(utteranceId, " - $errorCode") }
+            }
+
+            private fun handleError(utteranceId: String, suffix: String) {
                 if (utteranceId.startsWith(SYNTHESIZE_TO_FILE_PREFIX)) {
                     closeParcelFileDescriptor(true)
-                    if (awaitSynthCompletion) {
-                        synth = false
-                    }
-                    invokeMethod("synth.onError", "Error from TextToSpeech (synth) - $errorCode")
+                    if (awaitSynthCompletion) synth = false
+                    invokeMethod("synth.onError", "Error from TextToSpeech (synth)$suffix")
                 } else {
-                    if (awaitSpeakCompletion) {
-                        speaking = false
-                    }
-                    invokeMethod("speak.onError", "Error from TextToSpeech (speak) - $errorCode")
+                    if (!finishSpeech(utteranceId, 0)) return
+                    invokeMethod("speak.onError", "Error from TextToSpeech (speak)$suffix")
                 }
+                releaseAudioFocus()
             }
         }
 
-    fun speakCompletion(success: Int) {
-        speaking = false
-        handler!!.post {
-            speakResult?.success(success)
-            speakResult = null
+    private fun finishSpeech(id: String, status: Int): Boolean {
+        if (utterances.remove(id) == null) return false
+        val pending = pendingSpeech
+        if (pending != null && pending.first == id) {
+            pendingSpeech = null
+            pending.second.success(status)
         }
+        if (!isPaused) {
+            lastProgress = 0
+            pauseText = null
+        }
+        return true
+    }
+
+    private fun notifyStopped() {
+        invokeMethod(if (isPaused) "speak.onPause" else "speak.onCancel", true)
+        releaseAudioFocus()
+    }
+
+    private inner class DeferredCall(val call: MethodCall, val result: Result) : Runnable {
+        private val generation = stopGeneration
+        override fun run() {
+            if (call.method == "speak" && generation != stopGeneration) {
+                result.success(0)
+            } else {
+                onMethodCall(call, result)
+            }
+        }
+    }
+
+    private fun deferCall(call: MethodCall, result: Result) {
+        pendingMethodCalls.add(DeferredCall(call, result))
+    }
+
+    private fun engineReady(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            tts!!.setOnUtteranceProgressListener(utteranceProgressListener)
+        }
+        val waiting = synchronized(this) {
+            ttsStatus = status
+            pendingMethodCalls.toList().also { pendingMethodCalls.clear() }
+        }
+        waiting.forEach { it.run() }
     }
 
     fun synthCompletion(success: Int) {
@@ -216,17 +243,8 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
 
     private val onInitListenerWithCallback: TextToSpeech.OnInitListener =
         TextToSpeech.OnInitListener { status ->
-            // Handle pending method calls (sent while TTS was initializing)
-            synchronized(this@FlutterTtsPlugin) {
-                ttsStatus = status
-                for (call in pendingMethodCalls) {
-                    call.run()
-                }
-                pendingMethodCalls.clear()
-            }
-
+            engineReady(status)
             if (status == TextToSpeech.SUCCESS) {
-                tts!!.setOnUtteranceProgressListener(utteranceProgressListener)
                 try {
                     val locale: Locale = tts!!.defaultVoice.locale
                     if (isLanguageAvailable(locale)) {
@@ -247,17 +265,8 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
 
     private val onInitListenerWithoutCallback: TextToSpeech.OnInitListener =
         TextToSpeech.OnInitListener { status ->
-            // Handle pending method calls (sent while TTS was initializing)
-            synchronized(this@FlutterTtsPlugin) {
-                ttsStatus = status
-                for (call in pendingMethodCalls) {
-                    call.run()
-                }
-                pendingMethodCalls.clear()
-            }
-
+            engineReady(status)
             if (status == TextToSpeech.SUCCESS) {
-                tts!!.setOnUtteranceProgressListener(utteranceProgressListener)
                 try {
                     val locale: Locale = tts!!.defaultVoice.locale
                     if (isLanguageAvailable(locale)) {
@@ -276,10 +285,8 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
     override fun onMethodCall(call: MethodCall, result: Result) {
         // If TTS is still loading
         synchronized(this@FlutterTtsPlugin) {
-            if (ttsStatus == null) {
-                // Suspend method call until the TTS engine is ready
-                val suspendedCall = Runnable { onMethodCall(call, result) }
-                pendingMethodCalls.add(suspendedCall)
+            if (ttsStatus == null && call.method != "stop" && call.method != "pause") {
+                deferCall(call, result)
                 return
             }
         }
@@ -301,28 +308,18 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
                         lastProgress = 0
                     }
                 }
-                if (speaking) {
-                    // If TTS is set to queue mode, allow the utterance to be queued up rather than discarded
-                    if (queueMode == TextToSpeech.QUEUE_FLUSH) {
-                        result.success(0)
-                        return
-                    }
-                }
-                val b = speak(text, focus)
-                if (!b) {
-                    synchronized(this@FlutterTtsPlugin) {
-                        val suspendedCall = Runnable { onMethodCall(call, result) }
-                        pendingMethodCalls.add(suspendedCall)
-                    }
+                if (ttsStatus != TextToSpeech.SUCCESS ||
+                    (pendingSpeech != null && queueMode == TextToSpeech.QUEUE_FLUSH)) {
+                    result.success(0)
                     return
                 }
-                // Only use await speak completion if queueMode is set to QUEUE_FLUSH
-                if (awaitSpeakCompletion && queueMode == TextToSpeech.QUEUE_FLUSH) {
-                    speaking = true
-                    speakResult = result
-                } else {
-                    result.success(1)
+                if (!ismServiceConnectionUsable(tts)) {
+                    ttsStatus = null
+                    deferCall(call, result)
+                    tts = TextToSpeech(context, onInitListenerWithoutCallback, selectedEngine)
+                    return
                 }
+                speak(text, focus, result)
             }
 
             "awaitSpeakCompletion" -> {
@@ -364,10 +361,6 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
                 }
                 stop()
                 result.success(1)
-                if (speakResult != null) {
-                    speakResult!!.success(0)
-                    speakResult = null
-                }
             }
 
             "stop" -> {
@@ -376,10 +369,6 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
                 stop()
                 lastProgress = 0
                 result.success(1)
-                if (speakResult != null) {
-                    speakResult!!.success(0)
-                    speakResult = null
-                }
             }
 
             "setEngine" -> {
@@ -661,35 +650,48 @@ class FlutterTtsPlugin : MethodCallHandler, FlutterPlugin {
         result.success(data)
     }
 
-    private fun speak(text: String, focus: Boolean): Boolean {
-        val uuid: String = UUID.randomUUID().toString()
-        utterances[uuid] = text
-        return if (ismServiceConnectionUsable(tts)) {
-            if(focus){
-                requestAudioFocus()
-            }
-
+    private fun speak(text: String, focus: Boolean, result: Result) {
+        val id = UUID.randomUUID().toString()
+        val wait = awaitSpeakCompletion && queueMode == TextToSpeech.QUEUE_FLUSH
+        if (queueMode == TextToSpeech.QUEUE_FLUSH) utterances.clear()
+        utterances[id] = text
+        if (wait) pendingSpeech = id to result
+        val accepted = try {
+            if (focus) requestAudioFocus()
             if (silencems > 0) {
                 tts!!.playSilentUtterance(
-                    silencems.toLong(),
-                    TextToSpeech.QUEUE_FLUSH,
-                    SILENCE_PREFIX + uuid
+                    silencems.toLong(), TextToSpeech.QUEUE_FLUSH, SILENCE_PREFIX + id
                 )
-                tts!!.speak(text, TextToSpeech.QUEUE_ADD, bundle, uuid) == 0
+                tts!!.speak(text, TextToSpeech.QUEUE_ADD, bundle, id) == TextToSpeech.SUCCESS
             } else {
-                tts!!.speak(text, queueMode, bundle, uuid) == 0
+                tts!!.speak(text, queueMode, bundle, id) == TextToSpeech.SUCCESS
             }
-        } else {
-            ttsStatus = null
-            tts = TextToSpeech(context, onInitListenerWithoutCallback, selectedEngine)
+        } catch (error: RuntimeException) {
+            Log.e(tag, "Speech submission failed: $error")
             false
         }
+        if (!accepted) {
+            finishSpeech(id, 0)
+            releaseAudioFocus()
+        }
+        if (!wait) result.success(if (accepted) 1 else 0)
     }
 
     private fun stop() {
+        // Settle deferred speech even if engine initialization never returns.
+        val suspended = synchronized(this) {
+            stopGeneration++
+            pendingMethodCalls.filter { it.call.method == "speak" }.also {
+                pendingMethodCalls.removeAll(it.toSet())
+            }
+        }
+        suspended.forEach { it.run() }
         if (awaitSynthCompletion) synth = false
-        if (awaitSpeakCompletion) speaking = false
-        tts!!.stop()
+        val outstanding = utterances.isNotEmpty()
+        pendingSpeech?.let { finishSpeech(it.first, 0) }
+        utterances.clear()
+        if (outstanding) notifyStopped()
+        tts?.stop()
     }
 
     private val maxSpeechInputLength: Int

@@ -1,3 +1,6 @@
+#[path="cwa_township_prediction.rs"]
+mod cwa_township_prediction;
+
 use crate::{epicenter_regions, japan_sea_regions::Regions};
 use serde_json::Value;
 use std::{

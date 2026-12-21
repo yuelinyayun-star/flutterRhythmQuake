@@ -1,14 +1,29 @@
+import 'weather_native_abi_guard.dart';
+import '../web_rust_weather_gate_stub.dart'
+    if (dart.library.js_interop) '../web_rust_weather_gate_web.dart';
+
+import 'dart:convert';
+
+import 'native_cma_radar_stub.dart'
+    if (dart.library.io) 'native_cma_radar_io.dart'
+    as native;
 import 'hosted_aux_parse.dart';
+
 import 'dart:async';
+
 import 'api_json_decoder.dart';
+
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
-import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
+import 'package:flutter/foundation.dart'
+    show debugPrint, kIsWeb, visibleForTesting;
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
 
 import 'web_source_proxy.dart';
+import 'web_cma_imagery_owner_stub.dart'
+    if (dart.library.js_interop) 'web_cma_imagery_owner_web.dart';
 
 enum CmaImageProduct { radar, precipitation }
 
@@ -102,6 +117,38 @@ class FanRadarService {
       StreamController<FanRadarFrame?>.broadcast();
 
   Timer? _timer;
+  WebCmaImageryOwner<FanRadarFrame>? _web;
+  bool get _useWebOwner =>
+      kIsWeb &&
+      const bool.fromEnvironment(
+        'RQ_WEB_CMA_LIVE_IMAGERY_CANDIDATE',
+        defaultValue: true,
+      ) &&
+      (identical(this, _instance) || identical(this, _precipitation));
+  WebCmaImageryOwner<FanRadarFrame> _webOwner() => _web ??= WebCmaImageryOwner(
+    rain: _isPrecipitation,
+    now: _now,
+    get: (uri) => _client.get(sourceUri(uri), headers: sourceHeaders(_headers)),
+    decode: (stamp, bytes, w, h) => _decodeFrame(
+      DateTime.fromMillisecondsSinceEpoch(stamp, isUtc: true),
+      bytes,
+      rustDimensions: (w, h),
+    ),
+    publish: (frame) {
+      _latestFrame?.validatedImage?.dispose();
+      _latestFrame = frame;
+      _frameController.add(frame);
+    },
+    cached: () {
+      if (_latestFrame case final frame?) _frameController.add(frame);
+    },
+    clear: () {
+      _latestFrame?.validatedImage?.dispose();
+      _latestFrame = null;
+      _frameController.add(null);
+    },
+    discard: (frame) => frame.validatedImage?.dispose(),
+  );
   bool _started = false;
   bool _fetching = false;
   bool _fetchQueued = false;
@@ -119,6 +166,21 @@ class FanRadarService {
     int startupAttempts = 3,
     bool retainDecodedImage = true,
   }) {
+    if (_useWebOwner) {
+      if (!webRustWeatherAvailable('__rqCmaLiveImageryWasm'))
+        return Future<void>.value();
+      final owner = _webOwner();
+      _retainDecodedImage = retainDecodedImage;
+      _started = true;
+      return owner.start(interval, startupAttempts);
+    }
+    if (native.selected &&
+        !weatherNativeAbiReady(
+          'CMA radar/hourly precipitation',
+          native.requireAbi,
+        )) {
+      return Future<void>.value();
+    }
     _retainDecodedImage = retainDecodedImage;
     if (_started) {
       // Startup race: a previous start may still be fetching, or the first
@@ -138,6 +200,12 @@ class FanRadarService {
   }
 
   void stop({bool clear = false}) {
+    if (_useWebOwner) {
+      _started = false;
+      _latestFrame?.validatedImage?.dispose();
+      _web?.stop(clear: clear);
+      return;
+    }
     _session++;
     _timer?.cancel();
     _timer = null;
@@ -154,7 +222,13 @@ class FanRadarService {
   }
 
   Future<void> fetchNow({int maxAttempts = 1}) async {
-    final attempts = maxAttempts < 1 ? 1 : maxAttempts;
+    if (_useWebOwner) {
+      if (_started) await _web?.fetch(maxAttempts);
+      return;
+    }
+    final attempts = native.selected
+        ? native.policy(1, maxAttempts)
+        : (maxAttempts < 1 ? 1 : maxAttempts);
     if (_fetching) {
       _fetchQueued = true;
       return;
@@ -168,9 +242,15 @@ class FanRadarService {
           if (!_started) return;
           if (session != _session) break;
           final ok = await _fetchOnce(session);
-          if (ok || !_started || session != _session) break;
+          if (ok || !_sessionActive(session)) break;
           if (attempt < attempts) {
-            await Future<void>.delayed(Duration(seconds: attempt * 2));
+            await Future<void>.delayed(
+              Duration(
+                seconds: native.selected
+                    ? native.policy(2, attempt)
+                    : attempt * 2,
+              ),
+            );
           }
         }
       } while (_fetchQueued && _started);
@@ -189,23 +269,32 @@ class FanRadarService {
       );
       final response = await _client
           .get(sourceUri(uri), headers: sourceHeaders(_headers))
-          .timeout(const Duration(seconds: 20));
-      if (!_started || session != _session) return false;
-      if (response.statusCode != 200) {
+          .timeout(Duration(seconds: native.selected ? native.policy(5) : 20));
+      if (!_sessionActive(session)) return false;
+      if (!_okStatus(response.statusCode)) {
         debugPrint('[CmaRadar] list HTTP ${response.statusCode}');
         return false;
       }
-      final entry = await HostedAuxParse.run('cmaRadarCatalog', (
-        response.bodyBytes,
-        _isPrecipitation,
-        _callback,
-      ), _latestEntry);
-      if (!_started || session != _session) return false;
+      final entry = native.selected
+          ? _nativeEntry(response.bodyBytes)
+          : await HostedAuxParse.run('cmaRadarCatalog', (
+              response.bodyBytes,
+              _isPrecipitation,
+              _callback,
+            ), _latestEntry);
+      if (!_sessionActive(session)) return false;
       final current = _latestFrame;
       if (current != null &&
-          (entry.time.isBefore(current.time) ||
-              (entry.time == current.time &&
-                  entry.filename == _latestFilename))) {
+          (native.selected
+              ? native.policy(
+                      6,
+                      entry.time.compareTo(current.time),
+                      entry.filename == _latestFilename ? 1 : 0,
+                    ) ==
+                    1
+              : (entry.time.isBefore(current.time) ||
+                    (entry.time == current.time &&
+                        entry.filename == _latestFilename)))) {
         return true;
       }
       final image = await _client
@@ -213,14 +302,14 @@ class FanRadarService {
             sourceUri(Uri.parse('$_pictureBase${entry.filename}')),
             headers: sourceHeaders(_headers),
           )
-          .timeout(const Duration(seconds: 20));
-      if (!_started || session != _session) return false;
-      if (image.statusCode != 200) {
+          .timeout(Duration(seconds: native.selected ? native.policy(5) : 20));
+      if (!_sessionActive(session)) return false;
+      if (!_okStatus(image.statusCode)) {
         debugPrint('[CmaRadar] image HTTP ${image.statusCode}');
         return false;
       }
       final frame = await _decodeFrame(entry.time, image.bodyBytes);
-      if (!_started || session != _session) {
+      if (!_sessionActive(session)) {
         frame.validatedImage?.dispose();
         return false;
       }
@@ -298,26 +387,14 @@ class FanRadarService {
     return latest;
   }
 
-  Future<FanRadarFrame> _decodeFrame(DateTime time, Uint8List bytes) async {
-    const signature = [137, 80, 78, 71, 13, 10, 26, 10];
-    if (bytes.length < 33 || bytes.length > 16 * 1024 * 1024) {
-      throw const FormatException('Invalid radar image length');
-    }
-    for (var i = 0; i < signature.length; i++) {
-      if (bytes[i] != signature[i]) {
-        throw const FormatException('Radar response is not PNG');
-      }
-    }
-    final header = ByteData.sublistView(bytes);
-    final width = header.getUint32(16);
-    final height = header.getUint32(20);
-    if (width == 0 ||
-        height == 0 ||
-        width > 8192 ||
-        height > 8192 ||
-        width * height > 20000000) {
-      throw const FormatException('Invalid radar dimensions');
-    }
+  Future<FanRadarFrame> _decodeFrame(
+    DateTime time,
+    Uint8List bytes, {
+    (int, int)? rustDimensions,
+  }) async {
+    final (width, height) =
+        rustDimensions ??
+        (native.selected ? _nativeDimensions(bytes) : _legacyDimensions(bytes));
     final codec = await ui.instantiateImageCodec(bytes);
     ui.Image? validated;
     try {
@@ -339,5 +416,54 @@ class FanRadarService {
       imageBytes: bytes,
       validatedImage: validated == null ? null : RadarImageHandle(validated),
     );
+  }
+
+  bool _okStatus(int status) =>
+      native.selected ? native.policy(4, status) == 1 : status == 200;
+  bool _sessionActive(int session) => native.selected
+      ? native.policy(3, _started ? 1 : 0, session == _session ? 1 : 0) == 1
+      : _started && session == _session;
+  ({DateTime time, String filename}) _nativeEntry(List<int> bytes) {
+    final decoded = decodeApiJsonEnvelopeBytes(
+      bytes,
+      JsonWireEnvelope.jsonp,
+      _callback,
+    );
+    final result = native.frame(
+      _isPrecipitation ? 1 : 0,
+      utf8.encode(jsonEncode(decoded)),
+    );
+    return (
+      time: DateTime.fromMillisecondsSinceEpoch(result[0] as int, isUtc: true),
+      filename: result[1] as String,
+    );
+  }
+
+  static (int, int) _nativeDimensions(Uint8List bytes) {
+    final result = native.frame(2, bytes);
+    return (result[0] as int, result[1] as int);
+  }
+
+  static (int, int) _legacyDimensions(Uint8List bytes) {
+    const signature = [137, 80, 78, 71, 13, 10, 26, 10];
+    if (bytes.length < 33 || bytes.length > 16 * 1024 * 1024) {
+      throw const FormatException('Invalid radar image length');
+    }
+    for (var i = 0; i < signature.length; i++) {
+      if (bytes[i] != signature[i]) {
+        throw const FormatException('Radar response is not PNG');
+      }
+    }
+    final header = ByteData.sublistView(bytes);
+    final width = header.getUint32(16);
+    final height = header.getUint32(20);
+    if (width == 0 ||
+        height == 0 ||
+        width > 8192 ||
+        height > 8192 ||
+        width * height > 20000000) {
+      throw const FormatException('Invalid radar dimensions');
+    }
+    return (width, height);
   }
 }

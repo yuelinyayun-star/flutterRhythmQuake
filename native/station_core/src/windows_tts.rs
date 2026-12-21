@@ -2,6 +2,9 @@
 //! All Windows COM calls run in-process under `#[cfg(windows)]` and degrade safely
 //! when a device has no speech engine or installed voices.
 
+#[path = "windows_sapi_session.rs"]
+mod windows_sapi_session;
+use std::sync::{Arc,atomic::AtomicBool};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -546,6 +549,7 @@ mod imp {
 
     struct SynthJob {
         generation: u64,
+        host_active: Option<Arc<AtomicBool>>,
         text: String,
         file: String,
         rate: i32,
@@ -624,7 +628,8 @@ mod imp {
     }
 
     fn handle_job(cached_voice: &mut Option<ComPtr>, job: &SynthJob) -> Value {
-        if ABORT_GENERATION.load(AtomicOrdering::Acquire) != job.generation {
+        if ABORT_GENERATION.load(AtomicOrdering::Acquire) != job.generation
+            || job.host_active.as_ref().is_some_and(|v| !v.load(AtomicOrdering::Acquire)) {
             return synth_error("Windows SAPI synthesis cancelled", None, true);
         }
 
@@ -760,7 +765,8 @@ mod imp {
         let started = Instant::now();
         let timeout = Duration::from_secs(30);
         let outcome: Result<(), (String, Option<i32>, bool)> = loop {
-            if ABORT_GENERATION.load(AtomicOrdering::Acquire) != job.generation {
+            if ABORT_GENERATION.load(AtomicOrdering::Acquire) != job.generation
+            || job.host_active.as_ref().is_some_and(|v| !v.load(AtomicOrdering::Acquire)) {
                 unsafe {
                     let vtbl = voice.vtbl::<ISpVoiceVtbl>();
                     let _ = (vtbl.speak)(voice.as_ptr(), null(), SPF_PURGEBEFORESPEAK, null_mut());
@@ -819,7 +825,11 @@ mod imp {
         }
     }
 
-    pub fn synthesize(payload: &[u8]) -> Value {
+    pub fn epoch() -> u64 {
+        ABORT_GENERATION.load(AtomicOrdering::Acquire)
+    }
+
+    pub fn synthesize(payload: &[u8], accepted_epoch: Option<u64>, host_active: Option<Arc<AtomicBool>>) -> Value {
         let body = match serde_json::from_slice::<Value>(payload) {
             Ok(v) => v,
             Err(error) => return synth_error(format!("Invalid synthesis payload: {error}"), None, false),
@@ -837,11 +847,17 @@ mod imp {
         let volume = body["volume"].as_i64().unwrap_or(100).clamp(0, 100) as u16;
         let voice = body["voice"].as_str().unwrap_or("").to_string();
 
-        let generation = ABORT_GENERATION.load(AtomicOrdering::Acquire);
+        // Legacy callers sample here. The Windows UI host samples on channel
+        // admission, before a queued worker can be overtaken by abort.
+        let generation = accepted_epoch.unwrap_or_else(epoch);
+        if generation != epoch() || host_active.as_ref().is_some_and(|v| !v.load(AtomicOrdering::Acquire)) {
+            return synth_error("Windows SAPI synthesis cancelled", None, true);
+        }
         let worker = WORKER.get_or_init(SapiWorker::start);
         let (tx, rx) = mpsc::sync_channel(1);
         let send_result = worker.sender.send(SynthJob {
             generation,
+            host_active,
             text: text.to_string(),
             file: file.to_string(),
             rate,
@@ -870,7 +886,9 @@ mod imp {
         failed("Windows speech detection is only supported on Windows")
     }
 
-    pub fn synthesize(_payload: &[u8]) -> Value {
+    pub fn epoch() -> u64 { 0 }
+
+    pub fn synthesize(_payload: &[u8], _accepted_epoch: Option<u64>, _active: Option<Arc<AtomicBool>>) -> Value {
         json!({
             "ok": false,
             "aborted": false,
@@ -925,6 +943,47 @@ pub unsafe extern "C" fn rq_windows_tts_synthesize(
     payload_len: usize,
     out_size: *mut usize,
 ) -> *mut u8 {
+    unsafe { synthesize_ffi(payload_ptr, payload_len, out_size, None, None) }
+}
+
+/// Sample when the host receives the request, not when a background thread starts.
+#[no_mangle]
+pub extern "C" fn rq_windows_tts_epoch_v1() -> u64 {
+    imp::epoch()
+}
+
+/// Requires epoch from the same loaded station_core image and the same request.
+#[no_mangle]
+pub unsafe extern "C" fn rq_windows_tts_synthesize_at_epoch_v1(
+    payload_ptr: *const u8,
+    payload_len: usize,
+    accepted_epoch: u64,
+    out_size: *mut usize,
+) -> *mut u8 {
+    unsafe { synthesize_ffi(payload_ptr, payload_len, out_size, Some(accepted_epoch), None) }
+}
+
+/// Only the matching live ticket can reach SAPI. Cancellation invalidates the
+/// ticket before dispatch and during waiting, without aborting other windows.
+#[no_mangle]
+pub unsafe extern "C" fn rq_windows_sapi_session_synthesize_v1(
+    payload_ptr: *const u8, payload_len: usize, session: u64, token: u64, out_size: *mut usize
+) -> *mut u8 {
+    if out_size.is_null() { return std::ptr::null_mut(); }
+    unsafe { *out_size=0; }
+    let Some(active)=windows_sapi_session::lease(session,token) else {
+        return std::panic::catch_unwind(|| allocate_json_output(&json!({"ok":false,"aborted":true,"error":"Windows SAPI synthesis cancelled"}),out_size)).unwrap_or(std::ptr::null_mut());
+    };
+    unsafe { synthesize_ffi(payload_ptr,payload_len,out_size,None,Some(active)) }
+}
+
+unsafe fn synthesize_ffi(
+    payload_ptr: *const u8,
+    payload_len: usize,
+    out_size: *mut usize,
+    accepted_epoch: Option<u64>,
+    host_active: Option<Arc<AtomicBool>>,
+) -> *mut u8 {
     if out_size.is_null() {
         return std::ptr::null_mut();
     }
@@ -940,7 +999,7 @@ pub unsafe extern "C" fn rq_windows_tts_synthesize(
             })
         } else {
             let payload = unsafe { std::slice::from_raw_parts(payload_ptr, payload_len) };
-            imp::synthesize(payload)
+            imp::synthesize(payload, accepted_epoch, host_active)
         };
         allocate_json_output(&value, out_size)
     })

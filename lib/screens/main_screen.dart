@@ -152,7 +152,6 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
   static const double _rightActionButtonGap = 12.0;
   static const double _rightActionButtonBottom = 30.0;
   static const double _rightInfoPanelButtonGap = 10.0;
-  static const int _rightActionButtonCount = 4;
   static const String _sideInfoAutoShowBetaKey = 'side_info_auto_show_beta';
   static const String _infoPageNied = 'nied';
   static const String _infoPageLocalEew = 'localEew';
@@ -192,10 +191,10 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
     return UiScale.topBarHeight(context) + _sideS(12 + 140, context);
   }
 
-  double _rightInfoPanelBottom(BuildContext context) {
+  double _rightInfoPanelBottom(BuildContext context, int count) {
     final buttonStackHeight =
-        _rightActionButtonSize * _rightActionButtonCount +
-        _rightActionButtonGap * (_rightActionButtonCount - 1);
+        _rightActionButtonSize * count +
+        _rightActionButtonGap * (count - 1);
     return _s(
       _rightActionButtonBottom + buttonStackHeight + _rightInfoPanelButtonGap,
       context,
@@ -314,10 +313,20 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
           if (camera.autoFollow) mapState.resumeAutoZoom();
         },
       );
-      _notificationService ??= NotificationService(
-        context.read<QuakeProvider>(),
-        context.read<NotificationSettingsProvider>(),
-      );
+      if (_notificationService == null) {
+        final service = NotificationService.forApplication(
+          context.read<QuakeProvider>(),
+          context.read<NotificationSettingsProvider>(),
+        );
+        _notificationService = service;
+        if (service.windowsRustError != null) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Rust 通知组件不可用，Windows 前台系统通知已停用。'),
+            ),
+          );
+        }
+      }
     });
   }
 
@@ -451,7 +460,10 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
       return;
     }
     _lastJmaLpgmEventId = bulletin.eventId;
-    if (bulletin.isCanceled || !bulletin.isActive()) {
+    // Forward live cancellations with their identity and clock. Only the
+    // provider can coordinate speech with a simultaneous relay delivery.
+    if ((kIsWeb && bulletin.isCanceled) ||
+        (!bulletin.isCanceled && !bulletin.isActive())) {
       provider.clearJmaLpgm(bulletin.eventId);
       return;
     }
@@ -462,6 +474,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
   Widget build(BuildContext context) {
     final isPhone = UiScale.isPhone(context);
     final desktopSeismic = !isPhone && !_desktopWeatherOpen;
+    final actions = desktopSeismic ? _desktopActions(context) : const <Widget>[];
     return Scaffold(
       key: _scaffoldKey,
       drawerScrimColor: Colors.black.withValues(alpha: 0.22),
@@ -520,7 +533,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
               Positioned(
                 top: _rightInfoPanelTop(context),
                 right: _sideS(20, context),
-                bottom: _rightInfoPanelBottom(context),
+                bottom: _rightInfoPanelBottom(context, actions.length),
                 child: AnimatedSlide(
                   duration: const Duration(milliseconds: 320),
                   curve: Curves.easeOutCubic,
@@ -557,8 +570,8 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
             if (desktopSeismic)
               Positioned(
                 top: UiScale.belowTopBar(context, 12),
-                left: _s(450, context),
-                right: _s(350, context),
+                left: _s(20 + 420 + 10, context),
+                right: _infoPanelWidth(context) + _s(20 + 10, context),
                 child: const WeatherMarquee(),
               ),
 
@@ -591,46 +604,14 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
             // 6. 功能按钮
             if (desktopSeismic)
               Positioned(
-                bottom: _s(30, context),
+                bottom: _s(_rightActionButtonBottom, context),
                 right: _s(20, context),
                 child: BackdropGroup(
                   backdropKey: _actionButtonsBackdropKey,
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
-                    children: [
-                      _buildCircularButton(
-                        context: context,
-                        icon: Icons.settings,
-                        tooltip: '设置',
-                        onPressed: () {
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (_) => const SettingsPage(),
-                            ),
-                          );
-                        },
-                      ),
-                      SizedBox(height: _s(12, context)),
-                      _buildCircularButton(
-                        context: context,
-                        icon: Icons.history,
-                        tooltip: '查看历史',
-                        onPressed: () =>
-                            _scaffoldKey.currentState?.openDrawer(),
-                      ),
-                      SizedBox(height: _s(12, context)),
-                      _buildCircularButton(
-                        context: context,
-                        icon: Icons.my_location,
-                        tooltip: '回到中心',
-                        onPressed: () {
-                          context
-                              .read<MapStateProvider>()
-                              .moveToSystemDefaultView();
-                        },
-                      ),
-                    ],
+                    spacing: _s(_rightActionButtonGap, context),
+                    children: actions,
                   ),
                 ),
               ),
@@ -1078,6 +1059,34 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
     );
   }
 
+  List<Widget> _desktopActions(BuildContext context) => [
+    _buildCircularButton(
+      context: context,
+      icon: Icons.settings,
+      tooltip: '设置',
+      onPressed: () {
+        Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => const SettingsPage()),
+        );
+      },
+    ),
+    _buildCircularButton(
+      context: context,
+      icon: Icons.history,
+      tooltip: '查看历史',
+      onPressed: () => _scaffoldKey.currentState?.openDrawer(),
+    ),
+    _buildCircularButton(
+      context: context,
+      icon: Icons.my_location,
+      tooltip: '回到中心',
+      onPressed: () {
+        context.read<MapStateProvider>().moveToSystemDefaultView();
+      },
+    ),
+  ];
+
   Widget _buildCircularButton({
     required BuildContext context,
     required IconData icon,
@@ -1098,9 +1107,11 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
               child: InkWell(
                 onTap: onPressed,
                 customBorder: const CircleBorder(),
-                child: Padding(
-                  padding: EdgeInsets.all(_s(14, context)),
-                  child: Icon(icon, color: color, size: _s(24, context)),
+                child: SizedBox.square(
+                  dimension: _s(_rightActionButtonSize, context),
+                  child: Center(
+                    child: Icon(icon, color: color, size: _s(24, context)),
+                  ),
                 ),
               ),
             ),
@@ -1675,8 +1686,8 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
       if (_cmaHasNumber(observation.precipitation10m) &&
           observation.precipitation10m! > 0)
         ('10分钟降水', _cmaWeatherNumber(observation.precipitation10m, 'mm')),
-      if (_cmaHasNumber(observation.visibility))
-        ('能见度', _cmaWeatherNumber(observation.visibility, 'km')),
+      if (formatJmaVisibilityMeters(observation.visibility) case final visText?)
+        ('能见度', visText),
       if (observation.forecastSummary.trim().isNotEmpty)
         ('预报', observation.forecastSummary),
     ];
@@ -1829,7 +1840,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
     return parts.isEmpty ? observation.station.name : parts.join();
   }
 
-  bool _cmaHasNumber(double? value) => value != null && value.isFinite;
+  bool _cmaHasNumber(double? value) => value != null && value.isFinite && value.abs() < 9000;
 
   bool _cmaHasWindDirection(CmaLocalWeatherObservation observation) {
     return observation.windDirection.trim().isNotEmpty ||
@@ -1837,7 +1848,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
   }
 
   String _cmaWeatherNumber(double? value, String unit, {int digits = 1}) {
-    if (value == null || !value.isFinite) return '--';
+    if (value == null || !value.isFinite || value.abs() >= 9000) return '--';
     return '${value.toStringAsFixed(digits)} $unit';
   }
 

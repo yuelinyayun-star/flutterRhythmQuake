@@ -11,6 +11,8 @@ use std::{
     sync::{mpsc, OnceLock},
     thread,
 };
+#[path = "replay_block_model.rs"]
+mod model;
 const LIMIT: usize = 128 * 1024 * 1024;
 struct Decoded {
     bytes: Vec<u8>,
@@ -57,6 +59,12 @@ fn decode(data: &[u8], hash: &[u8], index: &[u8]) -> Result<(Vec<u8>, i64), Stri
     let table: Value =
         serde_json::from_slice(&expanded).map_err(|_| "Invalid station JSON table")?;
     let index: Value = serde_json::from_slice(index).map_err(|_| "Invalid station block index")?;
+    let model_requested = index["modelValidation"] == 1;
+    let index = if model_requested {
+        &index["rows"]
+    } else {
+        &index
+    };
     let index = index.as_array().ok_or("Invalid station block index")?;
     let roots = table["frames"]
         .as_array()
@@ -67,6 +75,7 @@ fn decode(data: &[u8], hash: &[u8], index: &[u8]) -> Result<(Vec<u8>, i64), Stri
     let nodes = table["nodes"]
         .as_array()
         .ok_or("Invalid station table nodes")?;
+    let mut canonical_model_time = true;
     for (root, index) in roots.iter().zip(index) {
         let root = root.as_u64().ok_or("Invalid station frame root")? as usize;
         let receipt = nodes
@@ -82,6 +91,10 @@ fn decode(data: &[u8], hash: &[u8], index: &[u8]) -> Result<(Vec<u8>, i64), Stri
         {
             return Err("Station block index mismatch".into());
         }
+        if model_requested {
+            canonical_model_time &= crate::replay_files::legacy_station::receipt(receipt)
+                .is_some_and(|instant| crate::unified_event_policy::iso_utc(instant) == receipt);
+        }
         let expected = timestamp(&index[0], false, i64::MIN).ok_or("Invalid station index time")?;
         let actual = timestamp(&Value::String(receipt.to_owned()), false, i64::MIN)
             .ok_or("Invalid station receipt")?;
@@ -89,10 +102,19 @@ fn decode(data: &[u8], hash: &[u8], index: &[u8]) -> Result<(Vec<u8>, i64), Stri
             return Err("Station block index mismatch".into());
         }
     }
-    Ok((
-        crate::station_json::pack_table(&table)?,
-        expanded.len() as i64,
-    ))
+    let mut packed = crate::station_json::pack_table(&table)?;
+    if model_requested {
+        let receipt_shape = if canonical_model_time {
+            model::validate(nodes, roots)?;
+            model::CHECKED
+        } else {
+            model::COMPATIBILITY_TIME
+        };
+        // Replay-only acknowledgement in the unused UTF-8 packed header word.
+        // Missing acknowledgement is an explicit version mismatch in the bridge.
+        packed[20..24].copy_from_slice(&receipt_shape.to_le_bytes());
+    }
+    Ok((packed, expanded.len() as i64))
 }
 fn result(data: &[u8], hash: &[u8], index: &[u8]) -> Decoded {
     match std::panic::catch_unwind(|| decode(data, hash, index)) {

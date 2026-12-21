@@ -27,9 +27,15 @@ class FssnStationMapService extends ValueNotifier<FssnStationFrame?> {
   bool _running = false;
   bool _disposed = false;
   int _generation = 0;
+  late final NativeFssnIngress _ingress = NativeFssnIngress();
   static bool get supported => NativeFssnStations.supported;
 
   void start() {
+    if (NativeFssnIngress.selected) {
+      final generation = _ingress.step(0, supported ? 1 : 0);
+      if (generation >= 0) unawaited(_open(generation));
+      return;
+    }
     if (_running || _disposed || !supported) return;
     _running = true;
     unawaited(_open(++_generation));
@@ -43,7 +49,9 @@ class FssnStationMapService extends ValueNotifier<FssnStationFrame?> {
           .get(Uri.parse('https://seisdata.fanstudio.tech/api/stations'))
           .timeout(const Duration(seconds: 20));
       if (!_isCurrent(generation)) return;
-      if (response.statusCode != 200) {
+      if (NativeFssnIngress.selected
+          ? _ingress.step(6, response.statusCode) != 1
+          : response.statusCode != 200) {
         throw http.ClientException('FSSN layout HTTP ${response.statusCode}');
       }
       // The original response and binary frame go directly to Rust.
@@ -56,11 +64,13 @@ class FssnStationMapService extends ValueNotifier<FssnStationFrame?> {
         (data) {
           if (!_isCurrent(generation)) return;
           try {
-            if (data is! List<int>) {
+            if (NativeFssnIngress.selected
+                ? _ingress.step(7, data is List<int> ? 1 : 0) != 1
+                : data is! List<int>) {
               throw const FormatException('FSSN overlay must be binary');
             }
             final frame = _decoder!.process(
-              data is Uint8List ? data : Uint8List.fromList(data),
+              data is Uint8List ? data : Uint8List.fromList(data as List<int>),
             );
             value = frame;
           } catch (error) {
@@ -80,13 +90,21 @@ class FssnStationMapService extends ValueNotifier<FssnStationFrame?> {
     }
   }
 
-  bool _isCurrent(int generation) =>
-      _running && !_disposed && generation == _generation;
+  bool _isCurrent(int generation) => NativeFssnIngress.selected
+      ? _ingress.step(1, generation) == 1
+      : _running && !_disposed && generation == _generation;
 
   void _failed(int generation, Object error) {
-    if (!_isCurrent(generation)) return;
-    debugPrint('FSSN station map: $error');
-    final nextGeneration = ++_generation;
+    final int nextGeneration;
+    if (NativeFssnIngress.selected) {
+      nextGeneration = _ingress.step(2, generation);
+      if (nextGeneration < 0) return;
+      debugPrint('FSSN station map: $error');
+    } else {
+      if (!_isCurrent(generation)) return;
+      debugPrint('FSSN station map: $error');
+      nextGeneration = ++_generation;
+    }
     _release();
     value = null;
     if (!_isCurrent(nextGeneration)) return;
@@ -110,6 +128,12 @@ class FssnStationMapService extends ValueNotifier<FssnStationFrame?> {
   }
 
   void stop() {
+    if (NativeFssnIngress.selected) {
+      final publish = _ingress.step(3) == 1;
+      _release();
+      if (publish) value = null;
+      return;
+    }
     _running = false;
     _generation++;
     _release();
@@ -118,9 +142,15 @@ class FssnStationMapService extends ValueNotifier<FssnStationFrame?> {
 
   @override
   void dispose() {
-    if (_disposed) return;
-    stop();
-    _disposed = true;
+    if (NativeFssnIngress.selected) {
+      if (_ingress.step(4) == 1) return;
+      stop();
+      _ingress.step(5);
+    } else {
+      if (_disposed) return;
+      stop();
+      _disposed = true;
+    }
     super.dispose();
   }
 }

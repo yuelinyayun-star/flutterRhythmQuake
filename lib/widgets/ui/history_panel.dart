@@ -194,12 +194,7 @@ class _EewEventGroupCardState extends State<_EewEventGroupCard> {
         }
       } else {
         final controller = context.read<QuakeProvider>().historyReplay;
-        controller.load(
-          HistoryReplayPackage.fromGroup(current),
-          remember: false,
-          relatedHistory: provider.eewHistory,
-          storedGroup: current,
-        );
+        controller.loadStoredGroup(current, provider.eewHistory);
         await controller.playPrepared();
         if (controller.active && mounted) {
           Scaffold.maybeOf(context)?.closeDrawer();

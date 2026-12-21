@@ -1,6 +1,24 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod accepted_event_buffer;
+mod accepted_event_store;
+mod source_event_admission;
 mod global_quake_stream;
+mod global_quake_live_projection;
+mod p2p_jma_merge;
+mod nied_yahoo_live;
+mod jma_ashfall_catalog;
+mod jma_megaquake_lifecycle;
+mod jma_megaquake_http;
+mod whews_ashfall_enrichment;
+mod usgs_poll;
+mod usgs_cmt_tensor;
+mod usgs_shakemap_contours;
+mod cwa_http_catalog;
+mod cenc_http_catalog;
+mod cenc_cmt_html;
+mod jma_http_catalog;
+mod jma_lpgm_http;
 #[cfg(windows)]
 mod http_transport;
 #[cfg(target_os = "android")]
@@ -15,22 +33,38 @@ mod hyp_score;
 mod hyp_search;
 #[cfg(any(windows, target_os = "android"))]
 mod jma_tile_images;
+#[cfg(any(windows, target_os = "android", target_arch = "wasm32"))]
+mod jma_tile_directory;
 #[cfg(any(windows, target_os = "android"))]
 mod jma_tile_runtime;
 mod jma_tsunami;
 mod jma_eew;
+mod jma_cmt_catalog;
+mod rhythm_jma_source;
+mod sasmex_source_runtime;
 mod wolfx_jma_detail;
+mod wolfx_policy;
 mod jma_lpgm_display;
+mod lmoni_lpgm_feed;
 mod japan_sea_regions;
 mod korea_land_regions;
 mod kma_pews;
 mod background_api_policy;
 mod live_display_time;
 mod fssn_stations;
+mod fnet_cmt_catalog;
+#[cfg(any(target_arch = "wasm32", test))] mod zj_typhoon_catalog;
+mod hinet_aqua_cmt;
+mod hinet_aqua_dart_sort;
 mod east_asia_regions;
 mod epicenter_regions;
 mod eew_local_shindo;
+mod eew_wave_runtime;
+mod eew_voice_policy;
+mod system_notification_policy;
+mod travel_times;
 mod mobile_eew_popup;
+mod hosted_local_intensity;
 mod tsunami_regions;
 mod json_envelope;
 mod ka_detector;
@@ -38,12 +72,23 @@ mod ka_history;
 mod map_coordinates;
 mod camera_focus;
 mod whews_connection;
+mod whews_ingress;
 mod jian_connection;
+mod emsc_admission;
 mod dyfi_grid;
+mod usgs_dyfi_http;
 mod windows_tts;
 mod event_render_clipboard;
+mod weather_alert_snapshot_runtime;
+mod weather_hourly_runtime;
+mod cma_local_weather_runtime;
+mod jma_local_weather_runtime;
 mod weather_map_policy;
+mod china_local_alert;
 mod weather_playback;
+mod gfs_wind_api;
+mod fan_cloud_api;
+mod weather_playback_scheduler;
 mod weather_precipitation_stations;
 mod nsmc_image;
 #[cfg(any(windows, target_os = "android"))]
@@ -70,6 +115,12 @@ mod seedlink_codec;
 mod seedlink_signal;
 mod station_archive;
 mod replay_files;
+mod replay_directory_report_index;
+mod replay_directory_station_index;
+mod legacy_replay_report_cursor;
+mod legacy_replay_runtime;
+mod legacy_replay_station_cursor;
+mod legacy_replay_expiry;
 mod replay_policy;
 mod obs_automation_policy;
 mod station_json;
@@ -87,6 +138,8 @@ mod unified_event_policy;
 mod unified_event_runtime;
 mod unified_event_sort;
 mod unified_event_state;
+#[cfg(any(target_arch = "wasm32", test))]
+mod web_runtime;
 #[cfg(windows)]
 mod websocket;
 #[cfg(target_os = "android")]
@@ -329,3 +382,15 @@ mod nied_snapshot_bridge;
 
 mod hosted_station_bus;
 mod hosted_list_bus;
+
+mod nowquake_api_policy;
+
+mod cma_radar_api;
+mod chinaeew_icl_http;
+
+mod jma_volcano_map_http;
+mod rhythm_jma_envelope;
+
+mod global_temperature_tile_api;
+
+mod icl_product;

@@ -82,6 +82,42 @@ class StationJsonDecoder {
     _palertIds = next;
   }
 
+  static final _wolfxKind = StationCoreLibrary.library.lookupFunction<
+    Uint32 Function(Pointer<Void>),
+    int Function(Pointer<Void>)
+  >('rq_wolfx_envelope_kind');
+
+  ({dynamic body, int kind}) decodeWolfxEnvelope(String input) {
+    final native = _native ??= _NativeStationJson();
+    final body = native.decode(input, false);
+    return (body: body, kind: _wolfxKind(native._owner));
+  }
+
+  static final _whewsKind = StationCoreLibrary.library.lookupFunction<
+    Uint32 Function(Pointer<Void>),
+    int Function(Pointer<Void>)
+  >('rq_whews_envelope_kind');
+
+  static void requireWhewsEnvelopeAbi() {
+    try {
+      _whewsKind;
+    } on ArgumentError catch (error) {
+      throw StateError('Required native WHEWS envelope ABI unavailable: $error');
+    }
+  }
+
+  ({dynamic body, int kind}) decodeWhewsEnvelope(Object input) {
+    final native = _native ??= _NativeStationJson();
+    final body = input is String
+        ? native.decode(input, false)
+        : native.decodeUtf8(input as List<int>, false);
+    final kind = _whewsKind(native._owner);
+    if (kind < 0 || kind > 4) {
+      throw StateError('Invalid native WHEWS envelope kind: $kind');
+    }
+    return (body: body, kind: kind);
+  }
+
   PAlertWireResponse decodePAlertUtf8(
     List<int> input, {
     bool Function(dynamic)? shouldExtract,

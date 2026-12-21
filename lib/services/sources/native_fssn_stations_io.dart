@@ -115,3 +115,36 @@ class _Bindings {
         'rq_fssn_stations_sessions',
       );
 }
+
+/// Host owns sockets, timers and notifier effects; decision state lives in Rust.
+final class NativeFssnIngress implements Finalizable {
+  NativeFssnIngress() {
+    try {
+      _step;
+      _destroy;
+      _owner = _create();
+    } on ArgumentError catch (error) {
+      throw StateError('Required Rust FSSN ingress ABI unavailable: $error');
+    }
+    _finalizer.attach(this, _owner);
+  }
+  static bool get selected =>
+      const bool.fromEnvironment('RQ_NATIVE_FSSN_INGRESS') &&
+      StationCoreLibrary.supported;
+  static final _create = StationCoreLibrary.library
+      .lookupFunction<Pointer<Void> Function(), Pointer<Void> Function()>(
+        'rq_fssn_ingress_create_v1',
+      );
+  static final _destroy = StationCoreLibrary.library
+      .lookup<NativeFunction<Void Function(Pointer<Void>)>>(
+        'rq_fssn_ingress_destroy_v1',
+      );
+  static final _step = StationCoreLibrary.library
+      .lookupFunction<
+        Int64 Function(Pointer<Void>, Int32, Int64),
+        int Function(Pointer<Void>, int, int)
+      >('rq_fssn_ingress_step_v1');
+  static final _finalizer = NativeFinalizer(_destroy);
+  late final Pointer<Void> _owner;
+  int step(int op, [int arg = 0]) => _step(_owner, op, arg);
+}

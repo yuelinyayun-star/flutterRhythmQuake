@@ -1,4 +1,7 @@
 import 'source_http_client.dart';
+import 'native_jma_lpgm_http.dart'
+    if (dart.library.io) 'native_jma_lpgm_http_io.dart'
+    if (dart.library.js_interop) 'native_jma_lpgm_http_web.dart';
 import 'dart:async';
 import 'dart:convert';
 
@@ -10,7 +13,7 @@ import 'web_source_proxy.dart';
 
 /// Polls the JMA eqvol Atom feed for VXSE62 long-period observation bulletins.
 class JmaLpgmService {
-  JmaLpgmService({http.Client? client, DateTime Function()? now})
+  JmaLpgmService({http.Client? client, DateTime Function()? now, this.nativeHttpForTest})
     : _client = client ?? createSourceHttpClient(),
       _ownsClient = client == null,
       _now = now ?? DateTime.now;
@@ -27,6 +30,22 @@ class JmaLpgmService {
   final http.Client _client;
   final bool _ownsClient;
   final DateTime Function() _now;
+  final bool? nativeHttpForTest;
+  bool get _nativeHttp => NativeJmaLpgmHttp.supported &&
+      (nativeHttpForTest ?? NativeJmaLpgmHttp.selected);
+  String? nativeHttpError;
+  bool _httpReady() {
+    if (!_nativeHttp) return true;
+    try {
+      NativeJmaLpgmHttp.requireAbi();
+      nativeHttpError = null;
+      return true;
+    } on StateError catch (error) {
+      nativeHttpError = error.message;
+      debugPrint(nativeHttpError);
+      return false;
+    }
+  }
   final ValueNotifier<JmaLpgmBulletin?> latestNotifier =
       ValueNotifier<JmaLpgmBulletin?>(null);
   // Atom 条目 ID 可能在同一 Serial 修订时保持不变；记录条目内容指纹，
@@ -42,7 +61,7 @@ class JmaLpgmService {
   JmaLpgmBulletin? get latest => latestNotifier.value;
 
   void start({Duration interval = refreshInterval}) {
-    if (_disposed) return;
+    if (_disposed || !_httpReady()) return;
     if (_started) {
       if (latest == null) unawaited(fetchNow());
       return;
@@ -70,23 +89,24 @@ class JmaLpgmService {
   }
 
   Future<void> fetchNow() async {
-    if (_disposed || _fetching) return;
+    if (_disposed || _fetching || !_httpReady()) return;
     _fetching = true;
     try {
       final response = await _client
           .get(sourceUri(Uri.parse(feedUrl)), headers: sourceHeaders(_headers))
-          .timeout(const Duration(seconds: 15));
+          .timeout(_httpTimeout());
       if (_disposed) return;
-      if (response.statusCode != 200) {
+      if (!_httpAccepted(response.statusCode)) {
         debugPrint('JMA LPGM feed HTTP ${response.statusCode}');
         _expireIfNeeded();
         return;
       }
 
-      final entries = _parseFeedEntries(
-        utf8.decode(response.bodyBytes, allowMalformed: true),
-      ).where(_isLpgmEntry).toList();
-      entries.sort((left, right) {
+      final xml = utf8.decode(response.bodyBytes, allowMalformed: true);
+      final entries = _nativeHttp
+          ? _nativeFeed(xml, sort:true)
+          : _parseFeedEntries(xml).where(_isLpgmEntry).toList();
+      if (!_nativeHttp) entries.sort((left, right) {
         final leftTime = left.updated ?? DateTime.fromMillisecondsSinceEpoch(0);
         final rightTime =
             right.updated ?? DateTime.fromMillisecondsSinceEpoch(0);
@@ -98,7 +118,8 @@ class JmaLpgmService {
         return;
       }
 
-      for (final entry in entries.take(5)) {
+      final maxEntries = _nativeHttp ? _nativeHttpFacts()['maxEntries'] as int : 5;
+      for (final entry in entries.take(maxEntries)) {
         if (_disposed) return;
         final fingerprint = _entryFingerprint(entry);
         if (_seenEntryFingerprints[entry.id] == fingerprint) continue;
@@ -106,18 +127,22 @@ class JmaLpgmService {
         if (_disposed) return;
         if (bulletin == null) continue;
         _seenEntryFingerprints[entry.id] = fingerprint;
-        if (_seenEntryFingerprints.length > 200) {
+        if (_cacheOverflow(_seenEntryFingerprints.length)) {
           _seenEntryFingerprints.remove(_seenEntryFingerprints.keys.first);
         }
         if (bulletin.isCanceled) {
           final current = latest;
-          if (current != null && current.eventId == bulletin.eventId) {
+          if (current != null && (_nativeHttp
+              ? NativeJmaLpgmHttp.command('equal',{
+                  'first':current.eventId.codeUnits,'second':bulletin.eventId.codeUnits,
+                }) as bool
+              : current.eventId == bulletin.eventId)) {
             // 保留取消报的 eventId，让统一管道能够精确清理同一长周期事件。
             _setLatest(bulletin);
           }
           continue;
         }
-        if (!bulletin.isActive(now: _now())) continue;
+        if (!_active(bulletin, _now())) continue;
         final current = latest;
         if (current == null || _isNewer(bulletin, current)) {
           _setLatest(bulletin);
@@ -136,7 +161,7 @@ class JmaLpgmService {
 
   /// 接收 Android 前台服务的原始解析结果，保留本服务的 UI 订阅契约。
   void ingestExternal(JmaLpgmBulletin? bulletin) {
-    _setLatest(bulletin);
+    _setLatest(bulletin, nativePolicy:false);
   }
 
   /// Parse the JMA original XML also carried by compatible relay APIs.
@@ -146,11 +171,19 @@ class JmaLpgmService {
 
   @visibleForTesting
   JmaLpgmBulletin? parseDetailForTesting(String xml, {String detailUrl = ''}) {
+    if (_nativeHttp) {
+      NativeJmaLpgmHttp.requireAbi();
+      return _nativeDetail(xml, detailUrl);
+    }
     return _parseDetailXml(xml, detailUrl: detailUrl);
   }
 
   @visibleForTesting
   List<String> lpgmEntryIdsForTesting(String xml) {
+    if (_nativeHttp) {
+      NativeJmaLpgmHttp.requireAbi();
+      return _nativeFeed(xml, sort:false).map((e) => e.id).toList();
+    }
     return _parseFeedEntries(xml).where(_isLpgmEntry).map((e) => e.id).toList();
   }
 
@@ -160,15 +193,99 @@ class JmaLpgmService {
     try {
       final response = await _client
           .get(sourceUri(url), headers: sourceHeaders(_headers))
-          .timeout(const Duration(seconds: 15));
-      if (response.statusCode != 200) return null;
-      return _parseDetailXml(
-        utf8.decode(response.bodyBytes, allowMalformed: true),
-        detailUrl: url.toString(),
-      );
+          .timeout(_httpTimeout());
+      if (!_httpAccepted(response.statusCode)) return null;
+      final xml = utf8.decode(response.bodyBytes, allowMalformed: true);
+      if (_nativeHttp) return _nativeDetail(xml,url.toString());
+      return _parseDetailXml(xml,detailUrl:url.toString());
     } catch (_) {
       return null;
     }
+  }
+
+
+  Map _nativeHttpFacts({int? status, int? count}) =>
+      NativeJmaLpgmHttp.command('http', {'status':status,'count':count}) as Map;
+
+  Duration _httpTimeout() => _nativeHttp
+      ? Duration(seconds:_nativeHttpFacts()['timeoutSeconds'] as int)
+      : const Duration(seconds:15);
+  bool _httpAccepted(int status) => _nativeHttp
+      ? _nativeHttpFacts(status:status)['admitted'] as bool : status==200;
+  bool _cacheOverflow(int count) => _nativeHttp
+      ? _nativeHttpFacts(count:count)['cacheOverflow'] as bool : count>200;
+
+  ({bool active, Duration? wait}) _nativeExpiry(JmaLpgmBulletin b, DateTime now) {
+    final result = NativeJmaLpgmHttp.command('expiry', {
+      'cancel':b.isCanceled,'class':b.maxLgInt,'now':now.microsecondsSinceEpoch,
+      'origin':b.originTime?.microsecondsSinceEpoch,
+      'report':b.reportTime?.microsecondsSinceEpoch,
+      'publish':b.publishedAt?.microsecondsSinceEpoch,
+    }) as Map;
+    final micros = result['wait'] as int?;
+    return (active:result['active'] as bool,
+            wait:micros == null ? null : Duration(microseconds:micros));
+  }
+
+  bool _active(JmaLpgmBulletin b, DateTime now) => _nativeHttp
+      ? _nativeExpiry(b,now).active : b.isActive(now:now);
+
+  List<_FeedEntry> _nativeFeed(String xml, {required bool sort}) {
+    final wire = NativeJmaLpgmHttp.command('feed', {'xml':xml}) as List;
+    final rows = [
+      for (final r in wire.cast<Map<String,dynamic>>())
+        _FeedEntry(id:r['id'] as String,link:Uri.tryParse(r['href'] as String),
+            title:r['title'] as String,updated:_date(r['updated'] as String),
+            content:r['content'] as String),
+    ];
+    final order = NativeJmaLpgmHttp.command('order',{
+      'sort':sort,'rows':[
+        for(final r in rows) {
+          'id':r.id,'title':r.title,'content':r.content,
+          'micros':r.updated?.microsecondsSinceEpoch,
+        },
+      ],
+    }) as List;
+    return [for(final i in order.cast<int>()) rows[i]];
+  }
+
+  JmaLpgmBulletin? _nativeDetail(String xml, String url) {
+    final raw = NativeJmaLpgmHttp.command('detail', {'xml':xml,'detailUrl':url}) as Map?;
+    if(raw==null) return null;
+    List<JmaLpgmPeriodValue> bands(Object? data) => List.unmodifiable([
+      for (final row in (data as List? ?? const []).cast<Map>())
+        JmaLpgmPeriodValue.fromMap(row),
+    ]);
+    return JmaLpgmBulletin(
+      eventId:raw['eventId'] as String,serial:raw['serial'] as int,
+      infoType:raw['infoType'] as String,headline:raw['headline'] as String,
+      maxInt:raw['maxInt'] as String,maxLgInt:raw['maxLgInt'] as int,
+      lgCategory:raw['lgCategory'] as String,
+      originTime:_date(raw['originTime'] as String? ?? ''),
+      reportTime:_date(raw['reportTime'] as String? ?? ''),
+      publishedAt:_date(raw['publishedAt'] as String? ?? ''),
+      hypocenter:raw['hypocenter'] as String? ?? '',
+      latitude:(raw['latitude'] as num?)?.toDouble(),
+      longitude:(raw['longitude'] as num?)?.toDouble(),
+      depthKm:(raw['depthKm'] as num?)?.toDouble(),
+      magnitude:(raw['magnitude'] as num?)?.toDouble(),
+      detailUrl:raw['detailUrl'] as String,
+      regions:List.unmodifiable([
+        for (final r in (raw['regions'] as List? ?? const []).cast<Map>())
+          JmaLpgmRegion.fromMap(r),
+      ]),
+      stations:List.unmodifiable([
+        for (final s in (raw['stations'] as List? ?? const []).cast<Map>())
+          JmaLpgmStation(
+            name:s['name'] as String,code:s['code'] as String,
+            intensity:s['intensity'] as String,lgInt:s['lgInt'] as int,
+            sva:(s['sva'] as num?)?.toDouble(),
+            lgIntPerPeriod:bands(s['lgIntPerPeriod']),
+            svaPerPeriod:bands(s['svaPerPeriod']),
+            prefecture:s['prefecture'] as String,area:s['area'] as String,
+          ),
+      ]),
+    );
   }
 
   JmaLpgmBulletin? _parseDetailXml(String xml, {String detailUrl = ''}) {
@@ -421,6 +538,12 @@ class JmaLpgmService {
   bool _isLpgmTitle(String text) => text.contains('長周期地震動に関する観測情報');
 
   String _entryFingerprint(_FeedEntry entry) {
+    if (_nativeHttp) {
+      return NativeJmaLpgmHttp.command('fingerprint',{
+        'id':entry.id,'updated':entry.updated?.toUtc().toIso8601String() ?? '',
+        'url':entry.link?.toString() ?? '','title':entry.title,'content':entry.content,
+      }) as String;
+    }
     return [
       entry.id,
       entry.updated?.toUtc().toIso8601String() ?? '',
@@ -431,6 +554,16 @@ class JmaLpgmService {
   }
 
   bool _isNewer(JmaLpgmBulletin incoming, JmaLpgmBulletin current) {
+    if (_nativeHttp) {
+      return NativeJmaLpgmHttp.command('newer',{
+        'event':incoming.eventId.codeUnits,'oldEvent':current.eventId.codeUnits,
+        'serial':incoming.serial,'oldSerial':current.serial,
+        'origin':incoming.originTime?.microsecondsSinceEpoch,
+        'oldOrigin':current.originTime?.microsecondsSinceEpoch,
+        'report':incoming.reportTime?.microsecondsSinceEpoch,
+        'oldReport':current.reportTime?.microsecondsSinceEpoch,
+      }) as bool;
+    }
     if (incoming.eventId != current.eventId) {
       final incomingTime = incoming.originTime ?? incoming.reportTime;
       final currentTime = current.originTime ?? current.reportTime;
@@ -445,19 +578,28 @@ class JmaLpgmService {
   void _expireIfNeeded() {
     if (_disposed) return;
     final current = latest;
-    if (current != null && !current.isActive(now: _now())) {
+    if (current != null && !_active(current, _now())) {
       _setLatest(null);
     }
   }
 
-  void _setLatest(JmaLpgmBulletin? bulletin) {
+  void _setLatest(JmaLpgmBulletin? bulletin, {bool nativePolicy = true}) {
     if (_disposed) return;
-    if (latest?.signature == bulletin?.signature) return;
+    final currentSignature = latest?.signature;
+    final nextSignature = bulletin?.signature;
+    if (nativePolicy && _nativeHttp
+        ? NativeJmaLpgmHttp.command('equal', {
+            'first':currentSignature?.codeUnits,'second':nextSignature?.codeUnits,
+          }) as bool
+        : currentSignature == nextSignature) return;
     _expiryTimer?.cancel();
     _expiryTimer = null;
     latestNotifier.value = bulletin;
     final now = _now();
-    if (bulletin != null && bulletin.isActive(now: now)) {
+    if (bulletin != null && nativePolicy && _nativeHttp) {
+      final wait = _nativeExpiry(bulletin, now).wait;
+      if (wait != null) _expiryTimer = Timer(wait, _expireIfNeeded);
+    } else if (bulletin != null && bulletin.isActive(now: now)) {
       final stamp = bulletin.freshnessTime;
       if (stamp != null) {
         final remaining =

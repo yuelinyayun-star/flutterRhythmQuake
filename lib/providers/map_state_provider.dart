@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/quake_message.dart';
 import '../models/history_map_product.dart';
 import '../models/sasmex_map_geometry.dart';
+import '../services/native_wave_display.dart';
 import '../widgets/map/map_config.dart';
 import '../widgets/map/range_camera_geometry.dart';
 import '../core/calculator.dart';
@@ -15,6 +16,8 @@ import '../core/utils/quake_time.dart';
 import '../services/ntp_service.dart';
 import '../services/location_service.dart';
 import '../services/native_camera_focus.dart';
+import '../services/native_camera_wave_radius_stub.dart'
+    if (dart.library.io) '../services/native_camera_wave_radius_io.dart';
 import '../core/mobile_weather_layers.dart';
 import '../services/native_weather_map_policy.dart';
 import 'dart:math';
@@ -753,6 +756,7 @@ class MapStateProvider with ChangeNotifier {
     List<QuakeMessage> events, {
     double padding = 2.0,
     List<QuakeMessage> waveEvents = const [],
+    Map<QuakeMessage, double>? nativeWaveRadii,
     double minZoom = 3.0,
     double maxZoom = 8.0,
     Offset screenOffset = Offset.zero,
@@ -781,7 +785,11 @@ class MapStateProvider with ChangeNotifier {
     final followWaves = waveEvents.isNotEmpty && !farAway;
     final followContinuously = continuousFollow && !farAway;
     final view = followWaves
-        ? (_calcWrappedEventView(events, waveEvents: waveEvents) ??
+        ? (_calcWrappedEventView(
+                events,
+                waveEvents: waveEvents,
+                nativeWaveRadii: nativeWaveRadii,
+              ) ??
               epicenterView)
         : epicenterView;
 
@@ -1006,6 +1014,7 @@ class MapStateProvider with ChangeNotifier {
   _WrappedEventView? _calcWrappedEventView(
     List<QuakeMessage> events, {
     List<QuakeMessage> waveEvents = const [],
+    Map<QuakeMessage, double>? nativeWaveRadii,
   }) {
     final validEvents = events
         .where(
@@ -1054,7 +1063,12 @@ class MapStateProvider with ChangeNotifier {
       if (!QuakeCalculator.isUsableMapCoordinate(e.latitude, e.longitude)) {
         continue;
       }
-      final radiusKm = _calcAutoZoomWaveRadiusKm(e);
+      final radiusKm =
+          nativeWaveRadii == null ||
+              (e.source == QuakeSourceType.sasmex &&
+                  !NativeWaveDisplay.sasmexEnabled)
+          ? _calcAutoZoomWaveRadiusKm(e)
+          : nativeWaveRadii[e] ?? 0.0;
       if (radiusKm <= 0) continue;
       extraLat = max(
         extraLat,
@@ -1189,23 +1203,63 @@ class MapStateProvider with ChangeNotifier {
   double _calcAutoZoomWaveRadiusKm(QuakeMessage event) {
     // Fit the same website animation geometry, without JMA tables/default depth.
     if (event.source == QuakeSourceType.sasmex) {
-      if (event.isCanceled) return 0;
+      if (event.isCanceled) {
+        return SasmexMapAnimation.instantaneousCameraRadiusKm(
+          0,
+          severe: event.isWarn,
+          cancelled: true,
+        );
+      }
       final elapsed =
           NtpService().now
               .toUtc()
               .difference(QuakeTime.eventInstantUtc(event))
               .inMilliseconds /
           1000;
-      return SasmexMapAnimation.cameraRadiusKm(elapsed, severe: event.isWarn);
+      return SasmexMapAnimation.instantaneousCameraRadiusKm(
+        elapsed,
+        severe: event.isWarn,
+        cancelled: false,
+      );
     }
     final normalizedOrigin = QuakeTime.normalizedOriginLocal(event);
-    final elapsed = QuakeCalculator.getElapsedSeconds(
+    return _ordinaryAutoZoomWaveRadiusKm(
+      event,
       normalizedOrigin,
       NtpService().now,
     );
+  }
+
+  @visibleForTesting
+  static double debugOrdinaryAutoZoomWaveRadiusKm(
+    QuakeMessage event,
+    DateTime now, {
+    bool? useNative,
+  }) => _ordinaryAutoZoomWaveRadiusKm(
+    event,
+    QuakeTime.normalizedOriginLocal(event),
+    now,
+    useNative: useNative,
+  );
+
+  static double _ordinaryAutoZoomWaveRadiusKm(
+    QuakeMessage event,
+    DateTime normalizedOrigin,
+    DateTime now, {
+    bool? useNative,
+  }) {
+    final tts = TravelTimeService();
+    if (useNative ?? NativeCameraWaveRadius.supported) {
+      return NativeCameraWaveRadius.sample(
+        event.depth,
+        normalizedOrigin.microsecondsSinceEpoch,
+        now.microsecondsSinceEpoch,
+        tts.isLoaded,
+      );
+    }
+    final elapsed = QuakeCalculator.getElapsedSeconds(normalizedOrigin, now);
     if (elapsed <= 0) return 0;
 
-    final tts = TravelTimeService();
     double pRadiusKm = 0;
     if (tts.isLoaded) {
       var pInfo = tts.calcWaveDistance('jma2001', true, event.depth, elapsed);

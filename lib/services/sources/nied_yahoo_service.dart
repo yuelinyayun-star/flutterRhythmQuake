@@ -11,6 +11,8 @@ import '../../models/nied_station_db.dart';
 import '../../services/ntp_service.dart';
 import 'jp_shindo_scale.dart';
 import 'nied_monitor.dart';
+import 'native_nied_yahoo_live.dart'
+    if (dart.library.io) 'native_nied_yahoo_live_io.dart';
 
 /// One ordered Yahoo source event. A site-list publication is topology,
 /// not a measurement, even though its rows share the legacy station shape.
@@ -83,8 +85,46 @@ class NiedYahooService {
   int _errorCount = 0;
   int _configMismatchCount = 0;
 
+  bool get _nativeLive => !_replayConfig.enabled &&
+      NativeNiedYahooLive.supported && NativeNiedYahooLive.selected;
+  String? nativeLiveError;
+  bool _liveReady() {
+    if (!_nativeLive) return true;
+    try {
+      NativeNiedYahooLive.requireAbi();
+      nativeLiveError = null;
+      return true;
+    } on StateError catch (error) {
+      nativeLiveError = error.message;
+      debugPrint('$_tag: $nativeLiveError');
+      return false;
+    }
+  }
+
+  Object? _liveRule(String op, Map<String,Object?> fields) =>
+      NativeNiedYahooLive.command(op, fields);
+  Map _liveDefaults() => _liveRule('defaults', const {}) as Map;
+  int _initialRealtimeDelay() => _nativeLive
+      ? _liveDefaults()['delay'] as int : _defaultRealtimeDelayMs;
+  Duration _httpWait({required bool list}) => _nativeLive
+      ? Duration(seconds: (_liveRule('http', {'list':list}) as Map)['seconds'] as int)
+      : Duration(seconds:list ? 10 : 5);
+  bool _httpAllowed(int status) => _nativeLive
+      ? (_liveRule('http', {'status':status}) as Map)['admitted'] as bool
+      : status == 200;
+
+  DateTime? _liveDataTime(String? value) {
+    if (!_nativeLive) return _parseYahooDataTime(value);
+    final civil = _liveRule('civil', {'dataTime':value}) as List?;
+    if (civil == null) return null;
+    final c = civil.cast<int>();
+    // JMA Yahoo literal calendar originally used local DateTime(), including
+    // its calendar normalization. Rust recognizes fields; host keeps that zone.
+    return DateTime(c[0],c[1],c[2],c[3],c[4],c[5]);
+  }
+
   void start() {
-    if (_isRunning) return;
+    if (_isRunning || !_liveReady()) return;
     _isRunning = true;
     _tickCount = 0;
     _successCount = 0;
@@ -93,12 +133,13 @@ class NiedYahooService {
     _lastFrameTime = null;
     dataFrameTime.value = null;
     _lastDelayDecayAt = null;
-    _realtimeDelayMs = _defaultRealtimeDelayMs;
+    _realtimeDelayMs = _initialRealtimeDelay();
     _runGeneration++;
     final generation = _runGeneration;
     unawaited(_fetchStationList(generation: generation));
     _timer = Timer.periodic(
-      const Duration(milliseconds: 500),
+      _nativeLive ? Duration(milliseconds:_liveDefaults()['tickMillis'] as int)
+          : const Duration(milliseconds: 500),
       (_) => unawaited(_tick()),
     );
     unawaited(_tick());
@@ -144,16 +185,16 @@ class NiedYahooService {
     bool publish = true,
     required int generation,
   }) async {
-    if (_stationListFetching) return;
+    if (_stationListFetching || !_liveReady()) return;
     _stationListFetching = true;
     try {
       final url =
           '$_stationListUrl?time=${DateTime.now().millisecondsSinceEpoch}';
       final response = await http
           .get(Uri.parse(url), headers: kIsWeb ? null : _noCacheHeaders)
-          .timeout(const Duration(seconds: 10));
+          .timeout(_httpWait(list:true));
       if (!_isCurrentRun(generation)) return;
-      if (response.statusCode == 200) {
+      if (_httpAllowed(response.statusCode)) {
         final data = decodeApiJsonResponse(response) as Map<String, dynamic>;
         final siteConfigId = data['siteConfigId'] as String?;
         final items = data['items'] as List<dynamic>?;
@@ -183,22 +224,31 @@ class NiedYahooService {
   void _buildStations(List<dynamic> items) {
     final db = NiedStationDb.stations;
     final list = <NiedStation>[];
+    final matched = _nativeLive
+        ? (_liveRule('catalogue', {
+            'items':items,
+            'db':[for(final site in db) [site['lat'],site['lng']]],
+          }) as List).cast<int?>()
+        : null;
     int k = -1;
     const maxTry = 10;
 
     for (int i = 0; i < items.length; i++) {
       final item = items[i] as List<dynamic>;
-      final targetLat = _roundTo1((item[0] as num).toDouble());
-      final targetLng = _roundTo1((item[1] as num).toDouble());
-
       int? matchedIdx;
-      for (int j = 0; j < maxTry && (k + j + 1) < db.length; j++) {
-        final s = db[k + j + 1];
-        final lat = _roundTo1((s['lat'] as num).toDouble());
-        final lng = _roundTo1((s['lng'] as num).toDouble());
-        if (lat == targetLat && lng == targetLng) {
-          matchedIdx = k + j + 1;
-          break;
+      if (matched != null) {
+        matchedIdx = matched[i];
+      } else {
+        final targetLat = _roundTo1((item[0] as num).toDouble());
+        final targetLng = _roundTo1((item[1] as num).toDouble());
+        for (int j = 0; j < maxTry && (k + j + 1) < db.length; j++) {
+          final s = db[k + j + 1];
+          final lat = _roundTo1((s['lat'] as num).toDouble());
+          final lng = _roundTo1((s['lng'] as num).toDouble());
+          if (lat == targetLat && lng == targetLng) {
+            matchedIdx = k + j + 1;
+            break;
+          }
         }
       }
 
@@ -249,10 +299,10 @@ class NiedYahooService {
     if (_stationListReloading) return;
     final now = DateTime.now();
     final lastReloadAt = _lastStationListReloadAt;
-    if (lastReloadAt != null &&
-        now.difference(lastReloadAt) < const Duration(seconds: 5)) {
-      return;
-    }
+    final age = lastReloadAt == null ? null : now.difference(lastReloadAt);
+    if (_nativeLive
+        ? !(_liveRule('reload', {'age':age?.inMicroseconds}) as bool)
+        : age != null && age < const Duration(seconds: 5)) return;
 
     _stationListReloading = true;
     _lastStationListReloadAt = now;
@@ -270,7 +320,7 @@ class NiedYahooService {
       _lastFetchedTime = null;
       dataFrameTime.value = null;
       _lastDelayDecayAt = null;
-      _realtimeDelayMs = _defaultRealtimeDelayMs;
+      _realtimeDelayMs = _initialRealtimeDelay();
       _publishStations(const <NiedStation>[]);
       await _fetchStationList(forceRebuild: true, generation: generation);
       if (!_isCurrentRun(generation)) return;
@@ -285,7 +335,7 @@ class NiedYahooService {
   }
 
   Future<void> _tick() async {
-    if (!_isRunning) return;
+    if (!_isRunning || !_liveReady()) return;
     if (_stations == null || _stations!.isEmpty) {
       unawaited(_fetchStationList(generation: _runGeneration));
       return;
@@ -323,7 +373,9 @@ class NiedYahooService {
       if (!_isCurrentRun(generation)) return;
       final jstNow = nowUtc
           .toUtc()
-          .add(const Duration(hours: 9))
+          .add(_nativeLive
+              ? Duration(milliseconds:_liveDefaults()['utcToJstMillis'] as int)
+              : const Duration(hours: 9))
           .subtract(Duration(milliseconds: _realtimeDelayMs));
       final ymd =
           '${jstNow.year}${jstNow.month.toString().padLeft(2, '0')}${jstNow.day.toString().padLeft(2, '0')}';
@@ -340,10 +392,10 @@ class NiedYahooService {
       try {
         final response = await http
             .get(Uri.parse(url), headers: kIsWeb ? null : _noCacheHeaders)
-            .timeout(const Duration(seconds: 5));
+            .timeout(_httpWait(list:false));
         if (!_isCurrentRun(generation)) return;
 
-        if (response.statusCode != 200) {
+        if (!_httpAllowed(response.statusCode)) {
           _errorCount++;
           _increaseRealtimeDelay();
           if (_tickCount % 20 == 0) {
@@ -364,7 +416,10 @@ class NiedYahooService {
         }
 
         final configId = rtData['siteConfigId'] as String?;
-        if (configId != _siteConfigId) {
+        final sameConfig = _nativeLive
+            ? _liveRule('same', {'a':configId?.codeUnits,'b':_siteConfigId?.codeUnits}) as bool
+            : configId == _siteConfigId;
+        if (!sameConfig) {
           _configMismatchCount++;
           if (_configMismatchCount <= 3) {
             debugPrint(
@@ -384,7 +439,12 @@ class NiedYahooService {
           debugPrint('$_tag: ⚠ intensity 字符串为 null');
           return;
         }
-        if (intensityStr.length != _stations!.length) {
+        final nativeLevels = _nativeLive ? _liveRule('levels',{
+          'units':intensityStr.codeUnits,'expected':_stations!.length,
+        }) as Map : null;
+        if (nativeLevels == null
+            ? intensityStr.length != _stations!.length
+            : nativeLevels['kind'] != 'valid') {
           debugPrint(
             '$_tag: ⚠ intensity 长度不一致: '
             'stations=${_stations!.length}, intensity=${intensityStr.length}',
@@ -394,7 +454,7 @@ class NiedYahooService {
 
         final dataTime = rtData['dataTime'] as String?;
         final stamp =
-            _parseYahooDataTime(dataTime) ??
+            _liveDataTime(dataTime) ??
             _parseTimeKey(timeKey) ??
             DateTime.now();
         if (!_shouldProcessFrame(stamp)) {
@@ -404,9 +464,9 @@ class NiedYahooService {
         _lastFetchedTime = timeKey;
         dataFrameTime.value = stamp;
         _successCount++;
+        final nativeValues = (nativeLevels?['levels'] as List?)?.cast<int>();
         for (int i = 0; i < _stations!.length && i < intensityStr.length; i++) {
-          final charCode = intensityStr.codeUnitAt(i);
-          final detectLevel = charCode - 100;
+          final detectLevel = nativeValues?[i] ?? intensityStr.codeUnitAt(i) - 100;
           final station = _stations![i];
           station
             ..lastUpdate = stamp
@@ -538,7 +598,12 @@ class NiedYahooService {
   }
 
   bool _shouldProcessFrame(DateTime stamp) {
-    return _isNewerFrame(stamp, _lastFrameTime);
+    return _nativeLive
+        ? _liveRule('newer', {
+            'stamp':stamp.microsecondsSinceEpoch,
+            'previous':_lastFrameTime?.microsecondsSinceEpoch,
+          }) as bool
+        : _isNewerFrame(stamp, _lastFrameTime);
   }
 
   static bool _isNewerFrame(DateTime stamp, DateTime? previous) =>
@@ -571,14 +636,18 @@ class NiedYahooService {
     _lastFrameTime = stamp;
     if (diffMs <= 1000) return;
 
-    var missingFrames = (diffMs / 1000).round() - 1;
+    final nativeGap = _nativeLive ? _liveRule('gap',{
+      'ms':diffMs,'cap':NiedStation.maxExpireSeconds,
+    }) as Map : null;
+    var missingFrames = nativeGap == null
+        ? (diffMs / 1000).round() - 1 : nativeGap['missing'] as int;
     if (missingFrames <= 0) return;
     if (missingFrames > NiedStation.maxExpireSeconds) {
       missingFrames = NiedStation.maxExpireSeconds;
     }
 
     final noData = List<int>.filled(missingFrames, -1);
-    final stale = diffMs > 10000;
+    final stale = nativeGap == null ? diffMs > 10000 : nativeGap['stale'] as bool;
     for (final station in stations) {
       station.recentLevel.insertAll(0, noData);
       if (station.recentLevel.length > NiedStation.maxExpireSeconds) {
@@ -595,6 +664,10 @@ class NiedYahooService {
 
   void _increaseRealtimeDelay() {
     if (_replayConfig.enabled) return;
+    if (_nativeLive) {
+      _realtimeDelayMs = _liveRule('delayIncrease', {'current':_realtimeDelayMs}) as int;
+      return;
+    }
     if (_realtimeDelayMs <= _maxRealtimeDelayMs - 100) {
       _realtimeDelayMs += 100;
     }
@@ -604,6 +677,15 @@ class NiedYahooService {
     if (_replayConfig.enabled) return;
     final now = DateTime.now();
     final lastDecay = _lastDelayDecayAt;
+    if (_nativeLive) {
+      final next = _liveRule('delayDecay',{
+        'current':_realtimeDelayMs,
+        'age':lastDecay == null ? null : now.difference(lastDecay).inMicroseconds,
+      }) as Map;
+      if (next['decay']==true) _lastDelayDecayAt = now;
+      _realtimeDelayMs = next['delay'] as int;
+      return;
+    }
     if (lastDecay != null &&
         now.difference(lastDecay) < const Duration(seconds: 10)) {
       return;
@@ -620,8 +702,11 @@ class NiedYahooService {
     );
   }
 
-  bool _isCurrentRun(int generation) =>
-      _isRunning && _runGeneration == generation;
+  bool _isCurrentRun(int generation) => _nativeLive
+      ? _liveRule('run', {
+          'running':_isRunning,'generation':generation,'activeGeneration':_runGeneration,
+        }) as bool
+      : _isRunning && _runGeneration == generation;
 
   void _restartRunningRequests() {
     if (!_isRunning) return;

@@ -1,6 +1,11 @@
 import 'dart:async';
+
+import '../core/platform_info.dart';
+import 'native_obs_automation_policy.dart';
+import 'obs_record_telemetry_candidate.dart';
 import 'sources/api_json_decoder.dart';
 import 'sources/source_socket.dart';
+
 import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
@@ -182,13 +187,25 @@ class ObsConnectionException implements Exception {
 
 class ObsWebSocketService {
   ObsWebSocketService({
+    this.rustRecordTelemetryForTest,
     this.connectionTimeout = const Duration(seconds: 8),
     this.handshakeTimeout = const Duration(seconds: 5),
     this.requestTimeout = const Duration(seconds: 8),
     this.replaySaveTimeout = const Duration(seconds: 20),
     this.closeTimeout = const Duration(seconds: 2),
     WebSocketChannel Function(Uri)? socketFactory,
-  }) : _socketFactory =
+    bool? rustOutputTransactionsForTest,
+    bool? rustOutputProjectionForTest,
+    void Function(String op, String command)? onNativeOutputTraceForTest,
+  }) : _onNativeOutputTraceForTest = onNativeOutputTraceForTest,
+       _rustOutputProjectionForTest =
+           rustOutputProjectionForTest ??
+           (!kIsWeb &&
+               Platform.isWindows &&
+               (rustOutputTransactionsForTest ?? true)),
+       _rustOutputTransactions =
+           rustOutputTransactionsForTest ?? (!kIsWeb && Platform.isWindows),
+       _socketFactory =
            socketFactory ??
            ((uri) =>
                connectSourceSocket(uri, connectTimeout: connectionTimeout));
@@ -226,6 +243,12 @@ class ObsWebSocketService {
   final Map<String, _PendingObsRequest> _pendingRequests = {};
   Completer<String>? _pendingReplaySave;
   Timer? _pendingReplaySaveTimer;
+  final bool _rustOutputTransactions;
+  final bool _rustOutputProjectionForTest;
+  final void Function(String op, String command)? _onNativeOutputTraceForTest;
+  Object? _rustReplayState;
+  int _rustReplaySequence = 0;
+  int? _rustReplayTicket;
   String? _replayPathBeforeSave;
   bool _replaySaveRequestSent = false;
   Future<void>? _connectOperation;
@@ -239,6 +262,13 @@ class ObsWebSocketService {
       connectionStateNotifier.value == ObsConnectionState.connected;
   bool get isRunning => _shouldRun;
   ObsConnectionConfig? get config => _config;
+
+  final bool? rustRecordTelemetryForTest;
+  bool _recordTelemetryCapabilityVerified = false;
+
+  bool get _useRustRecordTelemetry =>
+      rustRecordTelemetryForTest ??
+      (!kIsWeb && Platform.isWindows && _rustOutputTransactions);
 
   bool supportsRequest(String requestType) {
     final info = serverInfoNotifier.value;
@@ -255,6 +285,11 @@ class ObsWebSocketService {
       );
     }
 
+    if (_rustOutputTransactions) _outputStep('probe');
+    if (_rustOutputProjectionForTest &&
+        _projectOutput('probe')['version'] != 1) {
+      throw StateError('Rust OBS output projection unavailable');
+    }
     final sameConfig = _sameConfig(_config, config);
     if (_shouldRun && sameConfig && isConnected) return;
     if (_shouldRun && !sameConfig) {
@@ -487,6 +522,96 @@ class ObsWebSocketService {
     }
   }
 
+  Map<String, dynamic> _outputStep(
+    String command, [
+    Map<String, Object?> payload = const {},
+  ]) {
+    final Map<String, dynamic>? response;
+    try {
+      response = NativeObsAutomationPolicy.programRequest({
+        'op': 'stepObsOutputTransactionsV1',
+        'command': command,
+        ...payload,
+      });
+    } catch (error) {
+      throw StateError('Rust OBS output transaction unavailable: $error');
+    }
+    if (response == null ||
+        response['error'] != null ||
+        (command == 'probe'
+            ? response['version'] != 2
+            : response['effect'] == null && command != 'recordStatus') ||
+        (command == 'recordStatus' && response['active'] is! bool)) {
+      throw StateError('Rust OBS output transaction unavailable');
+    }
+    _onNativeOutputTraceForTest?.call('stepObsOutputTransactionsV1', command);
+    return response;
+  }
+
+  String _replayStep(
+    String command, {
+    int? ticket,
+    Object? path,
+    bool? active,
+  }) {
+    final response = _outputStep(command, {
+      'state': _rustReplayState,
+      'ticket': ticket,
+      'path': path,
+      'active': active,
+    });
+    _rustReplayState = response['state'];
+    return response['effect']! as String;
+  }
+
+  Map<String, dynamic> _projectOutput(
+    String command, [
+    Map<String, Object?> args = const {},
+  ]) {
+    final Map<String, dynamic>? response;
+    try {
+      response = NativeObsAutomationPolicy.programRequest({
+        'op': 'planObsOutputProjectionV1',
+        'command': command,
+        ...args,
+      });
+    } catch (_) {
+      throw StateError('Rust OBS output projection unavailable');
+    }
+    if (response?['effect'] is! String)
+      throw StateError('Rust OBS output projection unavailable');
+    _onNativeOutputTraceForTest?.call('planObsOutputProjectionV1', command);
+    return response!;
+  }
+
+  String? _projectedString(Object? units) =>
+      units == null ? null : String.fromCharCodes((units as List).cast<int>());
+
+  String? _projectOutputPath(String command, Object? value) {
+    if (!_rustOutputProjectionForTest) return _nonEmptyString(value);
+    final plan = _projectOutput(command, {'path': value?.toString().codeUnits});
+    return _projectedString(plan['path']);
+  }
+
+  String? _publishStoppedRecord(Object? value) {
+    final plan = _rustOutputProjectionForTest
+        ? _projectOutput('recordStopped', {'path': value?.toString().codeUnits})
+        : null;
+    final path = plan == null
+        ? _nonEmptyString(value)
+        : _projectedString(plan['path']);
+    recordStatusNotifier.value = recordStatusNotifier.value.copyWith(
+      isKnown: true,
+      active: plan == null ? false : plan['active'] as bool,
+      paused: plan == null ? false : plan['paused'] as bool,
+      outputState: plan == null
+          ? 'OBS_WEBSOCKET_OUTPUT_STOPPED'
+          : plan['outputState'] as String,
+      outputPath: path,
+    );
+    return path;
+  }
+
   void _handleObsEvent(Map<String, dynamic> data) {
     final eventType = data['eventType']?.toString() ?? '';
     final eventData = _asStringMap(data['eventData']) ?? const {};
@@ -494,16 +619,35 @@ class ObsWebSocketService {
       case 'RecordStateChanged':
         final current = recordStatusNotifier.value;
         final outputState = eventData['outputState']?.toString() ?? '';
+        final native = _rustOutputTransactions
+            ? _outputStep('recordStatus', {
+                'kind': 'event',
+                'active': eventData['outputActive'] == true,
+                'outputState': outputState,
+                'newPath': _nonEmptyString(eventData['outputPath']),
+                'oldPath': current.outputPath,
+              })
+            : null;
         recordStatusNotifier.value = current.copyWith(
           isKnown: true,
-          active: eventData['outputActive'] == true,
-          paused: _isPausedOutputState(outputState),
-          outputState: outputState,
-          outputPath:
-              _nonEmptyString(eventData['outputPath']) ?? current.outputPath,
+          active: native == null
+              ? eventData['outputActive'] == true
+              : native['active'] as bool,
+          paused: native == null
+              ? _isPausedOutputState(outputState)
+              : native['paused'] as bool,
+          outputState: native == null
+              ? outputState
+              : native['outputState'] as String,
+          outputPath: native == null
+              ? _nonEmptyString(eventData['outputPath']) ?? current.outputPath
+              : native['outputPath'] as String?,
         );
       case 'RecordFileChanged':
-        final path = _nonEmptyString(eventData['newOutputPath']);
+        final path = _projectOutputPath(
+          'recordFile',
+          eventData['newOutputPath'],
+        );
         if (path != null) {
           recordStatusNotifier.value = recordStatusNotifier.value.copyWith(
             isKnown: true,
@@ -512,17 +656,34 @@ class ObsWebSocketService {
         }
       case 'ReplayBufferStateChanged':
         final current = replayBufferStatusNotifier.value;
+        final plan = _rustOutputProjectionForTest
+            ? _projectOutput('replayEvent', {
+                'active': eventData['outputActive'] == true,
+                'outputState':
+                    (eventData['outputState']?.toString() ?? '').codeUnits,
+              })
+            : null;
         replayBufferStatusNotifier.value = current.copyWith(
           isKnown: true,
-          active: eventData['outputActive'] == true,
-          outputState: eventData['outputState']?.toString() ?? '',
+          active: plan == null
+              ? eventData['outputActive'] == true
+              : plan['active'] as bool,
+          outputState: plan == null
+              ? eventData['outputState']?.toString() ?? ''
+              : _projectedString(plan['outputState']),
         );
       case 'ReplayBufferSaved':
-        final path = _nonEmptyString(eventData['savedReplayPath']);
+        final path = _projectOutputPath(
+          'replaySaved',
+          eventData['savedReplayPath'],
+        );
         if (path != null) {
           replayBufferStatusNotifier.value = replayBufferStatusNotifier.value
               .copyWith(isKnown: true, lastSavedPath: path);
-          _completeReplaySave(path);
+          if (!_rustOutputTransactions ||
+              _replayStep('saved', path: path) == 'complete') {
+            _completeReplaySave(path);
+          }
         }
     }
   }
@@ -674,16 +835,52 @@ class ObsWebSocketService {
   }
 
   Future<ObsRecordStatus> refreshRecordStatus() async {
+    final useRustTelemetry = _useRustRecordTelemetry;
+    if (useRustTelemetry && !_recordTelemetryCapabilityVerified) {
+      ObsRecordTelemetryCandidate.probe();
+      _recordTelemetryCapabilityVerified = true;
+    }
     final response = await sendRequest('GetRecordStatus');
     final current = recordStatusNotifier.value;
+    final native = _rustOutputTransactions
+        ? _outputStep('recordStatus', {
+            'kind': 'query',
+            'active': response['outputActive'] == true,
+            'paused': response['outputPaused'] == true,
+            'oldState': current.outputState,
+            'oldPath': current.outputPath,
+          })
+        : null;
+    final telemetry = useRustTelemetry
+        ? ObsRecordTelemetryCandidate.project(
+            response['outputDuration'],
+            response['outputBytes'],
+          )
+        : null;
+    if (telemetry != null) {
+      _onNativeOutputTraceForTest?.call(
+        'planObsRecordTelemetryV1',
+        'recordQuery',
+      );
+    }
     final status = ObsRecordStatus(
       isKnown: true,
-      active: response['outputActive'] == true,
-      paused: response['outputPaused'] == true,
-      outputState: current.outputState,
-      duration: Duration(milliseconds: _asInt(response['outputDuration']) ?? 0),
-      bytes: _asInt(response['outputBytes']) ?? 0,
-      outputPath: current.outputPath,
+      active: native == null
+          ? response['outputActive'] == true
+          : native['active'] as bool,
+      paused: native == null
+          ? response['outputPaused'] == true
+          : native['paused'] as bool,
+      outputState: native == null
+          ? current.outputState
+          : native['outputState'] as String,
+      duration: Duration(
+        milliseconds: telemetry?.$1 ?? _asInt(response['outputDuration']) ?? 0,
+      ),
+      bytes: telemetry?.$2 ?? _asInt(response['outputBytes']) ?? 0,
+      outputPath: native == null
+          ? current.outputPath
+          : native['outputPath'] as String?,
     );
     recordStatusNotifier.value = status;
     return status;
@@ -692,15 +889,61 @@ class ObsWebSocketService {
   Future<ObsReplayBufferStatus> refreshReplayBufferStatus() async {
     final response = await sendRequest('GetReplayBufferStatus');
     final current = replayBufferStatusNotifier.value;
+    final plan = _rustOutputProjectionForTest
+        ? _projectOutput('replayQuery', {
+            'active': response['outputActive'] == true,
+          })
+        : null;
     final status = current.copyWith(
       isKnown: true,
-      active: response['outputActive'] == true,
+      active: plan == null
+          ? response['outputActive'] == true
+          : plan['active'] as bool,
     );
     replayBufferStatusNotifier.value = status;
     return status;
   }
 
+  Future<Object?> _rustRecordCommand(String request) async {
+    // Probe before touching the socket, so missing capability has no effect.
+    _outputStep('probe');
+    final current = await refreshRecordStatus();
+    final decision = _outputStep('recordDecision', {
+      'request': request,
+      'active': current.active,
+      'paused': current.paused,
+    });
+    switch (decision['effect']) {
+      case 'current':
+        return current;
+      case 'null':
+        return null;
+      case 'notRunning':
+        throw ObsRequestException(
+          requestType: request,
+          code: 501,
+          comment: 'Record output is not running.',
+        );
+      case 'request':
+        break;
+      default:
+        throw StateError('Unexpected Rust OBS record decision');
+    }
+    Map<String, dynamic> response;
+    try {
+      response = await sendRequest(request);
+    } on ObsRequestException catch (error) {
+      if (error.code != decision['tolerated']) rethrow;
+      if (request == 'StopRecord') return null;
+      return refreshRecordStatus();
+    }
+    if (request != 'StopRecord') return refreshRecordStatus();
+    return _publishStoppedRecord(response['outputPath']);
+  }
+
   Future<ObsRecordStatus> startRecord() async {
+    if (_rustOutputTransactions)
+      return (await _rustRecordCommand('StartRecord'))! as ObsRecordStatus;
     final current = await refreshRecordStatus();
     if (current.active) return current;
     try {
@@ -712,6 +955,8 @@ class ObsWebSocketService {
   }
 
   Future<String?> stopRecord() async {
+    if (_rustOutputTransactions)
+      return (await _rustRecordCommand('StopRecord')) as String?;
     final current = await refreshRecordStatus();
     if (!current.active) return null;
     Map<String, dynamic> response;
@@ -721,18 +966,12 @@ class ObsWebSocketService {
       if (error.code != 501) rethrow;
       return null;
     }
-    final path = _nonEmptyString(response['outputPath']);
-    recordStatusNotifier.value = recordStatusNotifier.value.copyWith(
-      isKnown: true,
-      active: false,
-      paused: false,
-      outputState: 'OBS_WEBSOCKET_OUTPUT_STOPPED',
-      outputPath: path,
-    );
-    return path;
+    return _publishStoppedRecord(response['outputPath']);
   }
 
   Future<ObsRecordStatus> pauseRecord() async {
+    if (_rustOutputTransactions)
+      return (await _rustRecordCommand('PauseRecord'))! as ObsRecordStatus;
     final current = await refreshRecordStatus();
     if (!current.active) {
       throw const ObsRequestException(
@@ -751,6 +990,8 @@ class ObsWebSocketService {
   }
 
   Future<ObsRecordStatus> resumeRecord() async {
+    if (_rustOutputTransactions)
+      return (await _rustRecordCommand('ResumeRecord'))! as ObsRecordStatus;
     final current = await refreshRecordStatus();
     if (!current.active) {
       throw const ObsRequestException(
@@ -768,11 +1009,74 @@ class ObsWebSocketService {
     return refreshRecordStatus();
   }
 
+  Map<String, dynamic> _decodeWireRows(List<dynamic> rows) {
+    Object? decode(Object? value) {
+      if (value is Map) {
+        if (value['utf16'] case final List units) {
+          return String.fromCharCodes(units.cast<int>());
+        }
+        if (value['rows'] case final List nested)
+          return _decodeWireRows(nested);
+        throw StateError('Invalid Rust OBS wire argument');
+      }
+      if (value is int || value is bool || value == null) return value;
+      throw StateError('Invalid Rust OBS wire argument');
+    }
+
+    return {for (final row in rows) (row as List)[0] as String: decode(row[1])};
+  }
+
+  Future<Map<String, dynamic>> _sendRustWire(
+    String action, [
+    Map<String, Object?> args = const {},
+  ]) async {
+    _ensureNotDisposed();
+    final plan = _outputStep('wire', {'action': action, ...args});
+    final request = plan['request'] as String;
+    if (plan['effect'] == 'unsupported') {
+      throw UnsupportedError(plan['comment'] as String);
+    }
+    if (plan['effect'] == 'error') {
+      throw ObsRequestException(
+        requestType: request,
+        code: plan['code'] as int,
+        comment: plan['comment'] as String,
+      );
+    }
+    if (plan['effect'] != 'request')
+      throw StateError('Invalid Rust OBS wire plan');
+    final rows = plan['rows'] as List?;
+    return sendRequest(
+      request,
+      requestData: rows == null ? null : _decodeWireRows(rows),
+    );
+  }
+
+  // Keep the decoder's primitive type across the JSON FFI (e.g. a decoded
+  // double is not a decimal string, and strings go across in UTF-16).
+  Map<String, Object?> _sceneIdWire(Object? value) => switch (value) {
+    final int integer => {'kind': 'int', 'value': integer},
+    final double number =>
+      number.isFinite
+          ? {'kind': 'double', 'value': number}
+          : const {'kind': 'nonfinite'},
+    final String text => {'kind': 'text', 'value': text.codeUnits},
+    _ => const {'kind': 'empty'},
+  };
+
   Future<void> splitRecordFile() async {
+    if (_rustOutputTransactions) {
+      await _sendRustWire('split');
+      return;
+    }
     await sendRequest('SplitRecordFile');
   }
 
   Future<void> createRecordChapter({String? chapterName}) async {
+    if (_rustOutputTransactions) {
+      await _sendRustWire('chapter', {'name': chapterName?.codeUnits});
+      return;
+    }
     await sendRequest(
       'CreateRecordChapter',
       requestData: {
@@ -786,6 +1090,13 @@ class ObsWebSocketService {
     required String inputName,
     required String text,
   }) async {
+    if (_rustOutputTransactions) {
+      await _sendRustWire('text', {
+        'input': inputName.codeUnits,
+        'text': text.codeUnits,
+      });
+      return;
+    }
     await sendRequest(
       'SetInputSettings',
       requestData: {
@@ -797,6 +1108,10 @@ class ObsWebSocketService {
   }
 
   Future<void> setCurrentProgramScene(String sceneName) async {
+    if (_rustOutputTransactions) {
+      await _sendRustWire('programScene', {'name': sceneName.codeUnits});
+      return;
+    }
     await sendRequest(
       'SetCurrentProgramScene',
       requestData: {'sceneName': sceneName},
@@ -808,6 +1123,18 @@ class ObsWebSocketService {
     required String sourceName,
     required bool enabled,
   }) async {
+    if (_rustOutputTransactions) {
+      final item = await _sendRustWire('lookupSceneItem', {
+        'scene': sceneName.codeUnits,
+        'source': sourceName.codeUnits,
+      });
+      await _sendRustWire('setSceneItem', {
+        'scene': sceneName.codeUnits,
+        'id': _sceneIdWire(item['sceneItemId']),
+        'enabled': enabled,
+      });
+      return;
+    }
     final item = await sendRequest(
       'GetSceneItemId',
       requestData: {'sceneName': sceneName, 'sourceName': sourceName},
@@ -830,7 +1157,26 @@ class ObsWebSocketService {
     );
   }
 
+  Future<ObsReplayBufferStatus> _rustReplayCommand(String request) async {
+    _outputStep('probe');
+    final current = await refreshReplayBufferStatus();
+    final decision = _outputStep('recordDecision', {
+      'request': request,
+      'active': current.active,
+    });
+    if (decision['effect'] == 'current') return current;
+    if (decision['effect'] != 'request')
+      throw StateError('Unexpected Rust OBS replay decision');
+    try {
+      await sendRequest(request);
+    } on ObsRequestException catch (error) {
+      if (error.code != decision['tolerated']) rethrow;
+    }
+    return refreshReplayBufferStatus();
+  }
+
   Future<ObsReplayBufferStatus> startReplayBuffer() async {
+    if (_rustOutputTransactions) return _rustReplayCommand('StartReplayBuffer');
     final current = await refreshReplayBufferStatus();
     if (current.active) return current;
     try {
@@ -842,6 +1188,7 @@ class ObsWebSocketService {
   }
 
   Future<ObsReplayBufferStatus> stopReplayBuffer() async {
+    if (_rustOutputTransactions) return _rustReplayCommand('StopReplayBuffer');
     final current = await refreshReplayBufferStatus();
     if (!current.active) return current;
     try {
@@ -854,12 +1201,81 @@ class ObsWebSocketService {
 
   Future<String> saveReplayBuffer() {
     _ensureNotDisposed();
+    if (_rustOutputTransactions) {
+      final ticket = ++_rustReplaySequence;
+      final effect = _replayStep('begin', ticket: ticket);
+      if (effect == 'join') return _pendingReplaySave!.future;
+      if (effect != 'query')
+        throw StateError('Unexpected Rust OBS replay begin');
+      final completer = Completer<String>();
+      _pendingReplaySave = completer;
+      _rustReplayTicket = ticket;
+      unawaited(_rustBeginReplaySave(ticket, completer));
+      return completer.future;
+    }
     final existing = _pendingReplaySave;
     if (existing != null) return existing.future;
     final completer = Completer<String>();
     _pendingReplaySave = completer;
     unawaited(_beginReplayBufferSave(completer));
     return completer.future;
+  }
+
+  Future<void> _rustBeginReplaySave(
+    int ticket,
+    Completer<String> completer,
+  ) async {
+    try {
+      final status = await refreshReplayBufferStatus();
+      final effect = _replayStep(
+        'status',
+        ticket: ticket,
+        active: status.active,
+      );
+      if (effect == 'inactive') {
+        throw const ObsRequestException(
+          requestType: 'SaveReplayBuffer',
+          code: 501,
+          comment: 'Replay buffer is not running.',
+        );
+      }
+      if (effect != 'getBefore') return;
+      String? prior;
+      try {
+        prior = await getLastReplayBufferReplay();
+      } catch (_) {
+        prior = replayBufferStatusNotifier.value.lastSavedPath;
+      }
+      if (_replayStep('send', ticket: ticket, path: prior) != 'send') return;
+      await sendRequest('SaveReplayBuffer');
+      if (_replayStep('ack', ticket: ticket) != 'arm') return;
+      _pendingReplaySaveTimer = Timer(replaySaveTimeout, () {
+        unawaited(_rustRecoverReplaySave(ticket, completer));
+      });
+    } catch (error, stack) {
+      _completeReplaySaveError(completer, error, stack);
+    }
+  }
+
+  Future<void> _rustRecoverReplaySave(
+    int ticket,
+    Completer<String> completer,
+  ) async {
+    if (_replayStep('timer', ticket: ticket) != 'lookup') return;
+    String? path;
+    try {
+      path = await getLastReplayBufferReplay();
+    } catch (_) {}
+    switch (_replayStep('recovered', ticket: ticket, path: path)) {
+      case 'complete':
+        _completeReplaySave(path!);
+      case 'timeout':
+        _completeReplaySaveError(
+          completer,
+          TimeoutException('OBS did not report the saved replay path.'),
+          StackTrace.current,
+        );
+    }
   }
 
   Future<void> _beginReplayBufferSave(Completer<String> completer) async {
@@ -913,7 +1329,7 @@ class ObsWebSocketService {
 
   Future<String> getLastReplayBufferReplay() async {
     final response = await sendRequest('GetLastReplayBufferReplay');
-    final path = _nonEmptyString(response['savedReplayPath']);
+    final path = _projectOutputPath('lastReplay', response['savedReplayPath']);
     if (path == null) {
       throw const ObsConnectionException(
         'OBS did not return a replay buffer file path.',
@@ -992,7 +1408,8 @@ class ObsWebSocketService {
 
   void _completeReplaySave(String path) {
     final completer = _pendingReplaySave;
-    if (!_replaySaveRequestSent) return;
+    if (!_rustOutputTransactions && !_replaySaveRequestSent) return;
+    _rustReplayTicket = null;
     _pendingReplaySaveTimer?.cancel();
     _pendingReplaySaveTimer = null;
     _pendingReplaySave = null;
@@ -1009,6 +1426,10 @@ class ObsWebSocketService {
     StackTrace stackTrace,
   ) {
     if (!identical(_pendingReplaySave, completer)) return;
+    if (_rustOutputTransactions) {
+      _replayStep('fail', ticket: _rustReplayTicket);
+      _rustReplayTicket = null;
+    }
     _pendingReplaySaveTimer?.cancel();
     _pendingReplaySaveTimer = null;
     _pendingReplaySave = null;

@@ -12,6 +12,8 @@ import '../../models/source_status.dart';
 import '../../models/unified_quake_data.dart';
 import '../quake_event_adapter.dart';
 import 'base_source.dart';
+import 'native_nowquake_policy_stub.dart'
+    if (dart.library.io) 'native_nowquake_policy_io.dart';
 
 class NowQuakeCencIntensityService extends BaseSourceService {
   // Isolated Cut18: only a caller-owned zone can serve the authentic archived HTTP detail.
@@ -24,6 +26,13 @@ class NowQuakeCencIntensityService extends BaseSourceService {
   static const int _summaryCacheLimit = 20;
   static const int _detailCacheLimit = 16;
   static const Duration _detailCacheTtl = Duration(days: 1);
+
+  int _policy(int op, int a, int b, int fallback) =>
+      NativeNowquakePolicy.enabled ? NativeNowquakePolicy.apply(op, a, b) : fallback;
+
+  bool _currentSerial(int serial) =>
+      _policy(0, serial, _connectionSerial,
+          serial == _connectionSerial ? 1 : 0) == 1;
 
   @override
   String get name => 'NowQuake';
@@ -55,6 +64,7 @@ class NowQuakeCencIntensityService extends BaseSourceService {
   @override
   void connect() {
     if (_channel != null) return;
+    NativeNowquakePolicy.requireAbi();
     _manualClose = false;
     _retrySeconds = 3;
     _reconnectTimer?.cancel();
@@ -65,10 +75,10 @@ class NowQuakeCencIntensityService extends BaseSourceService {
   }
 
   void _openSocket(int serial) {
-    if (_manualClose || serial != _connectionSerial) return;
+    if (_manualClose || !_currentSerial(serial)) return;
     final channel = connectSourceSocket(
       Uri.parse(_socketUrl),
-      connectTimeout: const Duration(seconds: 10),
+      connectTimeout: Duration(seconds: _policy(8, 0, 0, 10)),
     );
     _channel = channel;
     _receivedSocketPacket = false;
@@ -100,7 +110,7 @@ class NowQuakeCencIntensityService extends BaseSourceService {
 
     unawaited(
       channel.ready
-          .timeout(const Duration(seconds: 10))
+          .timeout(Duration(seconds: _policy(8, 0, 0, 10)))
           .then<void>((_) {
             if (!_isCurrent(channel, serial)) return;
             _log('WebSocket 已打开，等待服务器首包');
@@ -116,7 +126,7 @@ class NowQuakeCencIntensityService extends BaseSourceService {
 
   bool _isCurrent(WebSocketChannel channel, int serial) {
     return !_manualClose &&
-        serial == _connectionSerial &&
+        _currentSerial(serial) &&
         identical(_channel, channel);
   }
 
@@ -157,8 +167,16 @@ class NowQuakeCencIntensityService extends BaseSourceService {
     if (decoded is! Map || decoded['type']?.toString() != 'data') return null;
     final data = HostedAuxParse.plain(decoded) as Map<String, dynamic>;
     final detail = CencIrData.fromNowQuakeJson(data);
-    if (detail.reportId.isEmpty ||
-        !detail.instrumentIntensities.any((s) => s.hasUsableCoordinate)) {
+    final admitted = NativeNowquakePolicy.enabled
+        ? NativeNowquakePolicy.admitsPacket(detail.reportId.isNotEmpty, [
+            for (final station in detail.instrumentIntensities) ...[
+              station.latitude,
+              station.longitude,
+            ],
+          ])
+        : detail.reportId.isNotEmpty &&
+            detail.instrumentIntensities.any((station) => station.hasUsableCoordinate);
+    if (!admitted) {
       print('NowQuake: 忽略缺少事件ID或有效测站坐标的推送');
       return null;
     }
@@ -216,11 +234,16 @@ class NowQuakeCencIntensityService extends BaseSourceService {
   void handleSocketMessageForTest(dynamic raw) => _handleSocketMessage(raw);
 
   Future<void> _refreshListIfNeeded(int serial) async {
-    if (_listLoadingSerial == serial) return;
+    if (_listLoadingSerial != null &&
+        _policy(0, _listLoadingSerial!, serial,
+            _listLoadingSerial == serial ? 1 : 0) == 1) return;
     final fetchedAt = _lastListFetchAt;
-    if (_summariesById.isNotEmpty &&
-        fetchedAt != null &&
-        DateTime.now().difference(fetchedAt) < const Duration(seconds: 120)) {
+    final age = _summariesById.isNotEmpty && fetchedAt != null
+        ? DateTime.now().difference(fetchedAt)
+        : null;
+    if (age != null &&
+        _policy(1, age.inMicroseconds, 0,
+          age < const Duration(seconds: 120) ? 1 : 0) == 1) {
       _completeListRequest(success: true);
       _emitSummaryList();
       return;
@@ -229,9 +252,9 @@ class NowQuakeCencIntensityService extends BaseSourceService {
     try {
       final response = await http
           .get(Uri.parse('$_baseUrl/list?pageNo=0&pageSize=20'))
-          .timeout(const Duration(seconds: 15));
-      if (_manualClose || serial != _connectionSerial) return;
-      if (response.statusCode != 200) {
+          .timeout(Duration(seconds: _policy(8, 1, 0, 15)));
+      if (_manualClose || !_currentSerial(serial)) return;
+      if (_policy(2, response.statusCode, 0, response.statusCode == 200 ? 1 : 0) == 0) {
         _completeListRequest(success: false);
         _log('首次列表请求失败: HTTP ${response.statusCode}');
         return;
@@ -241,7 +264,7 @@ class NowQuakeCencIntensityService extends BaseSourceService {
         response.bodyBytes,
         _parseList,
       );
-      if (_manualClose || serial != _connectionSerial) return;
+      if (_manualClose || !_currentSerial(serial)) return;
       if (items == null) {
         _completeListRequest(success: false);
         _log('首次列表响应格式错误');
@@ -257,7 +280,7 @@ class NowQuakeCencIntensityService extends BaseSourceService {
       _emitSummaryList();
       _log('首次列表已加载: ${items.length} 条');
     } catch (error) {
-      if (!_manualClose && serial == _connectionSerial) {
+      if (!_manualClose && _currentSerial(serial)) {
         _completeListRequest(success: false);
         _log('首次列表请求异常: $error');
       }
@@ -276,8 +299,9 @@ class NowQuakeCencIntensityService extends BaseSourceService {
     final normalizedId = id.trim();
     if (normalizedId.isEmpty || _manualClose) return null;
     final cached = _detailCache[normalizedId];
-    if (cached != null &&
-        DateTime.now().difference(cached.fetchedAt) < _detailCacheTtl) {
+    final age = cached == null ? null : DateTime.now().difference(cached.fetchedAt);
+    if (cached != null && age != null &&
+        _policy(3, age.inMicroseconds, 0, age < _detailCacheTtl ? 1 : 0) == 1) {
       return cached.data;
     }
     if (cached != null) _detailCache.remove(normalizedId);
@@ -287,9 +311,9 @@ class NowQuakeCencIntensityService extends BaseSourceService {
           Zone.current[cut18DetailReaderKey]
               as Future<http.Response> Function(Uri)?;
       final response = await (reader == null ? http.get(url) : reader(url))
-          .timeout(const Duration(seconds: 15));
+          .timeout(Duration(seconds: _policy(8, 1, 0, 15)));
       if (_manualClose) return null;
-      if (response.statusCode != 200) {
+      if (_policy(2, response.statusCode, 0, response.statusCode == 200 ? 1 : 0) == 0) {
         _log('事件详情请求失败: id=$normalizedId HTTP ${response.statusCode}');
         return null;
       }
@@ -322,9 +346,11 @@ class NowQuakeCencIntensityService extends BaseSourceService {
       'shockTime': json['happen_time']?.toString() ?? '',
       'gmtCreate': json['update_time']?.toString() ?? '',
       'locName': location,
-      'nameByInfo': location.isEmpty
-          ? 'CENC 烈度速报'
-          : '$location${magnitude == null ? '' : '$magnitude级地震'}',
+      'nameByInfo': NativeNowquakePolicy.enabled
+          ? NativeNowquakePolicy.summaryName(location, magnitude?.toString())
+          : location.isEmpty
+              ? 'CENC 烈度速报'
+              : '$location${magnitude == null ? '' : '$magnitude级地震'}',
       'magnitude': magnitude,
       'focDepth': json['depth'],
       'epiLat': json['latitude'],
@@ -341,7 +367,13 @@ class NowQuakeCencIntensityService extends BaseSourceService {
 
     final stations = json['stations'];
     double? stationMaxIntensity;
-    if (stations is List) {
+    if (stations is List && NativeNowquakePolicy.enabled) {
+      stationMaxIntensity = NativeNowquakePolicy.maximum([
+        for (final station in stations)
+          if (station is Map)
+            (double.tryParse((station['int'] ?? station['intensity'])?.toString() ?? '') ?? double.nan),
+      ]);
+    } else if (stations is List) {
       for (final station in stations) {
         if (station is! Map) continue;
         final value = double.tryParse(
@@ -393,7 +425,7 @@ class NowQuakeCencIntensityService extends BaseSourceService {
     if (id.isEmpty) return;
     _summariesById.remove(id);
     _summariesById[id] = summary;
-    while (_summariesById.length > _summaryCacheLimit) {
+    while (_policy(4, _summariesById.length, 0, _summariesById.length > _summaryCacheLimit ? 1 : 0) == 1) {
       _summariesById.remove(_summariesById.keys.first);
     }
   }
@@ -402,11 +434,14 @@ class NowQuakeCencIntensityService extends BaseSourceService {
     if (id.isEmpty) return;
     final now = entry.fetchedAt;
     _detailCache.removeWhere(
-      (_, value) => now.difference(value.fetchedAt) >= _detailCacheTtl,
+      (_, value) {
+        final age = now.difference(value.fetchedAt);
+        return _policy(3, age.inMicroseconds, 0, age < _detailCacheTtl ? 1 : 0) == 0;
+      },
     );
     _detailCache.remove(id);
     _detailCache[id] = entry;
-    while (_detailCache.length > _detailCacheLimit) {
+    while (_policy(4, _detailCache.length, 1, _detailCache.length > _detailCacheLimit ? 1 : 0) == 1) {
       _detailCache.remove(_detailCache.keys.first);
     }
   }
@@ -419,22 +454,22 @@ class NowQuakeCencIntensityService extends BaseSourceService {
 
   void _startWatchdog(int serial) {
     _watchdogTimer?.cancel();
-    _watchdogTimer = Timer.periodic(const Duration(seconds: 15), (_) {
-      if (_manualClose || serial != _connectionSerial) return;
+    _watchdogTimer = Timer.periodic(Duration(seconds: _policy(8, 1, 0, 15)), (_) {
+      if (_manualClose || !_currentSerial(serial)) return;
       final idle = DateTime.now().difference(_lastMessageAt);
-      if (idle <= const Duration(seconds: 90)) return;
+      if (_policy(5, idle.inMicroseconds, 0, idle > const Duration(seconds: 90) ? 1 : 0) == 0) return;
       _log('WebSocket 超过 ${idle.inSeconds} 秒无数据，重新连接');
       _handleFailure(serial);
     });
   }
 
   void _handleFailure(int serial) {
-    if (_manualClose || serial != _connectionSerial) return;
+    if (_manualClose || !_currentSerial(serial)) return;
     _connectionSerial++;
     _closeConnection();
     onStatusChanged?.call(SourceStatus.error);
     final delay = _retrySeconds;
-    _retrySeconds = (_retrySeconds + 1).clamp(3, 10);
+    _retrySeconds = _policy(6, _retrySeconds, 0, (_retrySeconds + 1).clamp(3, 10));
     _reconnectTimer?.cancel();
     _reconnectTimer = Timer(Duration(seconds: delay), () {
       if (_manualClose) return;

@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import '../../../core/utils/quake_time.dart';
+import '../../web_catalogue_projection_stub.dart'
+    if (dart.library.js_interop) '../../web_catalogue_projection_web.dart';
 import '../../../core/utils/catalog_event_identity.dart';
 import '../../../core/utils/information_report_order.dart';
 import '../../../models/quake_message.dart';
@@ -38,7 +40,14 @@ import '../emsc_eqlist_service.dart';
 class EqlistManager {
   static final EqlistManager _instance = EqlistManager._internal();
   factory EqlistManager() => _instance;
-  EqlistManager._internal();
+  EqlistManager._internal()
+    : fnetCmt = FnetCmtService(),
+      hinetAquaCmt = HinetAquaCmtService();
+  @visibleForTesting
+  EqlistManager.forFnetHostTest({
+    required this.fnetCmt,
+    required this.hinetAquaCmt,
+  });
 
   /// JMA地震列表服务
   final JmaEqlistService jma = JmaEqlistService();
@@ -65,10 +74,10 @@ class EqlistManager {
   final JmaCmtService jmaCmt = JmaCmtService();
 
   /// F-net 震源机制解（CMT）服务
-  final FnetCmtService fnetCmt = FnetCmtService();
+  final FnetCmtService fnetCmt;
 
   /// Hi-net AQUA 震源机制解（CMT）服务
-  final HinetAquaCmtService hinetAquaCmt = HinetAquaCmtService();
+  final HinetAquaCmtService hinetAquaCmt;
 
   /// JMA地震列表缓存
   final List<QuakeMessage> _jmaList = [];
@@ -319,11 +328,11 @@ class EqlistManager {
     if (usgsHttpEnabled) usgs.start();
     if (emscWsEnabled) emsc.start();
     if (cwaHttpEnabled) cwa.start();
-    if (cencCmtEnabled) cencCmt.start();
+    if (cencCmtEnabled) cencCmt.startHosted();
     if (usgsCmtEnabled) usgsCmt.start();
     if (jmaCmtEnabled) jmaCmt.start();
-    if (fnetCmtEnabled) fnetCmt.start();
-    if (hinetAquaCmtEnabled) hinetAquaCmt.start();
+    if (fnetCmtEnabled) fnetCmt.startHosted();
+    if (hinetAquaCmtEnabled) hinetAquaCmt.startHosted();
     debugPrint(
       'EqlistManager: JMA+USGS+CWA HTTP poll, EMSC official WS, CENC+FSSN+KMA via FAN push, CENC CMT + USGS CMT + JMA CMT + F-net CMT + Hi-net AQUA CMT via HTTP poll',
     );
@@ -393,11 +402,11 @@ class EqlistManager {
     bool hinetAquaCmtEnabled = true,
   }) {
     if (!_running) return;
-    if (cencCmtEnabled) cencCmt.start();
+    if (cencCmtEnabled) cencCmt.startHosted();
     if (usgsCmtEnabled) usgsCmt.start();
     if (jmaCmtEnabled) jmaCmt.start();
-    if (fnetCmtEnabled) fnetCmt.start();
-    if (hinetAquaCmtEnabled) hinetAquaCmt.start();
+    if (fnetCmtEnabled) fnetCmt.startHosted();
+    if (hinetAquaCmtEnabled) hinetAquaCmt.startHosted();
   }
 
   /// 停止主 isolate 的 CMT 轮询并清除首次加载状态。
@@ -517,12 +526,22 @@ class EqlistManager {
       }).toList(growable: false);
       if (reports.isNotEmpty) {
         final summaries = [for (final index in summaryIndices) rows[index]];
-        final bindings =
-            onJmaObservedMapBindings?.call(summaries, reports) ??
-            [
-              for (final summary in summaries)
-                _portableJmaObservedMapIndex(summary, reports),
-            ];
+        final nativeBindings = onJmaObservedMapBindings?.call(summaries, reports);
+        final bindings = nativeBindings ??
+            (WebCatalogueProjection.enabled
+                ? WebCatalogueProjection.attempt('observed JMA map', () {
+                    final result = WebCatalogueProjection.observed(summaries, reports);
+                    if (result.length != summaries.length ||
+                        result.any((i) => i != null && (i < 0 || i >= reports.length))) {
+                      throw const FormatException('Invalid Rust JMA map binding');
+                    }
+                    return result;
+                  })
+                : [
+                    for (final summary in summaries)
+                      _portableJmaObservedMapIndex(summary, reports),
+                  ]);
+        if (bindings == null) return;
         for (var index = 0; index < summaryIndices.length; index++) {
           final reportIndex = bindings[index];
           if (reportIndex == null) continue;
@@ -664,6 +683,42 @@ class EqlistManager {
       final result = nativePolicy(bucket, list, e, replayOnly);
       list..clear()..addAll(result.rows);
       for (var i = 0; i < result.notifications; i++) {
+        onAnyUpdated?.call();
+      }
+      return;
+    }
+
+    if (WebCatalogueProjection.enabled) {
+      if (!WebCatalogueProjection.ready()) return;
+      final aliases =
+          bucket == 'cencEqlist' || internationalCatalogSource(bucket) != null
+              ? _catalogIdAliases.putIfAbsent(bucket, () => {})
+              : null;
+      final agency = unifiedCatalogSources[bucket] ??
+          switch (bucket) {
+            'usgsEqlist' => QuakeSourceType.usgs,
+            'cwaEqlist' => QuakeSourceType.cwa,
+            'emscEqlist' => QuakeSourceType.emsc,
+            'kmaEqlist' => QuakeSourceType.kma_eq,
+            _ => null,
+          };
+      final plan = WebCatalogueProjection.attempt('bucket upsert', () =>
+          WebCatalogueProjection.upsert(
+            bucket, list, e, replayOnly, aliases,
+            unifiedCatalogSources.containsKey(bucket), agency,
+          ));
+      if (plan == null) return;
+      // Replay both legacy notifications. The first observer sees the pruned
+      // old bucket; it never sees the incoming replacement early.
+      if (plan.pruned case final pruned?) {
+        list..clear()..addAll(pruned);
+        onAnyUpdated?.call();
+      }
+      if (aliases != null) {
+        aliases..clear()..addAll(plan.aliases);
+      }
+      if (plan.updated case final updated?) {
+        list..clear()..addAll(updated);
         onAnyUpdated?.call();
       }
       return;
@@ -810,6 +865,7 @@ class EqlistManager {
   }
 
   bool _sameJmaHistoryEvent(QuakeMessage a, QuakeMessage b) {
+
     if (!_isJmaHistorySource(a.source) || !_isJmaHistorySource(b.source)) {
       return false;
     }

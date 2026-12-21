@@ -1,10 +1,19 @@
+import 'weather_native_abi_guard.dart';
+import '../web_rust_weather_gate_stub.dart'
+    if (dart.library.js_interop) '../web_rust_weather_gate_web.dart';
+import 'native_jma_volcano_map_http_stub.dart'
+    if (dart.library.io) 'native_jma_volcano_map_http_io.dart'
+    as nativeHttp;
 import 'hosted_aux_parse.dart';
+
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../../models/jma_volcano_site.dart';
+import 'web_volcano_map_owner_stub.dart'
+    if (dart.library.js_interop) 'web_volcano_map_owner_web.dart';
 
 class JmaVolcanoMapService extends ChangeNotifier {
   static final JmaVolcanoMapService _instance =
@@ -33,6 +42,20 @@ class JmaVolcanoMapService extends ChangeNotifier {
   };
 
   Timer? _timer;
+  WebVolcanoMapOwner? _web;
+  bool get _useWebOwner =>
+      kIsWeb &&
+      _jsonFetcher == null &&
+      const bool.fromEnvironment(
+        'RQ_WEB_JMA_VOLCANO_MAP_CANDIDATE',
+        defaultValue: true,
+      );
+  WebVolcanoMapOwner _webOwner() => _web ??= WebVolcanoMapOwner(
+    get: (uri, headers, timeout) =>
+        http.get(uri, headers: headers).timeout(timeout),
+    retained: () => sites,
+    publish: acceptSitesSnapshot,
+  );
   Timer? _retryTimer;
   Future<void>? _fetchInFlight;
   final JsonFetcher? _jsonFetcher;
@@ -68,11 +91,18 @@ class JmaVolcanoMapService extends ChangeNotifier {
 
   @override
   void dispose() {
+    _web?.dispose();
+    _web = null;
     stop();
     super.dispose();
   }
 
   void start({Duration interval = const Duration(minutes: 10)}) {
+    if (_useWebOwner) {
+      if (!webRustWeatherAvailable('__rqVolcanoWebOwnerWasm')) return;
+      _webOwner().start(interval);
+      return;
+    }
     if (_started) return;
     _started = true;
     _listFetchFailureCount = 0;
@@ -82,6 +112,10 @@ class JmaVolcanoMapService extends ChangeNotifier {
   }
 
   void stop() {
+    if (_useWebOwner) {
+      _web?.stop();
+      return;
+    }
     _timer?.cancel();
     _timer = null;
     _retryTimer?.cancel();
@@ -90,6 +124,15 @@ class JmaVolcanoMapService extends ChangeNotifier {
   }
 
   Future<void> fetchNow() async {
+    if (_useWebOwner) {
+      if (!webRustWeatherAvailable('__rqVolcanoWebOwnerWasm')) return;
+      return _webOwner().fetch();
+    }
+    if (nativeHttp.selected &&
+        _jsonFetcher == null &&
+        !weatherNativeAbiReady('JMA VolcanoMap HTTP', nativeHttp.requireAbi)) {
+      return;
+    }
     final inFlight = _fetchInFlight;
     if (inFlight != null) return inFlight;
     final request = _fetchNow();
@@ -114,7 +157,7 @@ class JmaVolcanoMapService extends ChangeNotifier {
   Future<void> _fetchNow() async {
     dynamic listRaw;
     try {
-      listRaw = await _getJson(_volcanoListUrl);
+      listRaw = await _getJson(_volcanoListUrl, 0);
     } catch (e) {
       debugPrint('JMA Volcano map list fetch error: $e');
       _scheduleListRetry();
@@ -133,9 +176,9 @@ class JmaVolcanoMapService extends ChangeNotifier {
 
     try {
       final stateResponses = await Future.wait([
-        _getOptionalJson(_warningUrl, 'warning'),
-        _getOptionalJson(_eruptionUrl, 'eruption'),
-        _getOptionalJson(_infoUrl, 'info'),
+        _getOptionalJson(_warningUrl, 'warning', 1),
+        _getOptionalJson(_eruptionUrl, 'eruption', 2),
+        _getOptionalJson(_infoUrl, 'info', 3),
       ]);
       final warningRaw = stateResponses[0] ?? _lastWarningRaw;
       final eruptionRaw = stateResponses[1] ?? _lastEruptionRaw;
@@ -256,9 +299,9 @@ class JmaVolcanoMapService extends ChangeNotifier {
     return sites;
   }
 
-  Future<dynamic> _getOptionalJson(String url, String name) async {
+  Future<dynamic> _getOptionalJson(String url, String name, int index) async {
     try {
-      return await _getJson(url);
+      return await _getJson(url, index);
     } catch (e) {
       debugPrint('JMA Volcano map $name fetch error: $e');
       return null;
@@ -282,13 +325,22 @@ class JmaVolcanoMapService extends ChangeNotifier {
     });
   }
 
-  Future<dynamic> _getJson(String url) async {
+  Future<dynamic> _getJson(String url, int index) async {
     final jsonFetcher = _jsonFetcher;
     if (jsonFetcher != null) return jsonFetcher(url);
+    final plan = nativeHttp.selected ? nativeHttp.request(index) : null;
+    final requestUrl = plan == null ? url : plan[0] as String;
     final resp = await http
-        .get(Uri.parse(url), headers: _headers)
-        .timeout(const Duration(seconds: 20));
-    if (resp.statusCode != 200) {
+        .get(
+          Uri.parse(requestUrl),
+          headers: plan == null
+              ? _headers
+              : Map<String, String>.from(plan[2] as Map),
+        )
+        .timeout(Duration(seconds: plan == null ? 20 : plan[1] as int));
+    if (nativeHttp.selected
+        ? !nativeHttp.statusOk(resp.statusCode)
+        : resp.statusCode != 200) {
       throw Exception('HTTP ${resp.statusCode} for $url');
     }
     return hostedAuxJson('volcano', resp.bodyBytes, lenient: true);

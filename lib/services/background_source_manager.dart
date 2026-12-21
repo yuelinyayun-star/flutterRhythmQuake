@@ -3,7 +3,7 @@ import 'dart:isolate' show TransferableTypedData, ReceivePort;
 
 import '../core/platform_info.dart';
 
-import 'package:flutter/foundation.dart' show debugPrint, kIsWeb, FlutterError, FlutterErrorDetails;
+import 'package:flutter/foundation.dart' show debugPrint, kIsWeb, FlutterError, FlutterErrorDetails, visibleForTesting;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/quake_message.dart';
@@ -22,6 +22,7 @@ import '../models/source_status.dart';
 import 'background_event_processor.dart';
 import 'background_api_connections.dart';
 import 'background_source_reload_plan.dart';
+import 'edition_source_start.dart';
 import '../core/mobile_weather_layers.dart';
 import 'weather_map_source_requests.dart';
 import 'epicenter_region_service.dart';
@@ -54,6 +55,7 @@ import 'debug/map_drag_trace.dart';
 import 'sources/nied_realtime_pipeline.dart';
 import 'sources/nied_source_station_frame.dart';
 import 'sources/hosted_nied_archive_queue.dart';
+import 'sources/native_nied_hosted_archive_route.dart';
 import 'sources/cwa_station_service.dart';
 import 'sources/kma_monitor.dart';
 import 'sources/hosted_station_source_worker.dart';
@@ -215,14 +217,31 @@ Future<void> drainHostedNiedHistory() async {
   await _hostedNiedArchiveQueue.drained;
 }
 NiedPipelineFrame? _hostedNiedSeed;
+NativeNiedHostedArchiveRoute? _hostedNiedNativeArchive;
+bool _hostedNiedNativeArchiveRequested = false;
+int _hostedNiedSeedToken = 0;
 Future<bool> Function(NiedPipelineFrame,{required bool strict})? _hostedNiedSeedWriter;
 
-Future<void> seedLatestHostedNiedHistory() async {
+Future<void> seedLatestHostedNiedHistory({
+  @visibleForTesting DateTime? nowForTest,
+}) async {
   final seed=_hostedNiedSeed, write=_hostedNiedSeedWriter;
-  final received=seed?.hostedReceipt;
-  if(seed==null || received==null || write==null || seed.source!=_backgroundNiedSource) return;
-  final age=DateTime.now().difference(received);
-  if(age.isNegative || age>const Duration(minutes:3)) return;
+  if (seed == null || write == null) return;
+  final now = nowForTest ?? DateTime.now();
+  if (_hostedNiedNativeArchiveRequested) {
+    final route = _hostedNiedNativeArchive;
+    if (route == null) return; // Activation error was reported; no Dart fallback.
+    final token = route.seed(now, currentSourceMatches: seed.source == _backgroundNiedSource);
+    if (token == 0) return;
+    if (token != _hostedNiedSeedToken) {
+      throw StateError('NIED Rust hosted archive selected an expired host token');
+    }
+  } else {
+    final received = seed.hostedReceipt;
+    if (received == null || seed.source != _backgroundNiedSource) return;
+    final age = now.difference(received);
+    if (age.isNegative || age > const Duration(minutes: 3)) return;
+  }
   await _hostedNiedArchiveQueue.enqueue(() async { await write(seed,strict:false); });
 }
 Future<void> _hostedNiedInputs = Future<void>.value();
@@ -234,17 +253,56 @@ void _stopHostedNied() {
   _hostedNiedSource = null;
   _hostedNiedSeed=null;
   _hostedNiedSeedWriter=null;
+  _hostedNiedNativeArchive?.dispose();
+  _hostedNiedNativeArchive = null;
+  _hostedNiedNativeArchiveRequested = false;
+  _hostedNiedSeedToken = 0;
   _hostedNiedOwner?.dispose();
   _hostedNiedOwner = null;
   _hostedNiedInputs = Future<void>.value();
   _hostedNiedOutputs = Future<void>.value();
 }
 
+/// Use the actual hosted archive handoff with a local recorded array and
+/// the same owner in test mode (no upstream sockets).
+@visibleForTesting
+Future<void> submitHostedNiedArchiveFrameForTest(
+  WhewsStationFrame frame, {
+  required String prefecturesJson,
+  bool forceLegacyArchive = false,
+  required bool Function() recording,
+  required void Function(Map<String, dynamic>) publish,
+  required Future<bool> Function(NiedPipelineFrame, {required bool strict}) archive,
+  required void Function(Object, StackTrace) onFailure,
+}) async {
+  _backgroundNiedSource = frame.source;
+  _submitHostedNied(
+    frame.source, 2, recording, publish, archive,
+    arrayFrame: frame,
+    nativeArchiveForTest: !forceLegacyArchive,
+    onArchiveFailureForTest: onFailure,
+    ownerForTest: (gen) => NiedRealtimePipeline(
+      externalIngress: true,
+      testMode: true,
+      testPrefecturesJson: prefecturesJson,
+      yahooBridgeGeneration: gen,
+    ),
+    onFailure: onFailure,
+  );
+  await drainHostedNiedHistory();
+}
+
+@visibleForTesting
+void stopHostedNiedArchiveForTest() {
+  _stopHostedNied();
+  _backgroundNiedSource = 'lmoni';
+}
+
 void _submitHostedNied(
   String source, int sensitivity, bool Function() recording,
   void Function(Map<String,dynamic>) publish,
   Future<bool> Function(NiedPipelineFrame,{required bool strict})? archive,
-  {Map<String,dynamic>? payload, TransferableTypedData? rows, NiedSourceStationFrame? columns, WhewsStationFrame? arrayFrame,required void Function(Object,StackTrace) onFailure}
+  {Map<String,dynamic>? payload, TransferableTypedData? rows, NiedSourceStationFrame? columns, WhewsStationFrame? arrayFrame,NiedRealtimePipeline Function(int)? ownerForTest,bool? nativeArchiveForTest,void Function(Object, StackTrace)? onArchiveFailureForTest,required void Function(Object,StackTrace) onFailure}
 ) {
   if (!NiedRealtimePipeline.supported || archive == null) {
     onFailure(StateError('NIED native owner or background recorder unavailable'),StackTrace.current);
@@ -254,8 +312,27 @@ void _submitHostedNied(
     _stopHostedNied();
     _hostedNiedSource = source;
     _hostedNiedSeedWriter=archive;
+    _hostedNiedNativeArchiveRequested = nativeArchiveForTest ?? _hostedNiedAndroid;
+    void archiveFault(Object error, StackTrace stack) {
+      if (onArchiveFailureForTest case final report?) {
+        report(error, stack);
+      } else {
+        FlutterError.reportError(FlutterErrorDetails(
+          exception: error, stack: stack, library: 'Android hosted NIED archive',
+        ));
+      }
+    }
+    if (_hostedNiedNativeArchiveRequested) {
+      try {
+        _hostedNiedNativeArchive = NativeNiedHostedArchiveRoute();
+      } catch (error, stack) {
+        // Reporting/data delivery is independent of the archive capability.
+        archiveFault(error, stack);
+      }
+    }
     final gen = _hostedNiedGeneration;
-    final owner = _hostedNiedOwner = NiedRealtimePipeline(externalIngress:true,yahooBridgeGeneration:gen);
+    final owner = _hostedNiedOwner = ownerForTest?.call(gen) ??
+        NiedRealtimePipeline(externalIngress:true,yahooBridgeGeneration:gen);
     owner.onError = (error) => onFailure(error,StackTrace.current);
     owner.onFrame = (frame) {
       _hostedNiedOutputs = _hostedNiedOutputs.then((_) async {
@@ -288,7 +365,40 @@ void _submitHostedNied(
         MapDragTrace.mark('RQ/stations.background.niedPreparedPublish');
         if(frame.signals.isNotEmpty) publish({'kind':'niedAuthorityControl','source':source,
           'generation':gen,'sequence':seq,'signals':frame.signals});
-        if(frame.hostedReceipt != null && frame.dataTime != null) {
+        if (_hostedNiedNativeArchiveRequested) {
+          final route = _hostedNiedNativeArchive;
+          if (route == null) return;
+          final int action;
+          try {
+            action = route.observe(
+              token: seq,
+              receipt: frame.hostedReceipt,
+              hasDataTime: frame.dataTime != null,
+              empty: frame.stationCount == 0,
+              transition: frame.hostedTransitionAt != null,
+              recording: recording(),
+            );
+          } catch (error, stack) {
+            route.dispose();
+            _hostedNiedNativeArchive = null;
+            _hostedNiedSeed = null;
+            _hostedNiedSeedToken = 0;
+            archiveFault(error, stack);
+            return;
+          }
+          if ((action & 1) != 0) {
+            _hostedNiedSeed = frame;
+            _hostedNiedSeedToken = seq;
+          } else if ((action & 2) != 0) {
+            _hostedNiedSeed = null;
+            _hostedNiedSeedToken = 0;
+          }
+          if ((action & 4) != 0) {
+            unawaited(_hostedNiedArchiveQueue.enqueue(() async {
+              await archive(frame, strict: false);
+            }).catchError(onFailure));
+          }
+        } else if(frame.hostedReceipt != null && frame.dataTime != null) {
           _hostedNiedSeed=frame;
           if(recording()) unawaited(_hostedNiedArchiveQueue.enqueue(() async {await archive(frame,strict:false);}).catchError(onFailure));
         } else if(frame.stationCount==0) {
@@ -361,25 +471,43 @@ Map<String, Object> _settingsSnapshot(SharedPreferences prefs) => {
       key: prefs.get(key)!,
 };
 
+/// Test-only callbacks for the same background-service reload entry. Tests
+/// still go through SharedPreferences.reload, but never start real sources.
+@visibleForTesting
+typedef BackgroundReloadTestHost = ({
+  Map<String, Object>? previous,
+  Future<void> Function(Set<BackgroundStationConnection>) apply,
+  void Function(Map<String, Object>) saveSnapshot,
+});
+
 /// Returns false when a non-station setting needs the established full reload.
-Future<bool> reloadBackgroundStationSettings() async {
-  final previous = _backgroundSettings;
+Future<bool> reloadBackgroundStationSettings({
+  @visibleForTesting BackgroundReloadTestHost? testHost,
+}) async {
+  final previous = testHost == null ? _backgroundSettings : testHost.previous;
   if (previous == null) return false;
   final prefs = await SharedPreferences.getInstance();
   await prefs.reload();
   final next = _settingsSnapshot(prefs);
   final plan = BackgroundSourceReloadPlan(previous, next);
   if (plan.requiresFullReload) return false;
-  await _applyBackgroundStationConnections(prefs, {
+  final stations = {
     for (final station in BackgroundStationConnection.values)
       if (plan.stations.contains(station.name)) station,
-  }, resetNiedWorker: true);
-  _backgroundSettings = next;
+  };
+  if (testHost != null) {
+    await testHost.apply(stations);
+    testHost.saveSnapshot(next);
+  } else {
+    await _applyBackgroundStationConnections(prefs, stations, resetNiedWorker: true);
+    _backgroundSettings = next;
+  }
   return true;
 }
 
 /// Apply Android visibility preferences without resetting the event processor.
 Future<void> syncBackgroundStationConnections({required bool uiVisible}) async {
+  if (_backgroundSettings != null) ensureBackgroundStationVisibilityBackend();
   _backgroundUiVisible = uiVisible;
   if (!uiVisible) _backgroundNiedMonitor?.setPhysicalLayersEnabled(false);
   _backgroundUiLayersResumeTimer?.cancel();
@@ -391,19 +519,14 @@ Future<void> syncBackgroundStationConnections({required bool uiVisible}) async {
   if (apiConnections != null) {
     await _configureBackgroundApis(prefs, apiConnections, uiVisible: uiVisible);
   }
-  final next = BackgroundStationConnection.paused(
+  await applyBackgroundStationVisibility(
+    previous: _pausedBackgroundStations,
     uiVisible: uiVisible,
     read: prefs.getBool,
-  );
-  final changed = {
-    ..._pausedBackgroundStations.difference(next),
-    ...next.difference(_pausedBackgroundStations),
-  };
-  _pausedBackgroundStations = next;
-  await _applyBackgroundStationConnections(
-    prefs,
-    changed,
-    skipStopBeforeStart: uiVisible,
+    save: (paused) => _pausedBackgroundStations = paused,
+    apply: (changed) => _applyBackgroundStationConnections(
+      prefs, changed, skipStopBeforeStart: uiVisible,
+    ),
   );
   if (!uiVisible) {
     _syncUiOnlyBackgroundLayers(prefs, uiVisible: false);
@@ -800,13 +923,13 @@ void _syncUiOnlyBackgroundLayers(
     }
   }
 
-  configureCmt('cenc', _backgroundCencCmt?.start, _backgroundCencCmt?.stop);
+  configureCmt('cenc', _backgroundCencCmt?.startHosted, _backgroundCencCmt?.stop);
   configureCmt('usgs', _backgroundUsgsCmt?.start, _backgroundUsgsCmt?.stop);
   configureCmt('jma', _backgroundJmaCmt?.start, _backgroundJmaCmt?.stop);
-  configureCmt('fnet', _backgroundFnetCmt?.start, _backgroundFnetCmt?.stop);
+  configureCmt('fnet', _backgroundFnetCmt?.startHosted, _backgroundFnetCmt?.stop);
   configureCmt(
     'hinet_aqua',
-    _backgroundHinetAquaCmt?.start,
+    _backgroundHinetAquaCmt?.startHosted,
     _backgroundHinetAquaCmt?.stop,
   );
 }
@@ -919,6 +1042,7 @@ Future<void> startBackgroundSources({
   void Function(String title, String content)? onForegroundNotificationChanged,
 }) async {
   if (kIsWeb || !Platform.isAndroid) return;
+  ensureBackgroundStationVisibilityBackend();
   HostedAuxParse.enabled = true;
   bool recording() => isStationHistoryRecording?.call() ?? false;
 
@@ -1857,10 +1981,11 @@ Future<void> startBackgroundSources({
     );
   }
   _backgroundUiVisible = isStationUiVisible();
-  _pausedBackgroundStations = BackgroundStationConnection.paused(
+  _pausedBackgroundStations = backgroundStationVisibilityPlan(
+    previous: const {},
     uiVisible: _backgroundUiVisible,
     read: prefs.getBool,
-  );
+  ).paused;
   await _applyBackgroundStationConnections(
     prefs,
     BackgroundStationConnection.values.toSet(),
@@ -1902,18 +2027,29 @@ Future<void> startBackgroundSources({
     }),
   );
 
-  if (AppEdition.hasGlobalQuake && manager.isSourceEnabled(globalQuake.name)) {
-    globalQuake.connect();
-  }
-  if (AppEdition.hasIcl && manager.isSourceEnabled(jianIcl.name)) {
-    jianIcl.connect();
-  }
-  if (AppEdition.hasIcl && manager.isSourceEnabled(chinaEewIcl.name)) {
-    chinaEewIcl.connect();
-  }
+  dispatchEditionSources(
+    hasGlobalQuake: AppEdition.hasGlobalQuake,
+    hasIcl: AppEdition.hasIcl,
+    isEnabled: (source) => manager.isSourceEnabled(switch (source) {
+      EditionSourceStart.globalQuake => globalQuake.name,
+      EditionSourceStart.jianIcl => jianIcl.name,
+      EditionSourceStart.chinaEewIcl => chinaEewIcl.name,
+    }),
+    connect: (source) {
+      switch (source) {
+        case EditionSourceStart.globalQuake:
+          globalQuake.connect();
+        case EditionSourceStart.jianIcl:
+          jianIcl.connect();
+        case EditionSourceStart.chinaEewIcl:
+          chinaEewIcl.connect();
+      }
+    },
+  );
 
   _backgroundSettings = initialSettings;
 }
+
 
 /// 停止前台服务 isolate 中的所有连接，供服务退出和设置重载使用。
 Future<void> stopBackgroundSources() async {

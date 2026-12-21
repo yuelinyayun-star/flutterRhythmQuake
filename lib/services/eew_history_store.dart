@@ -26,6 +26,45 @@ List<EewEventGroup> _decodeLegacyHistory(String text) =>
         .map((value) => EewEventGroup.fromMap(value as Map))
         .toList();
 
+Never _replayLegacyCastError<T>(Object? value) {
+  // Rust has already rejected the type. Construct the same Dart cast error
+  // the old typed loader exposed, without retrying a valid historical body.
+  final _ = value as T;
+  throw const FormatException('Unexpected legacy history value');
+}
+
+List<EewEventGroup> _bindLegacyPreferencePlan(Map<String, dynamic> plan) {
+  switch (plan['state']) {
+    case 'readAlias':
+    case 'empty':
+      return const [];
+    case 'notText':
+      _replayLegacyCastError<String>(plan['value']);
+    case 'notList':
+      _replayLegacyCastError<List>(plan['value']);
+    case 'badJson':
+      // Preserve the original line/column diagnostic only for rejected JSON.
+      jsonDecode(plan['value'] as String);
+      throw const FormatException('Invalid legacy history JSON');
+    case 'groups':
+      return [
+        for (final item in plan['items'] as List)
+          switch (item['state']) {
+            'notGroupMap' => _replayLegacyCastError<Map>(item['value']),
+            'noReports' => throw const FormatException(
+              'EEW history group has no reports',
+            ),
+            'group' => EewEventGroup.fromMap(item['value'] as Map),
+            _ => throw const FormatException(
+              'Invalid legacy history projection',
+            ),
+          },
+      ];
+    default:
+      throw const FormatException('Invalid legacy history projection');
+  }
+}
+
 List<StationHistoryFrame> _decodeLegacyStationFile(String text) {
   final value = StationArchiveStorage.decode(text);
   return value['format'] == StationJsonArchive.format
@@ -138,6 +177,9 @@ class EewHistoryStore {
   final Map<String, Digest> _recordDigests = {};
   final Map<String, Map<String, StoredReportPayload>> _fileReports = {};
   final Set<String> _folderRecords = {};
+  // _diskRefs may grow as new frames are accepted. Keep the exact last
+  // committed index separately for strictly read-only replay attachment.
+  final _durableStationIndices = <String, StoredStationHistory>{};
   final Set<String> _migratedArchives = {};
   List<String>? _persistedIndex;
   final Set<String> _unresolvedIndexedRecords = {};
@@ -389,21 +431,22 @@ class EewHistoryStore {
         'stationLegacyFrameKeys': refs.standaloneFrameKeys,
         if (refs.files) 'stationFileLayout': 'frames-v1',
       },
-      'payloads': [
-        for (var i = 0; i < deferred.reports.length; i++)
-          if (deferred.storedReports?.payloads[deferred.reports[i]]
-              case final ref?)
-            {
-              'index': i,
-              'signature': ref.signature,
-              if (ref.fileId != null) 'fileId': ref.fileId,
-              'notEmpty': ref.isNotEmpty,
-              if (ref.sasmexFields != null) 'sasmexFields': ref.sasmexFields,
-              'reportInstant': ref.reportInstant?.toIso8601String(),
-            },
-      ],
+      'payloads': _snapshotPayloads(deferred),
     };
   }
+
+  List<Map<String, Object?>> _snapshotPayloads(EewEventGroup deferred) => [
+    for (var i = 0; i < deferred.reports.length; i++)
+      if (deferred.storedReports?.payloads[deferred.reports[i]] case final ref?)
+        {
+          'index': i,
+          'signature': ref.signature,
+          if (ref.fileId != null) 'fileId': ref.fileId,
+          'notEmpty': ref.isNotEmpty,
+          if (ref.sasmexFields != null) 'sasmexFields': ref.sasmexFields,
+          'reportInstant': ref.reportInstant?.toIso8601String(),
+        },
+  ];
 
   EewEventGroup _fromSnapshot(String key, Map<String, dynamic> snapshot) {
     if (snapshot['format'] != _snapshotFormat ||
@@ -463,6 +506,7 @@ class EewHistoryStore {
     };
     if (snapshot['folderVersion'] == 1) {
       _folderRecords.add(key);
+      if (refs.files) _durableStationIndices[key] = refs;
     }
     return group.copyWith(
       storedStations: refs,
@@ -559,19 +603,35 @@ class EewHistoryStore {
     _unresolvedIndexedRecords.clear();
     if (index == null) {
       if (!migrateLegacy) return const [];
-      final text =
-          await storage.read(preferenceKey) ??
-          (legacyFallbackKey == null
-              ? null
-              : await storage.read(legacyFallbackKey));
-      if (text == null || (text as String).isEmpty) {
-        return [];
+      final List<EewEventGroup> groups;
+      if (storage is HistoryLegacyPreferenceMigration &&
+          (storage as HistoryLegacyPreferenceMigration)
+              .usesNativeLegacyPreferences) {
+        final plan = await (storage as HistoryLegacyPreferenceMigration)
+            .legacyPreferencePlan(preferenceKey, legacyFallbackKey);
+        if (plan['state'] == 'readAlias' || plan['state'] == 'empty') {
+          return const [];
+        }
+        groups = await compute(
+          _bindLegacyPreferencePlan,
+          plan,
+          debugLabel: 'legacy-history-typed-models',
+        );
+      } else {
+        final text =
+            await storage.read(preferenceKey) ??
+            (legacyFallbackKey == null
+                ? null
+                : await storage.read(legacyFallbackKey));
+        if (text == null || (text as String).isEmpty) {
+          return [];
+        }
+        groups = await compute(
+          _decodeLegacyHistory,
+          text,
+          debugLabel: 'legacy-history-migration',
+        );
       }
-      final groups = await compute(
-        _decodeLegacyHistory,
-        text,
-        debugLabel: 'legacy-history-migration',
-      );
       await _saveSeparate(storage, groups);
       return groups
           .map((group) => releaseSavedFrames(group, deferReports: lazyReports))
@@ -694,6 +754,63 @@ class EewHistoryStore {
     return groups;
   }
 
+  static final _indexedStationFileKey = RegExp(
+    r'_station_(nied|snet|kma|cwa|seisjs|palert|lpgm)_(\d+)$',
+  );
+
+  // A replay experiment may only borrow an existing durable frames-v1
+  // index. Do not flush, migrate, write a manifest, or decode here.
+  bool canReadIndexedReplayStations(EewEventGroup group) {
+    final refs = group.storedStations;
+    final committed = _durableStationIndices[recordKey(group)];
+    return _storage is HistoryFileStorage &&
+        committed != null &&
+        group.stationFrames.isEmpty &&
+        refs != null &&
+        refs.files &&
+        refs.archiveKeys.isEmpty &&
+        refs.standaloneFrameKeys.isEmpty &&
+        listEquals(committed.frameKeys, refs.frameKeys) &&
+        refs.frameKeys.every((key) {
+          final stamp = _indexedStationFileKey.firstMatch(key)?[2];
+          final micros = stamp == null ? null : int.tryParse(stamp);
+          return micros != null && micros <= 8640000000000000000;
+        });
+  }
+
+  List<StationReplayEntry> indexedReplayStations(EewEventGroup group) {
+    if (!canReadIndexedReplayStations(group)) {
+      throw StateError('Missing saved station index');
+    }
+    final files = _storage as HistoryFileStorage;
+    return [
+      for (final key in group.storedStations!.frameKeys)
+        _indexedStationFrame(files, key),
+    ];
+  }
+
+  StationReplayEntry _indexedStationFrame(
+    HistoryFileStorage files,
+    String key,
+  ) {
+    final match = _indexedStationFileKey.firstMatch(key);
+    if (match == null) {
+      throw const FormatException('Invalid frame file reference');
+    }
+    final kind = match[1]!;
+    final receipt = DateTime.fromMicrosecondsSinceEpoch(
+      int.parse(match[2]!),
+      isUtc: true,
+    );
+    return StationReplayEntry.file(
+      receipt,
+      kind,
+      key,
+      filePath: files.framePath(key),
+      load: _frameFileReader(files, key, kind, receipt),
+    );
+  }
+
   Future<EewEventGroup> loadStationFrames(EewEventGroup group) async {
     await flushFiles();
     final fileStorage = _storage;
@@ -712,32 +829,10 @@ class EewHistoryStore {
       if (refs == null || refs.frameKeys.isEmpty) {
         return group;
       }
-      final entries = <String, StationReplayEntry>{};
-      for (final key in refs.frameKeys) {
-        final match = RegExp(
-          r'_station_(nied|snet|kma|cwa|seisjs|palert|lpgm)_(\d+)$',
-        ).firstMatch(key);
-        if (match == null) {
-          throw const FormatException('Invalid frame file reference');
-        }
-        final kind = match[1]!;
-        final receipt = DateTime.fromMicrosecondsSinceEpoch(
-          int.parse(match[2]!),
-          isUtc: true,
-        );
-        entries[key] = StationReplayEntry.file(
-          receipt,
-          kind,
-          key,
-          filePath: (fileStorage as HistoryFileStorage).framePath(key),
-          load: _frameFileReader(
-            fileStorage as HistoryFileStorage,
-            key,
-            kind,
-            receipt,
-          ),
-        );
-      }
+      final entries = <String, StationReplayEntry>{
+        for (final key in refs.frameKeys)
+          key: _indexedStationFrame(fileStorage as HistoryFileStorage, key),
+      };
       for (final frame in group.stationFrames) {
         entries[_frameKey(frame)] = StationReplayEntry(
           frame.receivedAt,
@@ -1039,11 +1134,14 @@ class EewHistoryStore {
     String fileId,
     String signature,
   ) async {
-    final report = await (_storage as HistoryFileStorage).readReport(
-      key,
-      fileId,
-    );
-    if (_reportSignature(report) != signature) {
+    final storage = _storage as HistoryFileStorage;
+    if (storage is HistoryNativeReportProjection &&
+        (storage as HistoryNativeReportProjection).usesNativeReportProjection) {
+      return (storage as HistoryNativeReportProjection)
+          .readVerifiedHistoryReport(key, fileId, signature);
+    }
+    final report = await storage.readReport(key, fileId);
+    if (!matchesHistoryReportSignature(report, signature)) {
       throw const FormatException('Saved report summary mismatch');
     }
     return report;
@@ -1056,10 +1154,25 @@ class EewHistoryStore {
   ) =>
       () => _readFileReport(key, fileId, signature);
 
+  Future<EewEventGroup> prepareNativeLegacyReplayIndex(EewEventGroup group) async {
+    await flushFiles();
+    final files = _storage;
+    if (files is! HistoryFileStorage || files is! HistoryLegacyStationMigration) {
+      throw StateError('Rust legacy station storage is unavailable');
+    }
+    await _writeFolderGroup(files as HistoryFileStorage, group, nativeStationOnly: true);
+    final indexed = releaseSavedFrames(group, deferReports: true);
+    if (!canReadIndexedReplayStations(indexed)) {
+      throw StateError('Missing saved station index');
+    }
+    return indexed;
+  }
+
   Future<void> _writeFolderGroup(
     HistoryFileStorage files,
-    EewEventGroup group,
-  ) async {
+    EewEventGroup group, {
+    bool nativeStationOnly = false,
+  }) async {
     final input = group;
     if (group.storedReports?.payloads.values.any((ref) => ref.fileId == null) ==
         true) {
@@ -1090,6 +1203,18 @@ class EewHistoryStore {
       for (final archive in archives) {
         if (_migratedArchives.contains(archive)) {
           continue;
+        }
+        if (files is HistoryLegacyStationMigration) {
+          final native = files as HistoryLegacyStationMigration;
+          if ((native.usesNativeLegacyStations ||
+                  native.usesNativeLegacyStationTables) &&
+              await native.migrateStandaloneStation(archive, preferenceKey)) {
+            _migratedArchives.add(archive);
+            continue;
+          }
+        }
+        if (nativeStationOnly) {
+          throw const FormatException('Unsupported legacy station file');
         }
         final text = await _storage!.read(archive);
         if (text is! String) {
@@ -1147,21 +1272,40 @@ class EewHistoryStore {
     _fileReports[key] = {...?_fileReports[key], ...reportFiles};
     _folderRecords.add(key);
     final deferred = _deferReports(group, key);
-    final value = jsonEncode({
-      ...deferred.toMap(includeStationFrames: false, summaryOnly: true),
-      'stationFrameKeys': refs.frameKeys,
-      'stationArchiveKeys': const [],
-      'stationFileLayout': 'frames-v1',
-    });
-    final digest = sha256.convert(utf8.encode(value));
-    if (!await files.writeWithSnapshot(
-      key,
-      value,
-      _snapshot(group, refs, digest),
-    )) {
-      throw StateError('Directory history manifest write failed');
+    final Digest digest;
+    if (files is HistoryNativeManifestStorage &&
+        (files as HistoryNativeManifestStorage).usesNativeManifest) {
+      final checksum = await (files as HistoryNativeManifestStorage)
+          .writeNativeManifest(key, {
+            'group': deferred.toMap(
+              includeStationFrames: false,
+              summaryOnly: true,
+            ),
+            'frameKeys': refs.frameKeys,
+            'payloads': _snapshotPayloads(deferred),
+          });
+      digest = Digest([
+        for (var i = 0; i < checksum.length; i += 2)
+          int.parse(checksum.substring(i, i + 2), radix: 16),
+      ]);
+    } else {
+      final value = jsonEncode({
+        ...deferred.toMap(includeStationFrames: false, summaryOnly: true),
+        'stationFrameKeys': refs.frameKeys,
+        'stationArchiveKeys': const [],
+        'stationFileLayout': 'frames-v1',
+      });
+      digest = sha256.convert(utf8.encode(value));
+      if (!await files.writeWithSnapshot(
+        key,
+        value,
+        _snapshot(group, refs, digest),
+      )) {
+        throw StateError('Directory history manifest write failed');
+      }
     }
     _recordDigests[key] = digest;
+    _durableStationIndices[key] = refs;
     // Frames can arrive while this manifest is committing. Its fixed-length
     // view remains immutable; newer accepted keys belong to the next manifest.
     final live = _liveIndices[key];
@@ -1201,36 +1345,94 @@ class EewHistoryStore {
       }
       keys.add(key);
     }
-    final index = await _preservingIndex(storage, keys);
-    if (!listEquals(index, _persistedIndex) &&
-        !await storage.write(indexKey, index)) {
+    final planner =
+        storage is HistoryNativeCommitStorage &&
+            (storage as HistoryNativeCommitStorage).usesNativeCommitPlan
+        ? storage as HistoryNativeCommitStorage
+        : null;
+    final indexPlan = planner == null
+        ? null
+        : await planner.planHistoryCommit({
+            'stage': 'index',
+            'keys': keys,
+            'persisted': _persistedIndex,
+            'unresolved': _unresolvedIndexedRecords.isNotEmpty,
+            if (_unresolvedIndexedRecords.isNotEmpty)
+              'latest': await storage.read(indexKey),
+          });
+    final index = indexPlan == null
+        ? await _preservingIndex(storage, keys)
+        : (indexPlan['index'] as List).cast<String>();
+    final writeIndex = indexPlan == null
+        ? !listEquals(index, _persistedIndex)
+        : indexPlan['write'] as bool;
+    if (writeIndex && !await storage.write(indexKey, index)) {
       throw StateError('Directory history index write failed');
     }
     _persistedIndex = index;
     if (_unresolvedIndexedRecords.isNotEmpty) return;
-    // A new event/frame can arrive during the older index commit. Its files
-    // must survive until the provider's coalesced next snapshot includes it.
-    final retained = {
-      ...keys,
-      for (final key in _diskRefs.keys)
-        if (_receiptRevisions[key] != receiptVersions[key]) key,
-    };
-    final retainedFrames = {
-      for (final key in retained) ..._diskRefs[key]!.frameKeys,
-    };
-    for (final key in previous.keys.where((key) => !retained.contains(key))) {
+    final List<String> removeRecords;
+    final List<String> removeFrames;
+    final Set<String> retainedFrames;
+    if (planner != null) {
+      Map<String, dynamic>? ordinaryPlan;
+      for (var attempt = 0; attempt < 3; attempt++) {
+        final live = Map<String, int>.of(_receiptRevisions);
+        final response = await planner.planHistoryCommit({
+          'stage': 'prune',
+          'keys': keys,
+          'receipt': receiptVersions,
+          'live': live,
+          'previous': [
+            for (final entry in previous.entries)
+              [entry.key, entry.value.frameKeys.toList()],
+          ],
+          'current': [
+            for (final entry in _diskRefs.entries)
+              [entry.key, entry.value.frameKeys.toList()],
+          ],
+        });
+        if (mapEquals(live, _receiptRevisions)) {
+          ordinaryPlan = response;
+          break;
+        }
+      }
+      // The isolate hop must not let a stale plan delete newly accepted data.
+      // Keep files for the next commit if concurrent receipts are continuous.
+      if (ordinaryPlan == null || _unresolvedIndexedRecords.isNotEmpty) return;
+      final plan = ordinaryPlan;
+      removeRecords = (plan['removeRecords'] as List).cast<String>();
+      removeFrames = (plan['removeFrames'] as List).cast<String>();
+      retainedFrames = (plan['keepFrames'] as List).cast<String>().toSet();
+    } else {
+      // A newer receipt must survive an older index commit.
+      final retained = {
+        ...keys,
+        for (final key in _diskRefs.keys)
+          if (_receiptRevisions[key] != receiptVersions[key]) key,
+      };
+      retainedFrames = {
+        for (final key in retained) ..._diskRefs[key]!.frameKeys,
+      };
+      removeRecords = previous.keys
+          .where((key) => !retained.contains(key))
+          .toList();
+      removeFrames = {for (final refs in previous.values) ...refs.frameKeys}
+          .difference(retainedFrames)
+          .toList();
+    }
+    for (final key in removeRecords) {
       await storage.remove(key);
       _diskRefs.remove(key);
       _recordDigests.remove(key);
       _fileReports.remove(key);
       _folderRecords.remove(key);
+      _durableStationIndices.remove(key);
       _liveIndices.remove(key);
       _receiptRevisions.remove(key);
       _liveReportSignatures.remove(key);
     }
-    for (final frame in {
-      for (final refs in previous.values) ...refs.frameKeys,
-    }.difference(retainedFrames)) {
+    for (final frame in removeFrames) {
       await files.removeFrame(frame);
     }
     _acceptedFrames.removeWhere((key) => !retainedFrames.contains(key));

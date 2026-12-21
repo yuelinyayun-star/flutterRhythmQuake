@@ -1,11 +1,18 @@
+import '../web_rust_weather_gate_stub.dart'
+    if (dart.library.js_interop) '../web_rust_weather_gate_web.dart';
 import 'source_http_client.dart';
+
 import 'dart:async';
+
 import 'api_json_decoder.dart';
+
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
+import 'native_weather_hourly_decoder.dart';
+import 'native_weather_hourly_owner.dart';
 import 'web_source_proxy.dart';
 
 // Domestic forecast wall-clock values use Beijing time, not the device zone.
@@ -330,24 +337,98 @@ ChinaWeatherOutlook parseChinaWeatherOutlook(Object source) {
 }
 
 class ChinaWeatherHourlyService {
-  ChinaWeatherHourlyService({http.Client? client, DateTime Function()? now})
-    : _client = client ?? createSourceHttpClient(),
-      _now = now ?? DateTime.now;
+  ChinaWeatherHourlyService({
+    http.Client? client,
+    DateTime Function()? now,
+    bool? nativeDecodingForTest,
+    bool? nativeOwnerForTest,
+    bool manualNativeClockForTest = false,
+  }) : _now = now ?? DateTime.now,
+       _nativeDecode =
+           (nativeDecodingForTest ??
+               const bool.fromEnvironment('RQ_NATIVE_WEATHER_HOURLY')) &&
+           NativeWeatherHourlyDecoder.supported {
+    final windowsDefault = NativeWeatherHourlyOwner.windowsDefault;
+    final androidDefault = NativeWeatherHourlyOwner.androidDefault;
+    final useNative =
+        nativeOwnerForTest ??
+        (windowsDefault ||
+            androidDefault ||
+            (kIsWeb &&
+                const bool.fromEnvironment(
+                  'RQ_WEB_WEATHER_HOURLY_OWNER_CANDIDATE',
+                  defaultValue: true,
+                )) ||
+            (!kIsWeb &&
+                const bool.fromEnvironment('RQ_NATIVE_WEATHER_HOURLY_OWNER') &&
+                NativeWeatherHourlyOwner.supported));
+    if (useNative &&
+        kIsWeb &&
+        (!webRustWeatherAvailable('__rqWeatherHourlyOwnerWasm') ||
+            !NativeWeatherHourlyOwner.supported)) {
+      _client = client ?? createSourceHttpClient();
+      _webUnavailable = true;
+      state.value = const ChinaWeatherHourlyState(failed: true);
+      return;
+    }
+    if (useNative && !NativeWeatherHourlyOwner.supported) {
+      throw UnsupportedError('Rust hourly weather owner unavailable');
+    }
+    // Keep Windows on the established Dart OS transport. The Rust business
+    // owner decides request order/timeout, not the transport implementation.
+    // In particular, do not change redirect or compressed-body verification
+    // by opting in to the native WinHTTP API as a side effect of ownership.
+    _client =
+        client ??
+        (windowsDefault && useNative
+            ? http.Client()
+            : createSourceHttpClient());
+    if (useNative) {
+      try {
+        _owner = NativeWeatherHourlyOwner(
+          get: (uri) =>
+              _client.get(sourceUri(uri), headers: sourceHeaders(_headers)),
+          onSnapshot: _publishNative,
+          manualClock: manualNativeClockForTest,
+          testWall: now,
+        );
+      } catch (error) {
+        if (kIsWeb) {
+          _webUnavailable = true;
+          state.value = const ChinaWeatherHourlyState(failed: true);
+          FlutterError.reportError(
+            FlutterErrorDetails(
+              exception: error,
+              library: 'Rust Web hourly weather',
+            ),
+          );
+          return;
+        }
+        if (client == null) _client.close();
+        throw StateError('Could not start Rust hourly weather owner: $error');
+      }
+    }
+  }
 
   static const refreshInterval = Duration(minutes: 10);
   static const _headers = {'Referer': 'https://m.weather.com.cn/'};
-  final http.Client _client;
+  late final http.Client _client;
   final DateTime Function() _now;
+  final bool _nativeDecode;
+  NativeWeatherHourlyOwner? _owner;
   final state = ValueNotifier(const ChinaWeatherHourlyState());
   Timer? _timer;
   (double, double)? _location;
   DateTime? _loadedAt;
   int _generation = 0;
   bool _disposed = false;
+  bool _webUnavailable = false;
   int? _activeRequest;
 
   Future<void> startForLocation(double lat, double lng) async {
+    if (_webUnavailable) return;
     if (_disposed) return;
+    if (_owner case final owner?) return owner.start(lat, lng);
     if (!lat.isFinite || !lng.isFinite || lat.abs() > 90 || lng.abs() > 180) {
       pause(clear: true);
       return;
@@ -374,7 +455,139 @@ class ChinaWeatherHourlyService {
     return response.bodyBytes;
   }
 
+  (String, String) _station(Uint8List bytes) {
+    if (_nativeDecode) {
+      final row = NativeWeatherHourlyDecoder.parse(1, bytes) as Map;
+      return (row['areaId'] as String, row['areaName'] as String);
+    }
+    final payload = decodeApiJsonEnvelopeBytes(
+      bytes,
+      JsonWireEnvelope.jsonpTight,
+      'getData',
+    );
+    if (payload['status'] != 'success') {
+      throw const FormatException('Station lookup failed');
+    }
+    final station = payload['data']['station'];
+    final areaId = station['areaid']?.toString() ?? '';
+    final areaName = station['namecn']?.toString() ?? '';
+    if (!RegExp(r'^101\d{6}$').hasMatch(areaId) || areaName.isEmpty) {
+      throw const FormatException('Unsupported forecast area');
+    }
+    return (areaId, areaName);
+  }
+
+  static DateTime _utc(Object? value) =>
+      DateTime.fromMillisecondsSinceEpoch(value as int, isUtc: true);
+  static Map<String, dynamic> _raw(Object? value) =>
+      Map<String, dynamic>.from(value as Map);
+
+  static List<ChinaWeatherHour> _hoursModel(Object? value) =>
+      List.unmodifiable([
+        for (final row in (value as List).cast<Map>())
+          ChinaWeatherHour(_utc(row['timeMs']), _raw(row['raw'])),
+      ]);
+
+  static ChinaWeatherOutlook _outlookModel(Object? source) {
+    final value = source as Map;
+    return ChinaWeatherOutlook(
+      days: List.unmodifiable([
+        for (final day in (value['days'] as List).cast<Map>())
+          ChinaWeatherDay(_utc(day['dateMs']), _raw(day['raw'])),
+      ]),
+      indices: List.unmodifiable([
+        for (final index in value['indices'] as List)
+          ChinaWeatherIndex(_raw(index)),
+      ]),
+      indexDate: value['indexDateMs'] == null
+          ? null
+          : _utc(value['indexDateMs']),
+    );
+  }
+
+  static ChinaWeatherCurrent _currentModel(Object? value) =>
+      ChinaWeatherCurrent(_raw(value));
+
+  static ChinaWeatherMinuteRain _rainModel(Object? source) {
+    final value = source as Map;
+    return ChinaWeatherMinuteRain(
+      headline: value['headline'] as String,
+      phenomenon: value['phenomenon'] as String,
+      updatedAt: value['updatedAt'] as String,
+      points: List.unmodifiable([
+        for (final point in (value['points'] as List).cast<List>())
+          (minute: point[0] as int, intensity: (point[1] as num).toDouble()),
+      ]),
+    );
+  }
+
+  List<ChinaWeatherHour> _hours(Uint8List bytes) => _nativeDecode
+      ? _hoursModel(NativeWeatherHourlyDecoder.parse(2, bytes))
+      : parseChinaWeatherHours(bytes);
+
+  ChinaWeatherOutlook _outlook(Uint8List bytes) => _nativeDecode
+      ? _outlookModel(NativeWeatherHourlyDecoder.parse(3, bytes))
+      : parseChinaWeatherOutlook(bytes);
+
+  ChinaWeatherCurrent _observation(Uint8List bytes, String areaId) =>
+      _nativeDecode
+      ? _currentModel(NativeWeatherHourlyDecoder.parse(4, bytes, areaId))
+      : parseChinaWeatherCurrent(bytes, areaId);
+
+  ChinaWeatherMinuteRain? _rain(Uint8List bytes) {
+    if (!_nativeDecode) return parseChinaWeatherMinuteRain(bytes);
+    final value = NativeWeatherHourlyDecoder.parse(5, bytes);
+    return value == null ? null : _rainModel(value);
+  }
+
+  final _presentationModels = <String, (int, Object)>{};
+  T? _model<T extends Object>(
+    Map<String, dynamic> wire,
+    String key,
+    T Function(Object?) make,
+  ) {
+    final field = wire[key] as List?;
+    if (field == null) {
+      _presentationModels.remove(key);
+      return null;
+    }
+    final id = field[0] as int;
+    final previous = _presentationModels[key];
+    if (previous != null && previous.$1 == id) return previous.$2 as T;
+    final model = make(field[1]);
+    _presentationModels[key] = (id, model);
+    return model;
+  }
+
+  void _publishNative(Map<String, dynamic> wire) {
+    if (wire['type'] == 'reset') {
+      _presentationModels.clear();
+      state.value = const ChinaWeatherHourlyState();
+      return;
+    }
+    state.value = ChinaWeatherHourlyState(
+      areaId: wire['areaId'] as String,
+      areaName: wire['areaName'] as String,
+      hours: _model(wire, 'hours', _hoursModel) ?? const [],
+      loading: wire['loading'] as bool,
+      failed: wire['failed'] as bool,
+      current: _model(wire, 'current', _currentModel),
+      currentLoading: wire['currentLoading'] as bool,
+      outlook: _model(wire, 'outlook', _outlookModel),
+      minuteRain: _model(wire, 'rain', _rainModel),
+    );
+  }
+
+  @visibleForTesting
+  bool get usesNativeOwnerForTest => _owner != null;
+
+  @visibleForTesting
+  void advanceNativeOwnerForTest(int elapsedMs) =>
+      _owner!.advanceForTest(elapsedMs);
+
   Future<void> refresh() async {
+    if (_webUnavailable) return;
+    if (_owner case final owner?) return owner.refresh();
     final location = _location;
     final generation = _generation;
     if (_disposed ||
@@ -411,29 +624,16 @@ class ChinaWeatherHourlyService {
           }),
         );
         if (!current()) return;
-        final payload = decodeApiJsonEnvelopeBytes(
-          text,
-          JsonWireEnvelope.jsonpTight,
-          'getData',
-        );
-        if (payload['status'] != 'success') {
-          throw const FormatException('Station lookup failed');
-        }
-        final station = payload['data']['station'];
-        areaId = station['areaid']?.toString() ?? '';
-        areaName = station['namecn']?.toString() ?? '';
-        if (!RegExp(r'^101\d{6}$').hasMatch(areaId) || areaName.isEmpty) {
-          throw const FormatException('Unsupported forecast area');
-        }
+        (areaId, areaName) = _station(text);
       }
       final text = await _get(
         Uri.https('d1.weather.com.cn', '/wap_40d/$areaId.html'),
       );
       if (!current()) return;
-      final hours = parseChinaWeatherHours(text);
+      final hours = _hours(text);
       ChinaWeatherOutlook? outlook;
       try {
-        outlook = parseChinaWeatherOutlook(text);
+        outlook = _outlook(text);
       } on FormatException catch (error) {
         debugPrint('[ChinaWeatherOutlook] $error');
       }
@@ -457,7 +657,7 @@ class ChinaWeatherHourlyService {
           Uri.https('d1.weather.com.cn', '/sk_2d/$areaId.html'),
         );
         if (!current()) return;
-        observation = parseChinaWeatherCurrent(currentText, areaId);
+        observation = _observation(currentText, areaId);
         state.value = ChinaWeatherHourlyState(
           areaId: areaId,
           areaName: areaName,
@@ -487,7 +687,7 @@ class ChinaWeatherHourlyService {
           }),
         );
         if (!current()) return;
-        final minuteRain = parseChinaWeatherMinuteRain(rainBytes);
+        final minuteRain = _rain(rainBytes);
         state.value = ChinaWeatherHourlyState(
           areaId: areaId,
           areaName: areaName,
@@ -517,6 +717,11 @@ class ChinaWeatherHourlyService {
   }
 
   void pause({bool clear = false}) {
+    if (_webUnavailable) return;
+    if (_owner case final owner?) {
+      owner.pause(clear);
+      return;
+    }
     _timer?.cancel();
     _timer = null;
     _generation++;
@@ -529,7 +734,13 @@ class ChinaWeatherHourlyService {
 
   void dispose() {
     _disposed = true;
-    pause();
+    if (_owner case final owner?) {
+      owner.dispose();
+      _owner = null;
+      _presentationModels.clear();
+    } else {
+      pause();
+    }
     _client.close();
     state.dispose();
   }

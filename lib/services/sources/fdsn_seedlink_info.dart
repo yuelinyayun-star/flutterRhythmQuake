@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:xml/xml_events.dart';
+import 'native_fdsn_station_api.dart';
 
 /// Parse complete stations as INFO records arrive, retaining neither the full
 /// catalogue nor repeated copies of its XML. Incomplete stations are not used.
@@ -24,14 +25,38 @@ class FdsnSeedLinkInfo implements Sink<List<XmlEvent>> {
   String? _station;
   final _channels = <({String location, String channel, DateTime end})>[];
   bool complete = false;
-  bool get enough => stations.length >= limit;
+  bool get enough => NativeFdsnStationApi.selected
+      ? NativeFdsnStationApi.gate(9, stations.length, limit)
+      : stations.length >= limit;
 
   void addBytes(List<int> bytes) {
     _bytes.addAll(bytes);
     var offset = 0;
-    while (_bytes.length - offset >= 520 && !complete && !enough) {
+    while (NativeFdsnStationApi.selected
+        ? NativeFdsnStationApi.gate(
+            10,
+            _bytes.length - offset,
+            complete ? 1 : 0,
+            (_bytes.length - offset >= 520 && !complete && enough) ? 1 : 0,
+          )
+        : _bytes.length - offset >= 520 && !complete && !enough) {
       final packet = Uint8List(520)..setRange(0, 520, _bytes, offset);
       offset += 520;
+      if (NativeFdsnStationApi.selected) {
+        final frame = NativeFdsnStationApi.transform(11, jsonEncode(packet));
+        if (frame[0] == -1) {
+          throw const FormatException('Expected SeedLink INFO record');
+        }
+        if (frame[0] != 0) {
+          throw const FormatException('Invalid INFO payload length');
+        }
+        _utf8.add(packet.sublist(frame[1] as int, frame[2] as int));
+        if (frame[3] as bool) {
+          _utf8.close();
+          complete = true;
+        }
+        continue;
+      }
       if (ascii.decode(packet.sublist(0, 6), allowInvalid: true) != 'SLINFO') {
         throw const FormatException('Expected SeedLink INFO record');
       }
@@ -64,6 +89,27 @@ class FdsnSeedLinkInfo implements Sink<List<XmlEvent>> {
           _channels.clear();
         } else if (event.name == 'stream' && _station != null) {
           final channel = attrs['seedname'] ?? '';
+          if (NativeFdsnStationApi.selected) {
+            final stamp =
+                NativeFdsnStationApi.transform(
+                      12,
+                      jsonEncode([
+                        channel,
+                        attrs['type'] ?? '',
+                        attrs['end_time'] ?? '',
+                        (clock?.call() ?? now).microsecondsSinceEpoch,
+                      ]),
+                    ).single
+                    as int?;
+            if (stamp != null) {
+              _channels.add((
+                location: attrs['location'] ?? '',
+                channel: channel,
+                end: DateTime.fromMicrosecondsSinceEpoch(stamp, isUtc: true),
+              ));
+            }
+            continue;
+          }
           // SeisComP v3 uses YYYY/MM/DD; RingServer uses ISO 8601. Both UTC.
           final rawEnd = (attrs['end_time'] ?? '').replaceAll('/', '-');
           final end = DateTime.tryParse(
@@ -95,6 +141,36 @@ class FdsnSeedLinkInfo implements Sink<List<XmlEvent>> {
     final station = _station;
     _network = null;
     _station = null;
+    if (NativeFdsnStationApi.selected) {
+      final key = '$network.$station';
+      final selector =
+          NativeFdsnStationApi.transform(
+                13,
+                jsonEncode([
+                  network,
+                  station,
+                  [
+                    for (final row in _channels)
+                      [
+                        row.location,
+                        row.channel,
+                        row.end.microsecondsSinceEpoch,
+                      ],
+                  ],
+                  _seen.contains(key),
+                ]),
+              ).single
+              as String?;
+      if (selector != null) {
+        _seen.add(key);
+        stations.add((
+          network: network!,
+          station: station!,
+          selector: selector,
+        ));
+      }
+      return;
+    }
     if (network == null ||
         station == null ||
         network.isEmpty ||

@@ -69,6 +69,15 @@ if (!splitPerAbi) {
 }
 val rustRoot = rootProject.file("../native/station_core")
 val rustBuild = rootProject.layout.buildDirectory.dir("rust-android")
+val rustLicenseDir = rustBuild.map { it.dir("licenses") }
+val installRustLicenses = tasks.register<org.gradle.api.tasks.Copy>("installRustStationCoreLicenses") {
+    from(rustRoot.resolve("THIRD_PARTY_NOTICES.txt"))
+    into(rustLicenseDir)
+    rename { "rq_station_core_licenses.txt" }
+}
+android.sourceSets.getByName("main").assets.srcDir(rustLicenseDir)
+tasks.matching { it.name.startsWith("merge") && it.name.endsWith("Assets") }
+    .configureEach { dependsOn(installRustLicenses) }
 val hostOs = System.getProperty("os.name").lowercase()
 val ndkHost = when {
     hostOs.contains("windows") -> "windows-x86_64"
@@ -86,8 +95,16 @@ listOf("debug", "profile", "release").forEach { variant ->
             val targetDir = rustBuild.get().dir("cargo").asFile
             val library = targetDir.resolve("${target.rust}/$cargoProfile/librq_station_core.so")
             val packagedLibrary = jniDir.get().file("${target.abi}/librq_station_core.so").asFile
-            inputs.files(fileTree(rustRoot) { include("src/**/*.rs", "vendor/**/*.rs", "vendor/**/*.json", "vendor/**/*.bin", "Cargo.toml", "Cargo.lock") })
+            inputs.files(fileTree(rustRoot) {
+                include("src/**/*.rs", "vendor/**/*.rs", "vendor/**/*.json", "vendor/**/*.bin", "Cargo.toml", "Cargo.lock")
+                include("vendor/lzma-rust2-0.26.1/Cargo.toml", "vendor/liblzma-sys-0.4.11/Cargo.toml")
+                include("vendor/liblzma-sys-0.4.11/**/*.c", "vendor/liblzma-sys-0.4.11/**/*.h", "vendor/liblzma-sys-0.4.11/**/*.inc")
+            })
             inputs.files(fileTree(rootProject.file("../assets/regions")) { include("*.bin") })
+            inputs.file(rootProject.file("../assets/travel_times.json"))
+            inputs.file(rustRoot.resolve("build.rs"))
+            inputs.file(rootProject.file("../lib/utils/fe_regions.dart"))
+            inputs.file(rootProject.file("../lib/core/utils/jma_voice_locations.g.dart"))
             inputs.file(rootProject.file("../assets/regions/taiwan_regions.provenance.json"))
             inputs.property("ndkVersion", android.ndkVersion)
             inputs.property("minSdk", android.defaultConfig.minSdk!!)

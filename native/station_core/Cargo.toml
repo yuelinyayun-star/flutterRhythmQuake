@@ -8,8 +8,11 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [features]
-default = ["palert-wavefront-shadow"]
+default = ["palert-wavefront-shadow", "replay-zip-standard-candidate", "replay-zip-xz95-next"]
 palert-wavefront-shadow = []
+replay-zip-standard-candidate = ["dep:zip"]
+replay-zip-legacy-codec-next = ["replay-zip-standard-candidate", "dep:lzma-rust2", "dep:zstd", "dep:bzip2"]
+replay-zip-xz95-next = ["replay-zip-legacy-codec-next", "dep:liblzma-sys"]
 
 [dependencies]
 srev-detector = { path = "vendor/srev-detector" }
@@ -22,6 +25,14 @@ sha2 = "=0.10.8"
 base64 = "=0.22.1"
 roxmltree = "=0.21.1"
 crc32fast = "=1.5.2"
+
+[target.'cfg(any(windows, target_os = "android"))'.dependencies]
+zip = { version = "=9.10.0", optional = true, default-features = false, features = ["deflate-flate2-zlib-rs"] }
+url = "=2.5.8"
+lzma-rust2 = { version = "=0.26.1", path = "vendor/lzma-rust2-0.26.1", optional = true, default-features = false, features = ["std"] }
+liblzma-sys = { version = "=0.4.11", path = "vendor/liblzma-sys-0.4.11", optional = true, default-features = false, features = ["static"] }
+zstd = { version = "=0.14.5", optional = true, default-features = false }
+bzip2 = { version = "=0.6.1", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 mio = { version = "=1.2.4", default-features = false, features = ["os-poll", "net"] }

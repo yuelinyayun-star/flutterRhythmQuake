@@ -43,7 +43,7 @@ Future<UnifiedQuakeData> _report(
   final report = UnifiedQuakeData.fromMap(
     Map<String, dynamic>.from(jsonDecode(utf8.decode(bytes)) as Map),
   );
-  if (historyReportSignature(report) != signature) {
+  if (!matchesHistoryReportSignature(report, signature)) {
     throw const FormatException('Collector report summary mismatch');
   }
   return report;

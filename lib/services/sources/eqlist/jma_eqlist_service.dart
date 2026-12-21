@@ -1,12 +1,19 @@
 import 'dart:async';
 import '../../hosted_catalogue_trace.dart';
 import '../api_json_decoder.dart';
+import '../native_p2p_jma_merge.dart'
+    if (dart.library.js_interop) 'native_jma_catalog_web.dart'
+    show NativeP2pPoints, NativeP2pReportMaximum, NativeP2pQuakeFields,
+        NativeP2pEventClock, NativeP2pBulletinTitle;
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../../../models/quake_message.dart';
 import '../../../models/information_map_data.dart';
 import '../../quake_event_adapter.dart';
-import 'eqlist_http_poll_gate.dart';
+import 'native_jma_catalog_stub.dart'
+    if (dart.library.io) 'native_jma_catalog_io.dart'
+    if (dart.library.js_interop) 'native_jma_catalog_web.dart'
+    show NativeJmaCatalogueHttp;
 
 /// JMA地震情报服务
 ///
@@ -32,12 +39,93 @@ import 'eqlist_http_poll_gate.dart';
 class JmaEqlistService {
   static final JmaEqlistService _instance = JmaEqlistService._internal();
   factory JmaEqlistService() => _instance;
-  JmaEqlistService._internal();
+  JmaEqlistService._internal() : legacyHttpGateForTest = false, legacyRowsForTest = false, legacyScheduleForTest = false, legacyTitleForTest = false, legacyClocksForTest = false, legacyMapForTest = false, clockForTest = null;
 
   /// Independent instance per hosted configuration (including in-flight HTTP).
-  JmaEqlistService.hosted();
+  JmaEqlistService.hosted() : legacyHttpGateForTest = false, legacyRowsForTest = false, legacyScheduleForTest = false, legacyTitleForTest = false, legacyClocksForTest = false, legacyMapForTest = false, clockForTest = null;
   @visibleForTesting
-  JmaEqlistService.forTesting(this._client);
+  JmaEqlistService.forTesting(this._client, {this.legacyHttpGateForTest = false, this.legacyRowsForTest = false, this.legacyScheduleForTest = false, this.legacyTitleForTest = false, this.legacyClocksForTest = false, this.legacyMapForTest = false, this.clockForTest});
+  final bool legacyHttpGateForTest;
+  final bool legacyRowsForTest;
+  final bool legacyScheduleForTest;
+  final bool legacyTitleForTest;
+  final bool legacyClocksForTest;
+  final bool legacyMapForTest;
+  bool get _nativeMap => NativeJmaCatalogueHttp.enabled && !legacyMapForTest;
+
+  void _requireMapAbi() {
+    if (!_nativeMap) return;
+    NativeJmaCatalogueHttp.requireMapAbi();
+    NativeP2pPoints.requireAbi();
+    NativeP2pReportMaximum.requireAbi();
+    NativeP2pQuakeFields.requireAbi();
+    NativeP2pEventClock.requireAbi();
+    NativeP2pBulletinTitle.requireAbi();
+  }
+
+  InformationMapData? _httpMap(Map<String, dynamic> item, Map earthquake, Map? issue) {
+    if (!_nativeMap) {
+      final event = QuakeEventAdapter.convert('jmaEqlist', item, 2);
+      return event == null ? null : InformationMapData.fromEvent(event);
+    }
+    // Legacy shared map projection returns null before reading points/clocks if issue is absent.
+    if (issue == null) return null;
+    final type = issue['type'] as String?;
+    final points = item['points'] as List?;
+    final comments = item['comments'];
+    final event = QuakeEventAdapter.convert(
+      'jmaEqlist', item, 2,
+      p2pWarnArea: NativeP2pPoints.warnArea(points),
+      p2pMaximum: NativeP2pReportMaximum.project(earthquake['maxScale'], type, points),
+      p2pQuakeFields: NativeP2pQuakeFields.project(earthquake['hypocenter'], type),
+      p2pClock: NativeP2pEventClock.project(
+        earthquakeClock: earthquake['time'] as String?,
+        issueClock: issue['time'] as String?,
+        issueId: issue['eventId'],
+        outerId: item['_id'],
+      ),
+      p2pTitle: NativeP2pBulletinTitle.project(type,
+        comments is Map ? comments['freeFormComment'] : null,
+        comments is Map ? comments['forecast'] : null,
+        earthquake['freeFormComment']),
+    );
+    return event == null ? null : InformationMapData.fromEvent(event);
+  }
+  bool get _nativeClocks => NativeJmaCatalogueHttp.enabled && !legacyClocksForTest;
+
+  (String, DateTime?, DateTime?) _rowClocks(String origin, String issue) {
+    if (_nativeClocks) return NativeJmaCatalogueHttp.rowClocks(origin, issue);
+    final id = origin.replaceAll('/', '-');
+    final reported = issue.replaceAll('/', '-');
+    return (id, DateTime.tryParse(id),
+      reported.isEmpty ? null : DateTime.tryParse(reported));
+  }
+  bool get _nativeTitle => NativeJmaCatalogueHttp.enabled && !legacyTitleForTest;
+
+  String _rowTitle(String type, Map<String, dynamic> item, Map earthquake) {
+    if (!_nativeTitle) return _getIssueTitle(type, item);
+    final comments = item['comments'];
+    return NativeJmaCatalogueHttp.rowTitle([
+      type,
+      if (comments is Map) ...[
+        comments['freeFormComment']?.toString() ?? '',
+        comments['forecast']?.toString() ?? '',
+      ] else ...['', ''],
+      earthquake['freeFormComment']?.toString() ?? '',
+    ]);
+  }
+  final DateTime Function()? clockForTest;
+  bool get _nativeSchedule => NativeJmaCatalogueHttp.enabled && !legacyScheduleForTest;
+  DateTime _now() => clockForTest?.call() ?? DateTime.now();
+  bool get _nativeHttpRows => NativeJmaCatalogueHttp.enabled && !legacyRowsForTest;
+  bool get _nativeHttp => NativeJmaCatalogueHttp.enabled && !legacyHttpGateForTest;
+  bool _acceptStatus(int status) => _nativeHttp
+      ? NativeJmaCatalogueHttp.gate(0, status) == 1 : status == 200;
+  int _rootDisposition(Object? body) => _nativeHttp
+      ? NativeJmaCatalogueHttp.gate(1, body is List ? body.length : body == null ? -1 : -2)
+      : body is List ? (body.isEmpty ? 1 : 2) : body == null ? 1 : 0;
+  bool _publishable(int count) => _nativeHttp
+      ? NativeJmaCatalogueHttp.gate(2, count) == 1 : count > 0;
   http.Client? _client;
 
   /// P2PQuake API地址
@@ -50,6 +138,9 @@ class JmaEqlistService {
   /// 定时器
   Timer? _timer;
 
+  // Only the latest admitted request may publish, including error callbacks.
+  int _pollRevision = 0;
+
   /// 列表更新回调
   void Function(List<QuakeMessage>)? onListUpdated;
 
@@ -59,48 +150,114 @@ class JmaEqlistService {
   /// - false: 最近一次拉取失败（HTTP 非 200 / 解析异常）
   void Function(bool connected)? onStatusChanged;
 
-  final EqlistHttpPollGate _pushGate = EqlistHttpPollGate();
+  String? _webCatalogueError;
+  String? get webCatalogueError => _webCatalogueError;
+
+  bool _webReady() {
+    if (!NativeJmaCatalogueHttp.webDefault ||
+        !(_nativeHttp || _nativeHttpRows || _nativeSchedule || _nativeTitle ||
+            _nativeMap || _nativeClocks)) return true;
+    try {
+      NativeJmaCatalogueHttp.requireAbi();
+      _webCatalogueError = null;
+      return true;
+    } on StateError catch (e) {
+      if (_webCatalogueError != e.message) {
+        _webCatalogueError = e.message;
+        debugPrint(_webCatalogueError);
+      }
+      return false;
+    }
+  }
+
+  DateTime? _lastExternalUpdate;
 
   /// Wolfx already refreshed the JMA list — skip HTTP briefly.
-  void noteExternalUpdate() => _pushGate.noteExternalUpdate();
+  void noteExternalUpdate() {
+    _lastExternalUpdate = _now();
+    _pollRevision++;
+  }
 
   /// 启动轮询
   ///
   /// 每30秒获取一次数据
-  void start({Duration interval = const Duration(seconds: 30)}) {
+  void start({Duration? interval}) {
+    if (!_webReady()) {
+      stop();
+      onStatusChanged?.call(false);
+      return;
+    }
+    if (_nativeHttp) NativeJmaCatalogueHttp.requireAbi();
+    if (_nativeHttpRows) NativeJmaCatalogueHttp.requireRowsAbi();
+    if (_nativeSchedule) NativeJmaCatalogueHttp.requireScheduleAbi();
+    if (_nativeTitle) NativeJmaCatalogueHttp.requireTitleAbi();
+    _requireMapAbi();
+    if (_nativeClocks) {
+      NativeJmaCatalogueHttp.requireClocksAbi();
+      NativeJmaCatalogueHttp.requireNumbersAbi();
+    }
     _timer?.cancel();
+    _pollRevision++;
     fetch();
-    _timer = Timer.periodic(interval, (_) => fetch());
+    final period = interval ?? (_nativeSchedule
+        ? NativeJmaCatalogueHttp.duration(1) : const Duration(seconds: 30));
+    _timer = Timer.periodic(period, (_) => fetch());
   }
 
   /// 停止轮询
   void stop() {
+    _pollRevision++;
     _timer?.cancel();
     _timer = null;
   }
 
   /// 获取地震情报数据
   Future<void> fetch() async {
-    if (_pushGate.shouldSkipHttp) return;
+    if (!_webReady()) {
+      onStatusChanged?.call(false);
+      return;
+    }
+    if (_nativeHttp) NativeJmaCatalogueHttp.requireAbi();
+    if (_nativeHttpRows) NativeJmaCatalogueHttp.requireRowsAbi();
+    if (_nativeSchedule) NativeJmaCatalogueHttp.requireScheduleAbi();
+    if (_nativeTitle) NativeJmaCatalogueHttp.requireTitleAbi();
+    _requireMapAbi();
+    if (_nativeClocks) {
+      NativeJmaCatalogueHttp.requireClocksAbi();
+      NativeJmaCatalogueHttp.requireNumbersAbi();
+    }
+    final pushed = _lastExternalUpdate;
+    final age = pushed == null ? null : _now().difference(pushed);
+    final admit = _nativeSchedule ? NativeJmaCatalogueHttp.admitPoll(age?.inMicroseconds)
+        : age == null || age >= const Duration(minutes: 2);
+    if (!admit) return;
+    final revision = ++_pollRevision;
     try {
       final resp = await _requestReports();
-      if (resp.statusCode != 200) {
+      if (revision != _pollRevision) return;
+      if (!_acceptStatus(resp.statusCode)) {
         onStatusChanged?.call(false);
         return;
       }
 
-      final list =
-          measureCatalogueParse('jma.decode', () => decodeApiJsonResponse(resp))
-              as List?;
+      final body = measureCatalogueParse('jma.decode', () => decodeApiJsonResponse(resp));
+      final disposition = _rootDisposition(body);
+      if (disposition == 0) {
+        // Preserve the old HTTP auto-path cast diagnostic, not manual silence.
+        body as List?;
+      }
       onStatusChanged?.call(true);
-      if (list == null || list.isEmpty) return;
+      if (revision != _pollRevision) return;
+      if (disposition != 2) return;
+      final list = body as List;
 
       final items = measureCatalogueParse(
         'jma.models',
         () => _parseReports(list).toList(),
       );
-      if (items.isNotEmpty) onListUpdated?.call(items);
+      if (_publishable(items.length)) onListUpdated?.call(items);
     } catch (e) {
+      if (revision != _pollRevision) return;
       debugPrint('JMA Eqlist fetch error: $e');
       onStatusChanged?.call(false);
     }
@@ -108,23 +265,41 @@ class JmaEqlistService {
 
   Future<http.Response> _requestReports() =>
       (_client?.get(Uri.parse(_url)) ?? http.get(Uri.parse(_url))).timeout(
-        const Duration(seconds: 15),
+        _nativeSchedule ? NativeJmaCatalogueHttp.duration(2) : const Duration(seconds: 15),
       );
 
   /// Read observed reports for a manual map lookup without publishing a list.
   Future<List<QuakeMessage>> observedReports() async {
+    if (!_webReady()) return const [];
+    if (_nativeHttp) NativeJmaCatalogueHttp.requireAbi();
+    if (_nativeHttpRows) NativeJmaCatalogueHttp.requireRowsAbi();
+    if (_nativeSchedule) NativeJmaCatalogueHttp.requireScheduleAbi();
+    if (_nativeTitle) NativeJmaCatalogueHttp.requireTitleAbi();
+    _requireMapAbi();
+    if (_nativeClocks) {
+      NativeJmaCatalogueHttp.requireClocksAbi();
+      NativeJmaCatalogueHttp.requireNumbersAbi();
+    }
     final response = await _requestReports();
-    if (response.statusCode != 200) return const [];
+    if (!_acceptStatus(response.statusCode)) return const [];
     final rows = decodeApiJsonBytes(response.bodyBytes);
-    if (rows is! List) return const [];
+    if (_rootDisposition(rows) != 2) return const [];
     return _parseReports(
-      rows,
-    ).where((row) => row.informationMap?.warnArea.isNotEmpty == true).toList();
+      rows as List,
+    ).where((row) {
+      final text = row.informationMap?.warnArea;
+      return _nativeHttpRows
+          ? NativeJmaCatalogueHttp.allowRowFact(0, text?.length ?? 0)
+          : text?.isNotEmpty == true;
+    }).toList();
   }
 
   Iterable<QuakeMessage> _parseReports(List rows) sync* {
-    for (final item in rows.whereType<Map>()) {
-      final parsed = _parseP2PQuakeItem(Map<String, dynamic>.from(item));
+    for (final item in rows) {
+      final map = item is Map;
+      final accept = _nativeHttpRows ? NativeJmaCatalogueHttp.allowRowFact(1, map ? 1 : 0) : map;
+      if (!accept) continue;
+      final parsed = _parseP2PQuakeItem(Map<String, dynamic>.from(item as Map));
       if (parsed != null) yield parsed;
     }
   }
@@ -138,42 +313,39 @@ class JmaEqlistService {
       final issue = item['issue'] as Map?;
       if (earthquake == null) return null;
 
-      final String timeStr = (earthquake['time']?.toString() ?? '').replaceAll(
-        '/',
-        '-',
+      final (eventId, parsedOrigin, reportTime) = _rowClocks(
+        earthquake['time']?.toString() ?? '',
+        issue?['time']?.toString() ?? '',
       );
-      final String eventId = timeStr;
-
-      final DateTime originTime = DateTime.tryParse(timeStr) ?? DateTime.now();
-
+      final originTime = parsedOrigin ?? _now();
       final String issueType = issue?['type']?.toString() ?? '';
-      final String issueTime = (issue?['time']?.toString() ?? '').replaceAll(
-        '/',
-        '-',
-      );
-      final DateTime? reportTime = issueTime.isNotEmpty
-          ? DateTime.tryParse(issueTime)
-          : null;
 
       final hypocenter = earthquake['hypocenter'] as Map?;
       final String location = hypocenter?['name']?.toString() ?? '';
-      final double latitude = _parseNum(hypocenter?['latitude']);
-      final double longitude = _parseNum(hypocenter?['longitude']);
-      final double magnitude = _parseNum(hypocenter?['magnitude']);
-      final double depth = _parseDepth(hypocenter?['depth']);
-      if (_isInvestigatingLocation(location) ||
-          (latitude == 0.0 && longitude == 0.0)) {
+      final numbers = _nativeClocks ? NativeJmaCatalogueHttp.rowNumbers([
+        hypocenter?['latitude'], hypocenter?['longitude'],
+        hypocenter?['magnitude'], hypocenter?['depth'],
+      ]) : [
+        _parseNum(hypocenter?['latitude']), _parseNum(hypocenter?['longitude']),
+        _parseNum(hypocenter?['magnitude']), _parseDepth(hypocenter?['depth']),
+      ];
+      final [latitude, longitude, magnitude, depth] = numbers;
+      if (!_nativeHttpRows && (_isInvestigatingLocation(location) ||
+          (latitude == 0.0 && longitude == 0.0))) {
         return null;
       }
 
-      final int maxScale =
-          int.tryParse(earthquake['maxScale']?.toString() ?? '') ?? 0;
+      final scaleText = earthquake['maxScale']?.toString() ?? '';
+      final maxScale = _nativeMap ? NativeJmaCatalogueHttp.reportScale(scaleText)
+          : int.tryParse(scaleText) ?? 0;
       final String? jmaShindo =
-          _scaleToShindo(maxScale) ?? (issueType == 'Foreign' ? '不明' : null);
+          _nativeHttpRows
+          ? NativeJmaCatalogueHttp.rowShindo(location, latitude, longitude, maxScale, issueType == 'Foreign')
+          : _scaleToShindo(maxScale) ?? (issueType == 'Foreign' ? '不明' : null);
       if (jmaShindo == null) return null;
 
-      final String title = _getIssueTitle(issueType, item);
-      final mapEvent = QuakeEventAdapter.convert('jmaEqlist', item, 2);
+      final String title = _rowTitle(issueType, item, earthquake);
+      final informationMap = _httpMap(item, earthquake, issue);
 
       return QuakeMessage(
         source: QuakeSourceType.wolfx,
@@ -190,9 +362,7 @@ class JmaEqlistService {
         reportTime: reportTime,
         infoTypeName: title,
         isInfoEvent: true,
-        informationMap: mapEvent == null
-            ? null
-            : InformationMapData.fromEvent(mapEvent),
+        informationMap: informationMap,
       );
     } catch (e) {
       return null;

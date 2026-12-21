@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
+
 import '../core/event_detection/event_detection_models.dart';
 import '../core/app_edition.dart';
 import '../models/unified_quake_data.dart';
@@ -565,7 +567,12 @@ class ObsAutomationInputEvent {
 }
 
 class ObsAutomationInputService {
-  ObsAutomationInputService._() {
+  ObsAutomationInputService._(
+    this._useRustNetworkInput, [
+    this._useRustStationDebounce = false,
+    this._stationTestClock,
+    this._useRustStationEdges = false,
+  ]) {
     _controller = StreamController<ObsAutomationInputEvent>.broadcast(
       sync: true,
       onCancel: _clearTrackingWhenUnused,
@@ -573,9 +580,290 @@ class ObsAutomationInputService {
   }
 
   static final ObsAutomationInputService _instance =
-      ObsAutomationInputService._();
+      ObsAutomationInputService._(
+        NativeObsAutomationPolicy.windowsNetworkInput &&
+            const bool.fromEnvironment(
+              'RQ_WINDOWS_OBS_RUST_NETWORK_INPUT',
+              defaultValue: true,
+            ),
+        NativeObsAutomationPolicy.windowsNetworkInput &&
+            const bool.fromEnvironment(
+              'RQ_WINDOWS_OBS_RUST_STATION_DEBOUNCE',
+              defaultValue: true,
+            ),
+        null,
+        NativeObsAutomationPolicy.windowsNetworkInput &&
+            const bool.fromEnvironment(
+              'RQ_WINDOWS_OBS_RUST_STATION_EDGES',
+              defaultValue: true,
+            ),
+      );
 
   factory ObsAutomationInputService() => _instance;
+
+  /// Runs the same stream entry independently for a functional reference.
+  ObsAutomationInputService.forNetworkInputTest(bool useRust) : this._(useRust);
+
+  @visibleForTesting
+  ObsAutomationInputService.forStationDebounceTest(
+    bool useRust,
+    int Function() clock,
+  ) : this._(false, useRust, clock);
+
+  @visibleForTesting
+  ObsAutomationInputService.forStationEdgesTest(
+    bool useRust,
+    int Function() clock,
+  ) : this._(false, true, clock, useRust);
+
+  final bool _useRustStationEdges;
+  final Map<int, ObsStationInputSample> _stationSamples = {};
+  int _stationSampleToken = 0;
+  Object? _stationEdgeFailure;
+
+  @visibleForTesting
+  Object? get stationEdgeFailure => _stationEdgeFailure;
+
+  int _openRustStationInput() => _rustStationDebounceSession ??=
+      NativeObsAutomationPolicy.programRequest({
+            'op': 'openInputStationDebounceV1',
+          })?['id']
+          as int? ??
+      (throw StateError('Rust OBS station capability unavailable'));
+
+  void _rustStationEdges(
+    String network,
+    String operation, {
+    Iterable<ObsStationInputSample>? samples,
+    ObsStationInputSample? sample,
+  }) {
+    if (_stationEdgeFailure != null ||
+        (samples == null &&
+            sample == null &&
+            _rustStationDebounceSession == null)) {
+      return;
+    }
+    Map<String, Object> bind(ObsStationInputSample value) {
+      final token = ++_stationSampleToken;
+      _stationSamples[token] = value;
+      return {
+        'key': value.stationId.codeUnits,
+        'token': token,
+        'level': value.intensityLevel,
+        'active': value.active,
+        'rising': value.rising,
+        'strong': value.strong,
+      };
+    }
+
+    late final List<
+      ({
+        ObsStationChangePhase phase,
+        ObsStationInputSample? current,
+        ObsStationInputSample? prior,
+      })
+    >
+    rows;
+    try {
+      final reply = NativeObsAutomationPolicy.programRequest({
+        'op': 'stepGlobalQuakeRunnerV1',
+        'id': _openRustStationInput(),
+        'step': {
+          'op': operation,
+          'network': network.codeUnits,
+          if (samples != null)
+            'samples': samples.map(bind).toList(growable: false),
+          if (sample != null) 'sample': bind(sample),
+        },
+      });
+      if (reply == null || !reply.containsKey('edges')) {
+        throw StateError('Rust OBS station edges unavailable');
+      }
+      ObsStationInputSample? payload(Object? token) => token == null
+          ? null
+          : _stationSamples[token] ??
+                (throw StateError('Missing OBS station sample token'));
+      rows = [
+        for (final row in (reply['edges'] as List).cast<Map>())
+          (
+            phase: ObsStationChangePhase.values.byName(row['phase'] as String),
+            current: payload(row['current']),
+            prior: payload(row['previous']),
+          ),
+      ];
+      for (final retired in (reply['retired'] as List).cast<int>()) {
+        _stationSamples.remove(retired);
+      }
+    } catch (failure) {
+      _stationEdgeFailure = failure;
+      _stationSamples.clear();
+      debugPrint('[OBS] immediate station input unavailable: $failure');
+      return;
+    }
+    for (final row in rows) {
+      final current = row.current ?? _endedStationSample(row.prior!);
+      final event = ObsAutomationInputEvent.stationChange(
+        network: network,
+        phase: row.phase,
+        current: current,
+        previous: row.prior,
+      );
+      switch (row.phase) {
+        case ObsStationChangePhase.intensityIncreased:
+        case ObsStationChangePhase.intensityDecreased:
+          _queueStationIntensity(network, current, event);
+        default:
+          _publishStationLifecycle(event);
+      }
+    }
+  }
+
+  final bool _useRustStationDebounce;
+  final int Function()? _stationTestClock;
+  late final Stopwatch _stationClock = Stopwatch()..start();
+  int get _stationNow =>
+      _stationTestClock?.call() ?? _stationClock.elapsedMicroseconds;
+  int? _rustStationDebounceSession;
+  Object? _stationDebounceFailure;
+  int _stationToken = 0;
+  final Map<int, ObsAutomationInputEvent> _stationPayloads = {};
+
+  @visibleForTesting
+  bool get hasRustStationDebounceSession => _rustStationDebounceSession != null;
+
+  @visibleForTesting
+  Object? get stationDebounceFailure => _stationDebounceFailure;
+
+  void _rustStationDebounce(
+    String operation, {
+    String? key,
+    ObsAutomationInputEvent? event,
+  }) {
+    if (_stationDebounceFailure != null) return;
+    if (event == null && _rustStationDebounceSession == null) return;
+    late final List<ObsAutomationInputEvent> events;
+    try {
+      final id = _openRustStationInput();
+      final token = event == null ? null : ++_stationToken;
+      if (token != null) _stationPayloads[token] = event!;
+      final reply = NativeObsAutomationPolicy.programRequest({
+        'op': 'stepGlobalQuakeRunnerV1',
+        'id': id,
+        'step': {
+          'op': operation,
+          'nowUs': _stationNow,
+          if (key != null) 'key': key.codeUnits,
+          'token': ?token,
+        },
+      });
+      if (reply == null) {
+        throw StateError('Rust OBS station debounce did not reply');
+      }
+      for (final revoked in (reply['removed'] as List).cast<int>()) {
+        _stationPayloads.remove(revoked);
+      }
+      events = <ObsAutomationInputEvent>[
+        for (final selected in (reply['emitted'] as List).cast<int>())
+          _stationPayloads.remove(selected) ??
+              (throw StateError('Missing OBS station event token')),
+      ];
+      final deadline = reply['deadlineUs'] as int?;
+      if (deadline != null && _stationIntensityFlushTimer == null) {
+        final remaining = deadline - _stationNow;
+        _stationIntensityFlushTimer = Timer(
+          Duration(microseconds: remaining > 0 ? remaining : 0),
+          _flushStationIntensityChanges,
+        );
+      }
+    } catch (failure) {
+      _stationDebounceFailure = failure;
+      _stationPayloads.clear();
+      _stationIntensityFlushTimer?.cancel();
+      _stationIntensityFlushTimer = null;
+      debugPrint('[OBS] delayed station input unavailable: $failure');
+      return;
+    }
+    if (hasListeners) {
+      for (final event in events) {
+        _controller.add(event);
+      }
+    }
+  }
+
+  void _closeRustStationDebounce() {
+    final id = _rustStationDebounceSession;
+    _rustStationDebounceSession = null;
+    _stationDebounceFailure = null;
+    _stationEdgeFailure = null;
+    _stationSamples.clear();
+    _stationPayloads.clear();
+    if (id == null) return;
+    try {
+      NativeObsAutomationPolicy.programRequest({
+        'op': 'closeGlobalQuakeRunnerV1',
+        'id': id,
+      });
+    } catch (failure) {
+      debugPrint('[OBS] closing station debounce failed: $failure');
+    }
+  }
+
+  final bool _useRustNetworkInput;
+  int? _rustNetworkInputSession;
+  Object? _networkInputFailure;
+
+  Object? get networkInputFailure => _networkInputFailure;
+
+  @visibleForTesting
+  bool get hasRustNetworkSession => _rustNetworkInputSession != null;
+
+  ObsNetworkDetectionPhase? _rustNetworkEdge(
+    String network,
+    String operation, [
+    Map<String, Object?> parameters = const {},
+  ]) {
+    if (_networkInputFailure != null) return null;
+    try {
+      final id = _rustNetworkInputSession ??=
+          NativeObsAutomationPolicy.programRequest({
+                'op': 'openInputNetworkV1',
+              })?['id']
+              as int? ??
+          (throw StateError('Rust OBS network input capability unavailable'));
+      final reply = NativeObsAutomationPolicy.programRequest({
+        'op': 'stepGlobalQuakeRunnerV1',
+        'id': id,
+        'step': {'op': operation, 'network': network.codeUnits, ...parameters},
+      });
+      if (reply == null || !reply.containsKey('phase')) {
+        throw StateError('Rust OBS network input did not reply');
+      }
+      final name = reply['phase'];
+      return name == null
+          ? null
+          : ObsNetworkDetectionPhase.values.byName(name as String);
+    } catch (failure) {
+      _networkInputFailure = failure;
+      // This only disables network inputs; the recorder/station stream stays live.
+      debugPrint('[OBS] network input unavailable: $failure');
+      return null;
+    }
+  }
+
+  void _closeRustNetworkInput() {
+    final id = _rustNetworkInputSession;
+    _rustNetworkInputSession = null;
+    _networkInputFailure = null;
+    if (id == null) return;
+    try {
+      NativeObsAutomationPolicy.programRequest({
+        'op': 'closeGlobalQuakeRunnerV1',
+        'id': id,
+      });
+    } catch (failure) {
+      debugPrint('[OBS] closing network input failed: $failure');
+    }
+  }
 
   late final StreamController<ObsAutomationInputEvent> _controller;
   final Map<String, Map<String, ObsStationInputSample>> _stationStates = {};
@@ -602,10 +890,19 @@ class ObsAutomationInputService {
   void ingestEventDetection(String network, EventDetection detection) {
     if (!hasListeners) return;
     final normalizedNetwork = _normalizeNetwork(network);
-    final previous = _networkDetections[normalizedNetwork];
-    _networkDetections[normalizedNetwork] = detection;
-
-    final phase = _networkPhaseFor(detection, previous);
+    final ObsNetworkDetectionPhase? phase;
+    if (_useRustNetworkInput) {
+      phase = _rustNetworkEdge(normalizedNetwork, 'hostNetworkInputV1', {
+        'max': detection.maxIntensity,
+        'state': detection.state.name,
+        'count': detection.memberStationIds.length,
+        'active': detection.hasActiveEvent,
+      });
+    } else {
+      final previous = _networkDetections[normalizedNetwork];
+      _networkDetections[normalizedNetwork] = detection;
+      phase = _networkPhaseFor(detection, previous);
+    }
     if (phase == null) return;
     _controller.add(
       ObsAutomationInputEvent.networkDetection(
@@ -626,19 +923,11 @@ class ObsAutomationInputService {
   }) {
     if (!hasListeners) return;
     final normalizedNetwork = _normalizeNetwork(network);
-    final previous = _legacyNetworkMaxIntensity[normalizedNetwork];
-    _legacyNetworkMaxIntensity[normalizedNetwork] = maxIntensity;
-    final phase = previous == null
-        ? (maxIntensity >= 4
-              ? ObsNetworkDetectionPhase.strong
-              : ObsNetworkDetectionPhase.confirmed)
-        : maxIntensity >= 4 && previous < 4
-        ? ObsNetworkDetectionPhase.strong
-        : maxIntensity > previous
-        ? ObsNetworkDetectionPhase.enhanced
-        : maxIntensity < previous
-        ? ObsNetworkDetectionPhase.weakened
-        : null;
+    final phase = _useRustNetworkInput
+        ? _rustNetworkEdge(normalizedNetwork, 'hostLegacyNetworkInputV1', {
+            'max': maxIntensity,
+          })
+        : _legacyNetworkPhase(normalizedNetwork, maxIntensity);
     if (phase == null) return;
     _controller.add(
       ObsAutomationInputEvent.networkDetection(
@@ -650,13 +939,39 @@ class ObsAutomationInputService {
     );
   }
 
+  ObsNetworkDetectionPhase? _legacyNetworkPhase(
+    String network,
+    int maxIntensity,
+  ) {
+    final previous = _legacyNetworkMaxIntensity[network];
+    _legacyNetworkMaxIntensity[network] = maxIntensity;
+    return previous == null
+        ? (maxIntensity >= 4
+              ? ObsNetworkDetectionPhase.strong
+              : ObsNetworkDetectionPhase.confirmed)
+        : maxIntensity >= 4 && previous < 4
+        ? ObsNetworkDetectionPhase.strong
+        : maxIntensity > previous
+        ? ObsNetworkDetectionPhase.enhanced
+        : maxIntensity < previous
+        ? ObsNetworkDetectionPhase.weakened
+        : null;
+  }
+
   void endLegacyNetworkDetection({
     required String network,
     required DateTime observedAt,
   }) {
     if (!hasListeners) return;
     final normalizedNetwork = _normalizeNetwork(network);
-    if (_legacyNetworkMaxIntensity.remove(normalizedNetwork) == null) return;
+    if (_useRustNetworkInput) {
+      if (_rustNetworkEdge(normalizedNetwork, 'hostLegacyNetworkEndV1') ==
+          null) {
+        return;
+      }
+    } else if (_legacyNetworkMaxIntensity.remove(normalizedNetwork) == null) {
+      return;
+    }
     _controller.add(
       ObsAutomationInputEvent.networkDetection(
         network: normalizedNetwork,
@@ -672,6 +987,14 @@ class ObsAutomationInputService {
   ) {
     if (!hasListeners) return;
     final normalizedNetwork = _normalizeNetwork(network);
+    if (_useRustStationEdges) {
+      _rustStationEdges(
+        normalizedNetwork,
+        'hostStationSnapshotV1',
+        samples: samples,
+      );
+      return;
+    }
     final current = <String, ObsStationInputSample>{};
     for (final sample in samples) {
       current[sample.stationId] = sample;
@@ -704,16 +1027,7 @@ class ObsAutomationInputService {
 
     for (final entry in previous.entries) {
       if (current.containsKey(entry.key) || !entry.value.active) continue;
-      final ended = ObsStationInputSample(
-        stationId: entry.value.stationId,
-        stationName: entry.value.stationName,
-        active: false,
-        intensityLevel: -1,
-        intensity: null,
-        latitude: entry.value.latitude,
-        longitude: entry.value.longitude,
-        observedAt: DateTime.now(),
-      );
+      final ended = _endedStationSample(entry.value);
       _publishStationLifecycle(
         ObsAutomationInputEvent.stationChange(
           network: normalizedNetwork,
@@ -725,9 +1039,28 @@ class ObsAutomationInputService {
     }
   }
 
+  ObsStationInputSample _endedStationSample(ObsStationInputSample previous) =>
+      ObsStationInputSample(
+        stationId: previous.stationId,
+        stationName: previous.stationName,
+        active: false,
+        intensityLevel: -1,
+        latitude: previous.latitude,
+        longitude: previous.longitude,
+        observedAt: DateTime.now(),
+      );
+
   void ingestStationSample(String network, ObsStationInputSample sample) {
     if (!hasListeners) return;
     final normalizedNetwork = _normalizeNetwork(network);
+    if (_useRustStationEdges) {
+      _rustStationEdges(
+        normalizedNetwork,
+        'hostStationSampleV1',
+        sample: sample,
+      );
+      return;
+    }
     final states = _stationStates.putIfAbsent(
       normalizedNetwork,
       () => <String, ObsStationInputSample>{},
@@ -740,12 +1073,29 @@ class ObsAutomationInputService {
 
   void clearStationNetwork(String network) {
     final normalizedNetwork = _normalizeNetwork(network);
-    _stationStates.remove(normalizedNetwork);
-    _legacyNetworkMaxIntensity.remove(normalizedNetwork);
-    _networkDetections.remove(normalizedNetwork);
-    _pendingStationIntensity.removeWhere(
-      (key, _) => key.startsWith('$normalizedNetwork:'),
-    );
+    if (_useRustStationEdges) {
+      _rustStationEdges(normalizedNetwork, 'hostStationClearV1');
+    } else {
+      _stationStates.remove(normalizedNetwork);
+    }
+    if (_useRustNetworkInput) {
+      if (_rustNetworkInputSession != null) {
+        _rustNetworkEdge(normalizedNetwork, 'hostNetworkClearV1');
+      }
+    } else {
+      _legacyNetworkMaxIntensity.remove(normalizedNetwork);
+      _networkDetections.remove(normalizedNetwork);
+    }
+    if (_useRustStationDebounce) {
+      _rustStationDebounce(
+        'hostStationDebounceClearV1',
+        key: '$normalizedNetwork:',
+      );
+    } else {
+      _pendingStationIntensity.removeWhere(
+        (key, _) => key.startsWith('$normalizedNetwork:'),
+      );
+    }
   }
 
   void _emitStationEdge(
@@ -801,7 +1151,24 @@ class ObsAutomationInputService {
       current: current,
       previous: previous,
     );
-    _pendingStationIntensity['$network:${current.stationId}'] = event;
+    _queueStationIntensity(network, current, event);
+  }
+
+  void _queueStationIntensity(
+    String network,
+    ObsStationInputSample current,
+    ObsAutomationInputEvent event,
+  ) {
+    final key = '$network:${current.stationId}';
+    if (_useRustStationDebounce) {
+      _rustStationDebounce(
+        'hostStationDebounceQueueV1',
+        key: key,
+        event: event,
+      );
+      return;
+    }
+    _pendingStationIntensity[key] = event;
     _stationIntensityFlushTimer ??= Timer(
       const Duration(milliseconds: 500),
       _flushStationIntensityChanges,
@@ -809,12 +1176,21 @@ class ObsAutomationInputService {
   }
 
   void _publishStationLifecycle(ObsAutomationInputEvent event) {
-    _pendingStationIntensity.remove('${event.network}:${event.stationId}');
+    final key = '${event.network}:${event.stationId}';
+    if (_useRustStationDebounce) {
+      _rustStationDebounce('hostStationDebounceDropV1', key: key);
+    } else {
+      _pendingStationIntensity.remove(key);
+    }
     _controller.add(event);
   }
 
   void _flushStationIntensityChanges() {
     _stationIntensityFlushTimer = null;
+    if (_useRustStationDebounce) {
+      _rustStationDebounce('hostStationDebounceFlushV1');
+      return;
+    }
     if (!hasListeners) {
       _pendingStationIntensity.clear();
       return;
@@ -858,6 +1234,8 @@ class ObsAutomationInputService {
     _stationIntensityFlushTimer?.cancel();
     _stationIntensityFlushTimer = null;
     _stationStates.clear();
+    _closeRustNetworkInput();
+    _closeRustStationDebounce();
     _networkDetections.clear();
     _legacyNetworkMaxIntensity.clear();
     _pendingStationIntensity.clear();
@@ -867,6 +1245,8 @@ class ObsAutomationInputService {
     _stationIntensityFlushTimer?.cancel();
     _stationIntensityFlushTimer = null;
     _stationStates.clear();
+    _closeRustNetworkInput();
+    _closeRustStationDebounce();
     _networkDetections.clear();
     _legacyNetworkMaxIntensity.clear();
     _pendingStationIntensity.clear();

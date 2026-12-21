@@ -79,13 +79,7 @@ fn emit_bytes(s: &Shared, bytes: Vec<u8>) {
         }
     }
 }
-fn days(y: i64, m: i64, d: i64) -> i64 {
-    let y = y - i64::from(m <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let mp = m + if m > 2 { -3 } else { 9 };
-    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + d - 1 - 719468
-}
+use crate::jma_tile_directory::{days, frame, stamp_parts, utc_stamp, Frame};
 fn civil(day: i64) -> (i64, i64, i64) {
     let z = day + 719468;
     let era = z.div_euclid(146097);
@@ -121,41 +115,10 @@ extern "system" {
     ) -> i32;
 }
 fn stamp(text: &str, satellite: bool) -> Option<i64> {
-    let v = if satellite { text } else { text.trim() };
-    if (satellite && v.len() != 14)
-        || (!satellite && v.len() < 12)
-        || !v.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let p = |a, b| v.get(a..b)?.parse::<i64>().ok();
-    let (mut y, mut m, d, h, mi, se) = (
-        p(0, 4)?,
-        p(4, 6)?,
-        p(6, 8)?,
-        p(8, 10)?,
-        p(10, 12)?,
-        if v.len() >= 14 { p(12, 14)? } else { 0 },
-    );
     if satellite {
-        let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
-        let length = match m {
-            1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-            4 | 6 | 9 | 11 => 30,
-            2 => {
-                if leap {
-                    29
-                } else {
-                    28
-                }
-            }
-            _ => return None,
-        };
-        if d < 1 || d > length || h > 23 || mi > 59 || se > 59 {
-            return None;
-        }
-        return Some((days(y, m, d) * 86400 + h * 3600 + mi * 60 + se) * 1000);
+        return utc_stamp(text, true);
     }
+    let [mut y, mut m, d, h, mi, se] = stamp_parts(text, false)?;
     // Match Dart's existing local DateTime constructor, including overflow
     // normalization. Do not reinterpret radar times as UTC during migration.
     y += (m - 1).div_euclid(12);
@@ -164,96 +127,38 @@ fn stamp(text: &str, satellite: bool) -> Option<i64> {
     let (year, month, day) = civil(seconds.div_euclid(86400));
     let t = seconds.rem_euclid(86400);
     #[cfg(target_os = "android")]
-    return crate::android_platform::local_epoch(year, month, day, t / 3600, t / 60 % 60, t % 60, 0);
+    return crate::android_platform::local_epoch(
+        year,
+        month,
+        day,
+        t / 3600,
+        t / 60 % 60,
+        t % 60,
+        0,
+    );
     #[cfg(windows)]
     {
-    let local = SystemTime {
-        year: year as u16,
-        month: month as u16,
-        day: day as u16,
-        hour: (t / 3600) as u16,
-        minute: (t / 60 % 60) as u16,
-        second: (t % 60) as u16,
-        ..Default::default()
-    };
-    let mut utc = SystemTime::default();
-    if unsafe { TzSpecificLocalTimeToSystemTime(ptr::null(), &local, &mut utc) } == 0 {
-        return None;
-    }
-    Some(
-        (days(utc.year as i64, utc.month as i64, utc.day as i64) * 86400
-            + utc.hour as i64 * 3600
-            + utc.minute as i64 * 60
-            + utc.second as i64)
-            * 1000,
-    )
-    }
-}
-#[derive(Clone)]
-struct Frame {
-    base: String,
-    valid: String,
-    epoch: i64,
-}
-fn frame(bytes: &[u8], satellite: bool) -> Option<Frame> {
-    let raw: Value =
-        serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes)).ok()?;
-    let mut latest: Option<Frame> = None;
-    for row in raw.as_array()? {
-        let text = |key| {
-            let value = row
-                .get(key)
-                .filter(|v| !v.is_null())
-                .map(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| v.to_string())
-                })
-                .unwrap_or_default();
-            if satellite {
-                value
-            } else {
-                value.trim().to_owned()
-            }
+        let local = SystemTime {
+            year: year as u16,
+            month: month as u16,
+            day: day as u16,
+            hour: (t / 3600) as u16,
+            minute: (t / 60 % 60) as u16,
+            second: (t % 60) as u16,
+            ..Default::default()
         };
-        let base = text("basetime");
-        let valid = text("validtime");
-        if base.is_empty() || valid.is_empty() {
-            continue;
+        let mut utc = SystemTime::default();
+        if unsafe { TzSpecificLocalTimeToSystemTime(ptr::null(), &local, &mut utc) } == 0 {
+            return None;
         }
-        if satellite
-            && (!row["basetime"].is_string()
-                || !row["validtime"].is_string()
-                || stamp(&base, true).is_none())
-        {
-            continue;
-        }
-        if !satellite
-            && row["elements"]
-                .as_array()
-                .is_some_and(|v| !v.iter().any(|v| v.as_str() == Some("hrpns")))
-        {
-            continue;
-        }
-        let epoch =
-            stamp(&valid, satellite).or_else(|| if satellite { None } else { stamp(&base, false) });
-        let Some(epoch) = epoch else {
-            continue;
-        };
-        let next = Frame { base, valid, epoch };
-        if latest.as_ref().is_none_or(|old| {
-            next.epoch > old.epoch
-                || (next.epoch == old.epoch
-                    && if satellite {
-                        next.base > old.base
-                    } else {
-                        next.valid > old.valid
-                    })
-        }) {
-            latest = Some(next);
-        }
+        Some(
+            (days(utc.year as i64, utc.month as i64, utc.day as i64) * 86400
+                + utc.hour as i64 * 3600
+                + utc.minute as i64 * 60
+                + utc.second as i64)
+                * 1000,
+        )
     }
-    latest
 }
 struct Request {
     id: u64,
@@ -445,7 +350,7 @@ impl Runtime {
             http_transport::rq_http_release(r.id);
             self.responses += 1;
             let next = if ok {
-                frame(&r.bytes, self.satellite)
+                frame(&r.bytes, self.satellite, stamp)
             } else {
                 None
             };

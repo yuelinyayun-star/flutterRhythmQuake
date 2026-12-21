@@ -1,10 +1,13 @@
 import 'package:flutter/foundation.dart';
 
 import '../models/unified_quake_data.dart';
+import '../models/native_foreground_notice.dart';
+import '../models/unified_event_presentation.dart';
 import '../core/utils/jian_cea_eew.dart';
 import '../providers/notification_settings_provider.dart';
 import '../providers/quake_provider.dart';
 import 'sound_effect_service.dart';
+import 'location_service.dart';
 import 'background_service.dart';
 
 /// 通知服务
@@ -22,6 +25,21 @@ class NotificationService {
   final QuakeProvider _quakeProvider;
   final NotificationSettingsProvider _settings;
   final void Function(String) _playSound;
+  final bool _rustWindows;
+  Object? windowsRustError;
+  bool _watchingRustWindows = false;
+
+  factory NotificationService.forApplication(
+    QuakeProvider provider,
+    NotificationSettingsProvider settings, {
+    void Function(String)? playSound,
+  }) => NotificationService(
+    provider,
+    settings,
+    playSound: playSound,
+    requireRustWindows:
+        !kIsWeb && defaultTargetPlatform == TargetPlatform.windows,
+  );
 
   final Set<String> _focusedEventIds = <String>{};
   final Map<String, _EewSoundFlags> _eewSoundFlags = <String, _EewSoundFlags>{};
@@ -30,12 +48,104 @@ class NotificationService {
     this._quakeProvider,
     this._settings, {
     void Function(String)? playSound,
-  }) : _playSound =
+    bool requireRustWindows = false,
+    bool rustWindows = const bool.fromEnvironment(
+      'RQ_WINDOWS_RUST_FOREGROUND_NOTICES',
+    ),
+  }) : _rustWindows =
+           requireRustWindows ||
+           (rustWindows && _quakeProvider.supportsRustWindowsForegroundNotices),
+       _playSound =
            playSound ??
            ((key) {
              SoundEffectService().play(key);
            }) {
+    if (_rustWindows) {
+      try {
+        if (_settings.windowsRustError case final Object error) throw error;
+        if (!_quakeProvider.supportsRustWindowsForegroundNotices) {
+          throw StateError(
+            'Windows Rust foreground notification ABI unavailable',
+          );
+        }
+        _syncRustWindows();
+        _settings.addListener(_syncRustWindows);
+        LocationService().positionListenable.addListener(_syncRustWindows);
+        BackgroundService().mapUiVisibility.addListener(_syncRustWindows);
+        BackgroundService().windowsForegroundReadiness.addListener(
+          _syncRustWindows,
+        );
+        _watchingRustWindows = true;
+      } catch (error) {
+        if (!requireRustWindows) rethrow;
+        windowsRustError = error;
+        debugPrint('Windows Rust foreground notifications unavailable: $error');
+      }
+    }
     _quakeProvider.onUnifiedEventNotified = _handleEvent;
+  }
+
+  @visibleForTesting
+  bool get usesRustWindowsForegroundNotifications => _watchingRustWindows;
+
+  void _syncRustWindows() {
+    final backend = BackgroundService();
+    final position = LocationService().currentPosition;
+    _quakeProvider.configureWindowsForegroundNotices(
+      _postRustWindows,
+      backendReady: backend.windowsForegroundNotificationReady,
+      inBackground: backend.isInBackground,
+      receiver: position == null
+          ? null
+          : (lat: position.latitude, lng: position.longitude),
+      settings: {
+        'gameMode': _settings.gameMode,
+        'eew': _settings.onEew.notification,
+        'eewWarn': _settings.onEewWarn.notification,
+        'information': _settings.onReport.notification,
+      },
+    );
+  }
+
+  void _postRustWindows(NativeForegroundNotice post) {
+    final backend = BackgroundService();
+    if (backend.isInBackground) return;
+    final payload = post.windowsPayload;
+    if (payload != null) {
+      backend.postWindowsForegroundNotice(payload.title, payload.body);
+      return;
+    }
+    if (post.kind == NativeNoticeKind.eew) {
+      if (post.event.source == 'kmaEew') {
+        // This supported production class requires Rust-built text. Never
+        // recompute it in Dart if the running native build lacks the payload.
+        debugPrint('Windows Rust KMA EEW payload unavailable');
+        return;
+      }
+      final display = backend.formatDesktopEewNotice(
+        post.event,
+        _quakeProvider.estimatedIntensity,
+      );
+      backend.postWindowsForegroundNotice(display.title, display.body);
+    } else {
+      final event = post.event;
+      if (!event.isEew &&
+          ((event.useShindo &&
+                  (event.source == 'jmaEqlist' ||
+                      event.source == 'p2pJmaEqlist')) ||
+              (!event.useShindo && event.source == 'cencEqlist')) &&
+          !event.isJmaLpgm &&
+          !event.titleText.contains('遠地噴火') &&
+          event.volcanoEvent == null) {
+        debugPrint('Windows Rust ordinary observation payload unavailable');
+        return;
+      }
+      final display = UnifiedEventPresentation.fromEvent(event);
+      backend.postWindowsForegroundNotice(
+        display.title,
+        display.notificationBody,
+      );
+    }
   }
 
   void _handleEvent(UnifiedQuakeData event, bool isUpdate) {
@@ -73,7 +183,7 @@ class NotificationService {
       _focusEvent(event, eventKey);
     }
 
-    if (notify && !event.isReplay) {
+    if (!_rustWindows && notify && !event.isReplay) {
       BackgroundService().showEewSystemNotification(
         event,
         localIntensity: _quakeProvider.estimatedIntensity,
@@ -147,7 +257,7 @@ class NotificationService {
       _focusEvent(event, eventKey);
     }
 
-    if (settings.notification && !event.isReplay) {
+    if (!_rustWindows && settings.notification && !event.isReplay) {
       BackgroundService().showReportSystemNotification(event);
     }
   }
@@ -199,6 +309,15 @@ class NotificationService {
   }
 
   void dispose() {
+    if (_watchingRustWindows) {
+      BackgroundService().mapUiVisibility.removeListener(_syncRustWindows);
+      BackgroundService().windowsForegroundReadiness.removeListener(
+        _syncRustWindows,
+      );
+      _settings.removeListener(_syncRustWindows);
+      LocationService().positionListenable.removeListener(_syncRustWindows);
+      _quakeProvider.configureWindowsForegroundNotices(null);
+    }
     _quakeProvider.onUnifiedEventNotified = null;
     _focusedEventIds.clear();
     _eewSoundFlags.clear();

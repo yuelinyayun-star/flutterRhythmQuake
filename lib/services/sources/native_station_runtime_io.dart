@@ -27,7 +27,11 @@ final class NativeStationRuntime implements Finalizable {
     final generation = _generation;
     _preparedTree = settings['kind'] != 'palert';
     final config = {...settings, 'preparedTree': _preparedTree};
+    final orderedNied = settings['kind'] == 'nied_gif_shadow' &&
+        settings['testing'] == true &&
+        settings['niedGifPreparedFifo'] == true;
     var catalogueRevision = -1;
+    int? journalEpoch, journalSequence;
     final port = _port = ReceivePort();
     final encoded = jsonEncode(config);
     final bytes = encoded.toNativeUtf8();
@@ -64,6 +68,24 @@ final class NativeStationRuntime implements Finalizable {
           if (_api.postPAlert(_owner, catalogueRevision) != 0) {
             throw StateError('Native P-Alert UI delivery failed');
           }
+        }
+        return;
+      }
+      if (orderedNied) {
+        // A single wake drains the Rust FIFO. No Dart timer or source action.
+        while (generation == _generation && _owner != 0) {
+          final frame = _take(0);
+          if (frame == null) break;
+          if (frame['niedJournalEpoch'] case final int epoch) {
+            final sequence = frame['niedJournalSequence'] as int;
+            if (epoch != journalEpoch || sequence != journalSequence) {
+              journalEpoch = epoch;
+              journalSequence = sequence;
+              onFrame?.call(frame);
+            }
+            break; // one leased publication, advanced only by explicit ACK
+          }
+          onFrame?.call(frame);
         }
         return;
       }

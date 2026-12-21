@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:ffi';
+import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
 
@@ -13,17 +14,50 @@ import '../../utils/fe_regions.dart';
 import 'base_source.dart';
 import 'global_quake_first_report_filter.dart';
 import 'global_quake_intensity.dart';
+import 'native_global_quake_live_io.dart';
 import 'native_station_core_library_io.dart';
 import 'source_tcp_socket.dart';
 
 part 'global_quake_native_decoder.dart';
+
+typedef GlobalQuakeTcpConnect = Future<SourceTcpSocket> Function(
+  String host,
+  int port, {
+  required Duration timeout,
+});
 
 class GlobalQuakeService extends BaseSourceService {
   static final GlobalQuakeService _instance = GlobalQuakeService._internal();
 
   factory GlobalQuakeService() => _instance;
 
-  GlobalQuakeService._internal();
+  GlobalQuakeService._internal([
+    this._connectTransport = connectSourceTcpSocket,
+    this._legacyRetryForTest = false,
+    this._legacyControlForTest = false,
+    this._legacyInboundForTest = false,
+  ]);
+
+  @visibleForTesting
+  GlobalQuakeService.detached({
+    required GlobalQuakeTcpConnect connectTransport,
+    bool legacyRetryForTest = false,
+    bool legacyControlForTest = false,
+    bool legacyInboundForTest = false,
+  }) : this._internal(
+    connectTransport, legacyRetryForTest, legacyControlForTest, legacyInboundForTest,
+  );
+
+  final GlobalQuakeTcpConnect _connectTransport;
+  final bool _legacyRetryForTest;
+  final bool _legacyControlForTest;
+  final bool _legacyInboundForTest;
+  bool get _nativeInbound =>
+      Platform.isWindows && StationCoreLibrary.supported && !_legacyInboundForTest;
+  bool get _nativeControl =>
+      Platform.isWindows && StationCoreLibrary.supported && !_legacyControlForTest;
+  bool get _nativeRetry =>
+      Platform.isWindows && StationCoreLibrary.supported && !_legacyRetryForTest;
 
   static const enabledPreferenceKey = 'global_quake_bridge_enabled';
   static const primaryHostPreferenceKey = 'global_quake_primary_host';
@@ -47,6 +81,9 @@ class GlobalQuakeService extends BaseSourceService {
   final _stateController = StreamController<void>.broadcast();
   final _decoder = _JavaObjectStreamDecoder();
   final _firstReportMagnitudeFilter = GlobalQuakeFirstReportMagnitudeFilter();
+  GlobalQuakeNativeFirstReports? _liveFirstReports;
+  bool get _nativeLiveProjection =>
+      NativeGlobalQuakeLive.supported && NativeGlobalQuakeLive.selected;
 
   SourceTcpSocket? _socket;
   StreamSubscription<Uint8List>? _socketSub;
@@ -54,7 +91,7 @@ class GlobalQuakeService extends BaseSourceService {
   Timer? _reconnectTimer;
   bool _enabled = false;
   bool _manualClose = true;
-  bool _sentFirstHeartbeat = false;
+  int _heartbeatCursor = 0;
   SourceStatus _status = SourceStatus.disconnected;
   String? _lastError;
   String? _lastLog;
@@ -116,12 +153,17 @@ class GlobalQuakeService extends BaseSourceService {
 
   void configureFirstReportMagnitudeFilter(double threshold) {
     _firstReportMagnitudeFilter.configure(threshold);
+    _liveFirstReports?.configure(_firstReportMagnitudeFilter.threshold);
     _notifyState();
   }
 
   @override
   void connect() {
     if (_enabled && _status == SourceStatus.connected) return;
+    if (_nativeRetry) _GlobalQuakeRetry.requireAbi();
+    if (_nativeControl) _GlobalQuakeControl.requireAbi();
+    if (_nativeInbound) _GlobalQuakeInbound.requireAbi();
+    if (_nativeLiveProjection) NativeGlobalQuakeLive.requireAbi();
     _enabled = true;
     _manualClose = false;
     _lastError = null;
@@ -153,10 +195,10 @@ class GlobalQuakeService extends BaseSourceService {
       if (generation != _connectionGeneration || !_enabled || _manualClose) {
         return;
       }
-      _sentFirstHeartbeat = false;
+      _heartbeatCursor = 0;
       _lastLog = 'Connecting to ${endpoint.host}:${endpoint.port}';
       _notifyState();
-      final socket = await connectSourceTcpSocket(
+      final socket = await _connectTransport(
         endpoint.host,
         endpoint.port,
         timeout: const Duration(seconds: 10),
@@ -166,7 +208,9 @@ class GlobalQuakeService extends BaseSourceService {
         return;
       }
       _socket = socket;
-      socket.add(_handshakeBytes);
+      socket.add(
+        _nativeControl ? _GlobalQuakeControl.handshake() : _handshakeBytes,
+      );
       await socket.flush();
       if (generation != _connectionGeneration || !identical(socket, _socket)) {
         socket.destroy();
@@ -187,7 +231,7 @@ class GlobalQuakeService extends BaseSourceService {
           _lastError = error.toString();
           _setStatus(SourceStatus.error);
           unawaited(_closeSocket(null));
-          _scheduleReconnect(advanceEndpoint: true);
+          _scheduleReconnect();
         },
         onDone: () {
           if (generation != _connectionGeneration ||
@@ -198,7 +242,7 @@ class GlobalQuakeService extends BaseSourceService {
           _lastError = 'GlobalQuake socket closed';
           _setStatus(SourceStatus.disconnected);
           unawaited(_closeSocket(null));
-          _scheduleReconnect(advanceEndpoint: true);
+          _scheduleReconnect();
         },
         cancelOnError: true,
       );
@@ -212,7 +256,7 @@ class GlobalQuakeService extends BaseSourceService {
       _lastError = 'Connect ${endpoint.host}:${endpoint.port} failed: $e';
       _setStatus(SourceStatus.error);
       unawaited(_closeSocket(null));
-      _scheduleReconnect(advanceEndpoint: true);
+      _scheduleReconnect();
     }
   }
 
@@ -220,10 +264,13 @@ class GlobalQuakeService extends BaseSourceService {
     try {
       final objects = _decoder.add(bytes);
       for (final object in objects) {
-        if (object.className.endsWith('.HandshakeSuccessfulPacket')) {
+        final role = _nativeInbound
+            ? _GlobalQuakeInbound.classify(object.className)
+            : _GlobalQuakeInboundRole.legacy(object.className);
+        if (role == _GlobalQuakeInboundRole.handshake) {
           _lastLog = 'Handshake accepted by $activeHost:$activePort';
           _notifyState();
-        } else if (object.className.endsWith('.TerminationPacket')) {
+        } else if (role == _GlobalQuakeInboundRole.termination) {
           _lastError = 'GlobalQuake terminated: ${object.fields['cause']}';
           _setStatus(SourceStatus.error);
         } else if (object.className.endsWith('.HypocenterDataPacket')) {
@@ -239,7 +286,7 @@ class GlobalQuakeService extends BaseSourceService {
       _lastError = 'GlobalQuake parse error: $e';
       _setStatus(SourceStatus.error);
       unawaited(_closeSocket(null));
-      _scheduleReconnect(advanceEndpoint: true);
+      _scheduleReconnect();
     }
   }
 
@@ -282,17 +329,32 @@ class GlobalQuakeService extends BaseSourceService {
     final data = packet.fields['data'];
     if (data is! _JavaObject) return null;
 
-    final eventId = _uuidToString(data.fields['uuid']) ?? '';
+    final native = _nativeLiveProjection;
+    final eventId = (native
+        ? _liveUuid(data.fields['uuid'])
+        : _uuidToString(data.fields['uuid'])) ?? '';
     if (eventId.isEmpty) return null;
-    final revision = _asInt(data.fields['revisionID']) ?? 1;
-    final lat = _asDouble(data.fields['lat']);
-    final lon = _asDouble(data.fields['lon']);
-    final depth = _asDouble(data.fields['depth']) ?? -1;
-    final magnitude = _asDouble(data.fields['magnitude']) ?? -1;
-    final filterDecision = _firstReportMagnitudeFilter.evaluate(
-      eventId: eventId,
-      magnitude: magnitude,
-    );
+    var revision = _asInt(data.fields['revisionID']) ?? 1;
+    var lat = _asDouble(data.fields['lat']);
+    var lon = _asDouble(data.fields['lon']);
+    var depth = _asDouble(data.fields['depth']) ?? -1;
+    var magnitude = _asDouble(data.fields['magnitude']) ?? -1;
+    final facts = native ? NativeGlobalQuakeLive.command('product',{
+      'revision':revision,'lat':lat?.toString(),'lon':lon?.toString(),
+      'depth':depth.toString(),'magnitude':magnitude.toString(),
+    }) as Map : null;
+    if (facts != null) {
+      revision = facts['revision'] as int;
+      lat = double.tryParse(facts['lat'] as String? ?? '');
+      lon = double.tryParse(facts['lon'] as String? ?? '');
+      depth = double.parse(facts['depth'] as String);
+      magnitude = double.parse(facts['magnitude'] as String);
+    }
+    final filterDecision = native
+        ? (_liveFirstReports ??= GlobalQuakeNativeFirstReports(
+            _firstReportMagnitudeFilter.threshold,
+          )).evaluate(eventId, magnitude)
+        : _firstReportMagnitudeFilter.evaluate(eventId:eventId,magnitude:magnitude);
     if (filterDecision.isFirstReceivedReport &&
         _firstReportMagnitudeFilter.threshold > 0) {
       _lastLog = filterDecision.allowed
@@ -302,17 +364,26 @@ class GlobalQuakeService extends BaseSourceService {
     }
     if (!filterDecision.allowed) return null;
     final region = data.fields['region']?.toString().trim();
-    final originInstant = _fromEpochMs(data.fields['origin']);
-    final reportInstant = _fromEpochMs(data.fields['lastUpdate']);
+    final originInstant = native
+        ? _liveEpoch(data.fields['origin']) : _fromEpochMs(data.fields['origin']);
+    final reportInstant = native
+        ? _liveEpoch(data.fields['lastUpdate']) : _fromEpochMs(data.fields['lastUpdate']);
     final timeZone = DateTime.now().timeZoneOffset.inMinutes ~/ 60;
     final originTime = originInstant?.toLocal();
     final reportTime = reportInstant?.toLocal();
-    final quality = _qualitySummary(packet.fields['advancedHypocenterData']);
+    final quality = native
+        ? _liveQuality(packet.fields['advancedHypocenterData'])
+        : _qualitySummary(packet.fields['advancedHypocenterData']);
     final hypocenter = _localizedRegion(lat, lon, region);
     final maxPga = _asDouble(data.fields['maxPGA']);
-    final maxIntensity = GlobalQuakeIntensity.mmiLevelFromPga(
-      maxPga ?? double.nan,
-    );
+    final intensity = native
+        ? NativeGlobalQuakeLive.command('intensity', {'pga':maxPga?.toString()}) as Map
+        : null;
+    final maxIntensity = intensity == null
+        ? GlobalQuakeIntensity.mmiLevelFromPga(maxPga ?? double.nan)
+        : intensity['maxIntensity'] as int;
+    final reportLabel = facts == null ? '第$revision报' : facts['report'] as String;
+    final shouldWarn = facts == null ? magnitude >= 5.5 : facts['warn'] as bool;
     final raw = QuakeMessage(
       source: QuakeSourceType.usgs,
       eventId: eventId,
@@ -327,10 +398,10 @@ class GlobalQuakeService extends BaseSourceService {
       infoTypeName: 'GlobalQuake 地震预警',
       reviewType: quality,
       isInfoEvent: false,
-      isWarn: magnitude >= 5.5,
+      isWarn: shouldWarn,
       maxIntensity: maxIntensity,
       reportNumber: revision,
-      reportNumText: '第$revision报',
+      reportNumText: reportLabel,
     );
 
     return UnifiedQuakeData(
@@ -340,10 +411,10 @@ class GlobalQuakeService extends BaseSourceService {
       isEew: true,
       timeZone: timeZone,
       titleText: 'GlobalQuake 地震预警',
-      reportNumText: '第$revision报',
+      reportNumText: reportLabel,
       useShindo: false,
       maxIntensity: maxIntensity.toString(),
-      className: _classNameForIntensity(maxIntensity),
+      className: intensity == null ? _classNameForIntensity(maxIntensity) : intensity['className'] as String,
       hypocenter: hypocenter,
       originTime: originTime,
       reportTime: reportTime,
@@ -352,7 +423,7 @@ class GlobalQuakeService extends BaseSourceService {
       depthText: _depthText(depth, quality),
       lat: lat,
       lng: lon,
-      isWarn: magnitude >= 5.5,
+      isWarn: shouldWarn,
       isFinal: false,
       apiTypeLabel: 'GlobalQuake',
       rawEvent: raw,
@@ -363,23 +434,32 @@ class GlobalQuakeService extends BaseSourceService {
 
   void _startHeartbeat() {
     _heartbeatTimer?.cancel();
-    _heartbeatTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+    final interval = _nativeControl
+        ? _GlobalQuakeControl.interval()
+        : const Duration(seconds: 10);
+    _heartbeatTimer = Timer.periodic(interval, (_) {
       final socket = _socket;
       if (socket == null) return;
-      socket.add(
-        _sentFirstHeartbeat ? _nextHeartbeatBytes : _firstHeartbeatBytes,
-      );
-      _sentFirstHeartbeat = true;
+      final (packet, nextCursor) = _nativeControl
+          ? _GlobalQuakeControl.heartbeat(_heartbeatCursor)
+          : (_heartbeatCursor != 0 ? _nextHeartbeatBytes : _firstHeartbeatBytes, 1);
+      socket.add(packet);
+      _heartbeatCursor = nextCursor;
     });
   }
 
-  void _scheduleReconnect({required bool advanceEndpoint}) {
-    if (_manualClose || !_enabled) return;
-    if (advanceEndpoint) {
-      _endpointIndex = (_endpointIndex + 1) % _endpoints.length;
-    }
+  void _scheduleReconnect() {
+    final count = _endpoints.length;
+    final plan = _nativeRetry
+        ? _GlobalQuakeRetry.plan(_enabled, _manualClose, _endpointIndex, count)
+        : (!_enabled || _manualClose)
+            ? null
+            : ((_endpointIndex + 1) % count, const Duration(seconds: 5));
+    if (plan == null) return;
+    final (nextEndpoint, delay) = plan;
+    _endpointIndex = nextEndpoint;
     _reconnectTimer?.cancel();
-    _reconnectTimer = Timer(const Duration(seconds: 5), () {
+    _reconnectTimer = Timer(delay, () {
       if (_enabled && !_manualClose) {
         _setStatus(SourceStatus.connecting);
         unawaited(_connect());
@@ -406,6 +486,30 @@ class GlobalQuakeService extends BaseSourceService {
       _setStatus(nextStatus);
     }
     await subscription?.cancel();
+  }
+
+  String? _liveUuid(dynamic value) {
+    if (value is! _JavaObject) return null;
+    return NativeGlobalQuakeLive.command('uuid',{
+      'high':_asInt(value.fields['mostSigBits']),
+      'low':_asInt(value.fields['leastSigBits']),
+    }) as String?;
+  }
+
+  DateTime? _liveEpoch(dynamic value) {
+    final millis = NativeGlobalQuakeLive.command('stamp', {'millis':_asInt(value)}) as int?;
+    return millis == null ? null : DateTime.fromMillisecondsSinceEpoch(millis,isUtc:true);
+  }
+
+  String? _liveQuality(dynamic advanced) {
+    if (advanced is! _JavaObject) return null;
+    final quality = advanced.fields['qualityData'];
+    if (quality is! _JavaObject) return null;
+    return NativeGlobalQuakeLive.command('quality',{
+      for (final key in ['errOrigin','errDepth','errNS','errEW','pct'])
+        key:_asDouble(quality.fields[key])?.toString(),
+      'stations':_asInt(quality.fields['stations']),
+    }) as String?;
   }
 
   String? _qualitySummary(dynamic advanced) {
@@ -566,6 +670,8 @@ class GlobalQuakeService extends BaseSourceService {
   @override
   void dispose() {
     disconnect();
+    _liveFirstReports?.dispose();
+    _liveFirstReports = null;
     _stateController.close();
     super.dispose();
   }
@@ -970,4 +1076,101 @@ class _JavaBlockData {
 
 class _NeedMore implements Exception {
   const _NeedMore();
+}
+
+abstract final class _GlobalQuakeRetry {
+  static final _plan = StationCoreLibrary.library.lookupFunction<
+    Int32 Function(Uint8, Uint8, Uint8, Uint8),
+    int Function(int, int, int, int)
+  >('rq_gq_reconnect_plan_v1');
+
+  static void requireAbi() {
+    try {
+      _plan;
+    } on ArgumentError catch (error) {
+      throw StateError('Required native GlobalQuake reconnect ABI unavailable: $error');
+    }
+  }
+
+  static (int, Duration)? plan(bool enabled, bool closed, int index, int count) {
+    final packed = _plan(enabled ? 1 : 0, closed ? 1 : 0, index, count);
+    if (packed == -1) return null;
+    if (packed < 0) throw StateError('Native GlobalQuake reconnect plan rejected');
+    return (packed & 0xff, Duration(milliseconds: packed >> 8));
+  }
+}
+
+abstract final class _GlobalQuakeControl {
+  static final _bytes = StationCoreLibrary.library.lookupFunction<
+    Pointer<Uint8> Function(Uint8, Uint8, Pointer<Size>, Pointer<Uint8>),
+    Pointer<Uint8> Function(int, int, Pointer<Size>, Pointer<Uint8>)
+  >('rq_gq_control_packet_v1');
+  static final _intervalMs = StationCoreLibrary.library.lookupFunction<
+    Uint32 Function(),
+    int Function()
+  >('rq_gq_heartbeat_interval_ms_v1');
+
+  static void requireAbi() {
+    try {
+      _bytes;
+      _intervalMs;
+    } on ArgumentError catch (error) {
+      throw StateError('Required native GlobalQuake control ABI unavailable: $error');
+    }
+  }
+
+  static Duration interval() => Duration(milliseconds: _intervalMs());
+  static Uint8List handshake() => _packet(0, 0).$1;
+  static (Uint8List, int) heartbeat(int cursor) => _packet(1, cursor);
+
+  static (Uint8List, int) _packet(int command, int cursor) {
+    final len = StationCoreBuffer(sizeOf<Size>());
+    final next = StationCoreBuffer(sizeOf<Uint8>());
+    try {
+      final size = len.pointer.cast<Size>();
+      final token = next.pointer.cast<Uint8>();
+      final data = _bytes(command, cursor, size, token);
+      if (data == nullptr) throw StateError('Native GlobalQuake control packet rejected');
+      return (Uint8List.fromList(data.asTypedList(size.value)), token.value);
+    } finally {
+      len.dispose();
+      next.dispose();
+    }
+  }
+}
+
+enum _GlobalQuakeInboundRole {
+  other, handshake, termination;
+
+  static _GlobalQuakeInboundRole legacy(String className) {
+    if (className.endsWith('.HandshakeSuccessfulPacket')) return handshake;
+    if (className.endsWith('.TerminationPacket')) return termination;
+    return other;
+  }
+}
+
+abstract final class _GlobalQuakeInbound {
+  static final _classify = StationCoreLibrary.library.lookupFunction<
+    Uint8 Function(Pointer<Uint8>, Size),
+    int Function(Pointer<Uint8>, int)
+  >('rq_gq_inbound_control_v1');
+
+  static void requireAbi() {
+    try {
+      _classify;
+    } on ArgumentError catch (error) {
+      throw StateError('Required native GlobalQuake inbound ABI unavailable: $error');
+    }
+  }
+
+  static _GlobalQuakeInboundRole classify(String className) {
+    final bytes = utf8.encode(className);
+    final buffer = StationCoreBuffer(bytes.length);
+    try {
+      buffer.pointer.asTypedList(bytes.length).setAll(0, bytes);
+      return _GlobalQuakeInboundRole.values[_classify(buffer.pointer, bytes.length)];
+    } finally {
+      buffer.dispose();
+    }
+  }
 }

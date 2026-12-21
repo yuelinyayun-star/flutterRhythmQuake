@@ -33,6 +33,20 @@ class StationHistoryFrame {
     _validateDetection(this.snapshot['detection']);
   }
 
+  /// Materialize a frame already validated by the native replay file owner.
+  StationHistoryFrame.fromNativeReplayIndex({
+    required int receivedMicros,
+    required Map<String, dynamic> snapshot,
+    required Map<String, dynamic>? originalJson,
+  }) : receivedAt = DateTime.fromMicrosecondsSinceEpoch(
+         receivedMicros,
+         isUtc: true,
+       ),
+       snapshot = snapshotSourcePayload(snapshot),
+       originalJson = originalJson == null
+           ? null
+           : snapshotSourcePayload(originalJson);
+
   static void _validateDetection(dynamic detection) {
     if (detection == null) return;
     if (detection is! Map ||

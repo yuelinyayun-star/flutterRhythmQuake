@@ -1,5 +1,6 @@
 //! Original UTF-8/UTF-16 JSON to an owned tree, without field selection.
 mod ingress;
+mod nied_metadata;
 #[path = "packed_replay.rs"]
 mod packed_replay;
 mod palert_values;
@@ -1016,6 +1017,95 @@ pub unsafe extern "C" fn rq_api_json_decode_utf8(
     unsafe { decode_api::<true>(owner, input.cast(), length, output, size) }
 }
 
+impl Tree {
+    fn equals_ascii(&self, id: u32, text: &[u8]) -> bool {
+        let node = &self.nodes[id as usize];
+        let start = node.aux as usize;
+        let len = node.bits as usize;
+        len == text.len() && match node.tag {
+            5 => self.strings[start..start + len].iter()
+                .copied().eq(text.iter().map(|unit| u16::from(*unit))),
+            11 => &self.strings8[start..start + len] == text,
+            _ => false,
+        }
+    }
+
+    // PackedSourceJson uses the last occurrence of a key.
+    fn root_type_id(&self) -> Option<u32> {
+        let root = self.nodes.first()?;
+        if root.tag != 7 {
+            return None;
+        }
+        let start = root.aux as usize;
+        self.children[start..start + root.bits as usize]
+            .chunks_exact(2)
+            .rev()
+            .find(|pair| self.equals_ascii(pair[0], b"type"))
+            .map(|pair| pair[1])
+    }
+}
+
+fn wolfx_envelope_kind(tree: &Tree) -> u32 {
+    // Order is the WolfxRoute ABI. Missing, null and empty type all use CWA.
+    const TYPES: [&[u8]; 12] = [
+        b"heartbeat", b"pong", b"jma_eew", b"cenc_eew", b"cwa_eew", b"fj_eew",
+        b"cq_eew", b"sc_eew", b"cenc_eqlist", b"jma_eqlist", b"jma_tsunami",
+        b"jma_special_eq",
+    ];
+    if !matches!(tree.nodes.first(), Some(root) if root.tag == 7) {
+        return 0;
+    }
+    let Some(id) = tree.root_type_id() else {
+        return 5;
+    };
+    if tree.nodes[id as usize].tag == 0 || tree.equals_ascii(id, b"") {
+        return 5;
+    }
+    TYPES.iter().position(|name| tree.equals_ascii(id, name))
+        .map_or(0, |index| index as u32 + 1)
+}
+
+/// # Safety
+/// The caller owns the live JSON decoder for this synchronous read.
+#[no_mangle]
+pub unsafe extern "C" fn rq_wolfx_envelope_kind(owner: *const c_void) -> u32 {
+    let Some(tree) = (unsafe { owner.cast::<Tree>().as_ref() }) else {
+        return u32::MAX;
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wolfx_envelope_kind(tree)))
+        .unwrap_or(u32::MAX)
+}
+
+fn whews_envelope_kind(tree: &Tree) -> u32 {
+    let Some(root) = tree.nodes.first() else {
+        return 0;
+    };
+    match root.tag {
+        6 | 8 | 9 | 10 => 2, // Batch, including the packed numeric-array forms.
+        7 => {
+            match tree.root_type_id() {
+                Some(id) if tree.equals_ascii(id, b"heartbeat") => 3,
+                Some(id) if tree.equals_ascii(id, b"pong") => 4,
+                _ => 1, // Ordinary message. Legacy authorization stays upstream.
+            }
+        }
+        _ => 0, // Scalar, not a liveness signal.
+    }
+}
+
+/// Reads the result of a successful generic API decode on the same owner.
+/// Neither parses the input again nor rewrites the returned DTO.
+/// # Safety
+/// owner must be a live station JSON handle, used only on its owner thread.
+#[no_mangle]
+pub unsafe extern "C" fn rq_whews_envelope_kind(owner: *const c_void) -> u32 {
+    let Some(tree) = (unsafe { owner.cast::<Tree>().as_ref() }) else {
+        return u32::MAX;
+    };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| whews_envelope_kind(tree)))
+        .unwrap_or(u32::MAX)
+}
+
 #[no_mangle]
 pub extern "C" fn rq_json_envelope_abi_version() -> u32 {
     1
@@ -1162,6 +1252,46 @@ pub unsafe extern "C" fn rq_station_json_destroy(owner: *mut c_void) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wolfx_routes_preserve_the_last_type_and_cwa_default() {
+        for (input, expected) in [
+            ("[]", 0),
+            ("{}", 5),
+            (r#"{"type":null}"#, 5),
+            (r#"{"type":""}"#, 5),
+            (r#"{"type":123}"#, 0),
+            (r#"{"type":"heartbeat","type":"cenc_eew"}"#, 4),
+            (r#"{"type":"jma\u005feew"}"#, 3),
+            (r#"{"type":"jma_special_eq"}"#, 12),
+        ] {
+            let mut tree = Tree::default();
+            tree.decode_input::<_, false>(input.as_bytes()).unwrap();
+            assert_eq!(wolfx_envelope_kind(&tree), expected, "{input}");
+            let units = input.encode_utf16().collect::<Vec<_>>();
+            tree.decode_input::<_, false>(&units).unwrap();
+            assert_eq!(wolfx_envelope_kind(&tree), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn whews_envelope_dispatch_uses_last_type_in_same_owned_tree() {
+        for (input, expected) in [
+            ("null", 0),
+            ("[1,2]", 2),
+            ("[]", 2),
+            (r#"{"type":"heartbeat","type":"pong"}"#, 4),
+            (r#"{"type":"heartbeat"}"#, 3),
+            (r#"{"type":[]} "#, 1),
+        ] {
+            let mut tree = Tree::default();
+            tree.decode_input::<_, false>(input.as_bytes()).unwrap();
+            assert_eq!(whews_envelope_kind(&tree), expected, "{input}");
+            let units = input.encode_utf16().collect::<Vec<_>>();
+            tree.decode_input::<_, false>(&units).unwrap();
+            assert_eq!(whews_envelope_kind(&tree), expected, "{input}");
+        }
+    }
+
     #[test]
     fn generic_api_mode_has_no_station_number_pool_and_preserves_units() {
         let text = "{\"日本🌏\":[1,1.0,-0.0],\"nested\":[[1,2],{\"x\":3}]}";

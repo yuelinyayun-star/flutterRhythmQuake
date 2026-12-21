@@ -1,6 +1,8 @@
 import 'package:latlong2/latlong.dart' show LatLng;
 import 'quake_message.dart';
 import '../services/native_dyfi_grid.dart';
+import '../services/sources/native_usgs_dyfi_http_stub.dart'
+    if (dart.library.io) '../services/sources/native_usgs_dyfi_http_io.dart';
 
 /// Preferred native DYFI product. CDI is retained in its upstream scale.
 class UsgsDyfiProduct {
@@ -35,14 +37,17 @@ class UsgsDyfiProduct {
     final raw = products is Map ? products['dyfi'] : null;
     if (raw is! List || raw.isEmpty) return null;
     num number(Object? v) => num.tryParse('$v') ?? 0;
+    int compare(num a, num b) => NativeUsgsDyfiHttp.enabled
+        ? NativeUsgsDyfiHttp.productCompare(a, b)
+        : a.compareTo(b);
     final sorted = raw.whereType<Map>().toList()
       ..sort((a, b) {
-        final weight = number(
-          b['preferredWeight'],
-        ).compareTo(number(a['preferredWeight']));
+        final weight = compare(
+          number(b['preferredWeight']), number(a['preferredWeight']),
+        );
         return weight != 0
             ? weight
-            : number(b['updateTime']).compareTo(number(a['updateTime']));
+            : compare(number(b['updateTime']), number(a['updateTime']));
       });
     if (sorted.isEmpty || sorted.first['status'] != 'UPDATE') return null;
     final product = sorted.first;
@@ -68,8 +73,11 @@ class UsgsDyfiProduct {
     ]);
     final max = double.tryParse('${p['maxmmi']}');
     final count = int.tryParse('${p['numResp'] ?? p['num-responses']}');
-    if ((max != null && (!max.isFinite || (max != 0 && max < 1) || max > 12)) ||
-        (count != null && count < 0)) {
+    final validValues = NativeUsgsDyfiHttp.enabled
+        ? NativeUsgsDyfiHttp.validProductValues(max, count)
+        : !((max != null && (!max.isFinite || (max != 0 && max < 1) || max > 12)) ||
+            (count != null && count < 0));
+    if (!validValues) {
       throw const FormatException('USGS DYFI values');
     }
     return UsgsDyfiProduct(

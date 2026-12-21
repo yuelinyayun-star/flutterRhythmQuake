@@ -12,6 +12,7 @@ import 'api_json_decoder.dart';
 // loop) preserves wire order without making small EEWs wait for a JMA HTTP list.
 typedef WolfxIngressFrame = ({
   String type,
+  WolfxRoute route,
   Map<String,dynamic>? payload,
   String raw,
   TransferableTypedData? listBytes,
@@ -77,13 +78,14 @@ class HostedWolfxIngress {
     input.listen((dynamic req) {
       final (serial, cenc, raw) = req as (int,bool,String);
       try {
-        final data = MapDragTrace.measure('RQ/wolfx.owner.decode', () => decodeApiJson(raw));
-        if (data is! Map<String,dynamic>) return;
+        final frame = MapDragTrace.measure('RQ/wolfx.owner.decode', () => decodeWolfxSocketFrame(raw));
+        if (frame == null) return;
+        final data = frame.body;
         final type = data['type']?.toString() ?? '';
         TransferableTypedData? listBytes;
         Map<String,dynamic>? first, payload;
-        if (type == 'cenc_eqlist' || type == 'jma_eqlist') {
-          final isCenc = type == 'cenc_eqlist';
+        if (frame.route == WolfxRoute.cencList || frame.route == WolfxRoute.jmaList) {
+          final isCenc = frame.route == WolfxRoute.cencList;
           if (isCenc) {
             if (lastSerial != serial || loggedCenc != raw) {
               print('RAW >> Wolfx cenc_eqlist: $data'); loggedCenc=raw;
@@ -102,7 +104,7 @@ class HostedWolfxIngress {
         } else {
           payload = plainCatalogueValue(data) as Map<String,dynamic>;
         }
-        root.send((serial, (type:type,payload:payload,raw:raw,
+        root.send((serial, (type:type,route:frame.route,payload:payload,raw:raw,
             listBytes:listBytes,firstEntry:first)));
       } catch(e, st) {
         root.send(('badFrame', '$e\n$st'));

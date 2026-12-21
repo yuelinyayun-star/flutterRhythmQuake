@@ -1,6 +1,6 @@
 abstract final class NativeWindowsTts {
   static bool get supported => false;
-  static int get outputs => 0;
+  static Future<int> get outputs async => 0;
 
   static Future<Map<String, dynamic>> probe() =>
       throw UnsupportedError('Windows speech detection is unavailable');
@@ -13,5 +13,6 @@ abstract final class NativeWindowsTts {
     required String voice,
   }) => throw UnsupportedError('Windows SAPI synthesis is unavailable');
 
-  static int abort() => 0;
+  static Future<int> cancelActive() async => 0;
+  static Future<int> abort() async => 0;
 }

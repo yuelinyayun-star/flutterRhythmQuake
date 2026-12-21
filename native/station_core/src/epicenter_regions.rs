@@ -109,7 +109,7 @@ fn china_place(lat: f64, lon: f64) -> Option<&'static str> {
     }
 }
 
-fn epicenter(lat: f64, lon: f64) -> Option<&'static str> {
+pub(crate) fn epicenter(lat: f64, lon: f64) -> Option<&'static str> {
     if let Some(domestic) = japan_sea_regions::lookup(lat, lon, true) {
         return Some(domestic);
     }
@@ -120,6 +120,52 @@ fn epicenter(lat: f64, lon: f64) -> Option<&'static str> {
             .or(Some(province));
     }
     east_asia_regions::lookup(lat, lon)
+}
+
+include!(concat!(env!("OUT_DIR"), "/fe_regions.rs"));
+
+/// Exact original FE English table match for reports without coordinates.
+pub(crate) fn translate_fe_english(name: &str) -> Option<&'static str> {
+    let normalized = name.to_uppercase().split(|c: char| matches!(c,
+        '\u{0009}'..='\u{000d}' | ' ' | '\u{00a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' |
+        '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}'))
+        .filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
+    let id = FE_ENGLISH.iter().rposition(|label| *label == normalized)?;
+    let label = *FE_NAMES.get(id)?;
+    Some(if label == "\u{97e9}\u{56fd}" { "\u{671d}\u{9c9c}\u{534a}\u{5c9b}\u{5357}\u{90e8}" } else { label })
+}
+
+pub(crate) fn kma_fe_name(lat: f64, lng: f64, native_detail_ready: bool) -> Option<&'static str> {
+    if !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lng)
+        || (lat == 0.0 && lng == 0.0)
+    {
+        return None;
+    }
+    if native_detail_ready {
+        if let Some(detailed) =
+            epicenter(lat, lng).filter(|name| !name.is_empty())
+        {
+            return Some(detailed);
+        }
+    }
+    global_fe_base(lat, lng)
+}
+
+// Base FE names are valid at (0, 0); callers such as KMA may reject it.
+pub(crate) fn global_fe_base(lat: f64, lng: f64) -> Option<&'static str> {
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lng) {
+        return None;
+    }
+    let row = (lat + 90.0).floor().clamp(0.0, 179.0) as usize;
+    let col = (lng + 180.0).floor().clamp(0.0, 359.0) as usize;
+    let id = usize::from(*FE_GRID.get(row * 360 + col)?).checked_sub(1)?;
+    let name = *FE_NAMES.get(id)?;
+    Some(if name == "韩国" {
+        "朝鲜半岛南部"
+    } else {
+        name
+    })
 }
 
 #[no_mangle]

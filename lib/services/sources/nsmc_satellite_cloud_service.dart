@@ -1,4 +1,12 @@
+import 'weather_native_abi_guard.dart';
+import '../web_rust_weather_gate_stub.dart'
+    if (dart.library.js_interop) '../web_rust_weather_gate_web.dart';
+import 'native_nsmc_live_stub.dart'
+    if (dart.library.io) 'native_nsmc_live_io.dart'
+    if (dart.library.js_interop) 'native_nsmc_live_web.dart'
+    as native;
 import 'hosted_aux_parse.dart';
+
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
@@ -6,6 +14,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart'
     show debugPrint, visibleForTesting, VoidCallback;
 import 'package:http/http.dart' as http;
+
 import '../native_nsmc_image.dart';
 import '../native_weather_playback_catalog.dart';
 
@@ -25,8 +34,9 @@ class NsmcSatelliteCloudFrame {
 }
 
 class NsmcSatelliteCloudService {
-  static List<Map<String, dynamic>> _catalog(Uint8List bytes) =>
-      NativeWeatherPlaybackCatalog.parse(4, bytes);
+  static List<Map<String, dynamic>> _catalog(Uint8List bytes) => native.selected
+      ? native.catalog(bytes)
+      : NativeWeatherPlaybackCatalog.parse(4, bytes);
   static final _instance = NsmcSatelliteCloudService._(http.Client());
   factory NsmcSatelliteCloudService() => _instance;
   NsmcSatelliteCloudService._(this._client);
@@ -58,6 +68,11 @@ class NsmcSatelliteCloudService {
 
   void start({Duration interval = refreshInterval}) {
     if (_started) return;
+    if (native.selected && !webRustWeatherAvailable('__rqNsmcLiveWasm')) return;
+    if (native.selected &&
+        !weatherNativeAbiReady('NSMC satellite', native.requireAbi)) {
+      return;
+    }
     _started = true;
     if (_latestFrame != null) _frames.add(_latestFrame);
     _timer = Timer.periodic(interval, (_) => unawaited(fetchNow()));
@@ -89,16 +104,43 @@ class NsmcSatelliteCloudService {
         final session = _session;
         try {
           final response = await _client
-              .get(sourceUri(Uri.parse(targetTimesUrl)))
-              .timeout(const Duration(seconds: 20));
-          if (!_started || session != _session) continue;
-          if (response.statusCode != 200) continue;
+              .get(
+                sourceUri(
+                  Uri.parse(
+                    native.selected ? native.plan(0) as String : targetTimesUrl,
+                  ),
+                ),
+              )
+              .timeout(
+                Duration(seconds: native.selected ? native.policy(1) : 20),
+              );
+          if (native.selected
+              ? native.policy(
+                      3,
+                      _started ? 1 : 0,
+                      session == _session ? 1 : 0,
+                    ) ==
+                    0
+              : !_started || session != _session)
+            continue;
+          if (native.selected
+              ? native.policy(2, response.statusCode) == 0
+              : response.statusCode != 200)
+            continue;
           final catalog = await HostedAuxParse.run(
             'nsmcCatalog',
             response.bodyBytes,
             _catalog,
           );
-          if (!_started || session != _session) continue;
+          if (native.selected
+              ? native.policy(
+                      3,
+                      _started ? 1 : 0,
+                      session == _session ? 1 : 0,
+                    ) ==
+                    0
+              : !_started || session != _session)
+            continue;
           final time = catalog.isEmpty
               ? null
               : DateTime.fromMillisecondsSinceEpoch(
@@ -106,7 +148,15 @@ class NsmcSatelliteCloudService {
                   isUtc: true,
                 );
           if (time == null ||
-              (_latestFrame != null && !time.isAfter(_latestFrame!.time))) {
+              (_latestFrame != null &&
+                  (native.selected
+                      ? native.policy(
+                              4,
+                              time.millisecondsSinceEpoch,
+                              _latestFrame!.time.millisecondsSinceEpoch,
+                            ) ==
+                            0
+                      : !time.isAfter(_latestFrame!.time)))) {
             continue;
           }
           _latestFrame = NsmcSatelliteCloudFrame.tiles(time: time);
@@ -152,6 +202,13 @@ Uri nsmcSatelliteImageUri(DateTime time) {
       .toIso8601String()
       .replaceAll(RegExp(r'[-:T]'), '')
       .substring(0, 12);
+  if (native.selected) {
+    final plan = native.plan(1, stamp) as List<dynamic>;
+    return Uri.https(plan[0] as String, plan[1] as String, {
+      for (final pair in plan[2] as List<dynamic>)
+        pair[0] as String: pair[1] as String,
+    });
+  }
   return Uri.https('data.nsmc.org.cn', '/NSMCAPI/v1/nsmc/image/wms/compose', {
     'layers': 'GEOS_IRX',
     'datetime': stamp,

@@ -5,6 +5,10 @@ import 'package:flutter/services.dart';
 import 'package:latlong2/latlong.dart';
 
 import '../core/utils/quake_time.dart';
+import '../services/native_sasmex_instant_wave_stub.dart'
+    if (dart.library.io) '../services/native_sasmex_instant_wave_io.dart';
+import '../services/native_sasmex_state_mask_stub.dart'
+    if (dart.library.io) '../services/native_sasmex_state_mask_io.dart';
 import 'unified_quake_data.dart';
 
 /// Display model used by the reference website, never source measurements.
@@ -29,6 +33,39 @@ class SasmexMapAnimation {
   static double cameraRadiusKm(double elapsedSeconds, {required bool severe}) {
     if (elapsedSeconds < 0 || elapsedSeconds >= (severe ? 300 : 180)) return 0;
     return math.max(.5, (math.min(elapsedSeconds, 243) + 7) * 8);
+  }
+
+  /// The common CPU/GPU wave layer keeps its original time input and painter.
+  static ({double pRadiusKm, double sRadiusKm})? waveRadiiAt(
+    LatLng center,
+    double elapsed, {
+    required bool severe,
+    required bool cancelled,
+    bool? useNative,
+  }) {
+    if (useNative ?? NativeSasmexInstantWave.supported) {
+      return NativeSasmexInstantWave.wave(elapsed, severe, cancelled);
+    }
+    if (cancelled || cameraRadiusKm(elapsed, severe: severe) <= 0) {
+      return null;
+    }
+    final old = SasmexMapAnimation(center, elapsed, severe);
+    return (
+      pRadiusKm: old.pRadiusMeters / 1000,
+      sRadiusKm: old.sRadiusMeters / 1000,
+    );
+  }
+
+  static double instantaneousCameraRadiusKm(
+    double elapsed, {
+    required bool severe,
+    required bool cancelled,
+    bool? useNative,
+  }) {
+    if (useNative ?? NativeSasmexInstantWave.supported) {
+      return NativeSasmexInstantWave.camera(elapsed, severe, cancelled);
+    }
+    return cancelled ? 0 : cameraRadiusKm(elapsed, severe: severe);
   }
 
   static SasmexMapAnimation? at(UnifiedQuakeData event, DateTime now) {
@@ -95,14 +132,17 @@ class SasmexStateGeometry {
 /// No online status, intensity, default hypocenter or event values are added.
 class SasmexMapCatalog {
   final List<SasmexStateGeometry> states;
-  const SasmexMapCatalog(this.states);
+  final bool _bundledAsset;
+  const SasmexMapCatalog(this.states) : _bundledAsset = false;
+  const SasmexMapCatalog._bundled(this.states) : _bundledAsset = true;
 
   static Future<SasmexMapCatalog>? _cached;
   static Future<SasmexMapCatalog> load() => _cached ??= _load();
   static Future<SasmexMapCatalog> _load() async {
-    return decode(
+    final catalog = decode(
       await rootBundle.loadString('assets/maps/mexico_states.geojson'),
     );
+    return SasmexMapCatalog._bundled(catalog.states);
   }
 
   static SasmexMapCatalog decode(String geojson) {
@@ -131,6 +171,45 @@ class SasmexMapCatalog {
       );
     }
     return SasmexMapCatalog(states);
+  }
+
+  ({SasmexStateGeometry state, bool severe})? maskFor(
+    UnifiedQuakeData event,
+    DateTime now, {
+    bool? useNative,
+  }) {
+    if (_bundledAsset && (useNative ?? NativeSasmexStateMask.supported)) {
+      final raw = event.sourcePayload;
+      final selection = NativeSasmexStateMask.at(
+        names: {
+          for (final key in const ['region', 'place', 'location'])
+            key: raw?[key]?.toString(),
+          if (raw?['severity'] case final String severity) 'severity': severity,
+        },
+        flags:
+            (event.source == 'sasmex' ? 1 : 0) |
+            (event.isEew ? 2 : 0) |
+            (event.isHistory ? 4 : 0) |
+            (event.isCanceled ? 8 : 0),
+        nowUs: now.toUtc().microsecondsSinceEpoch,
+        originUs: event.originTime == null
+            ? null
+            : QuakeTime.unifiedInstantUtc(event).microsecondsSinceEpoch,
+        replayOffsetUs: event.replayClockOffset.inMicroseconds,
+        lat: event.lat,
+        lng: event.lng,
+      );
+      if (selection == null) return null;
+      if (selection.index >= states.length) {
+        throw StateError('Invalid Rust SASMEX state index');
+      }
+      return (state: states[selection.index], severe: selection.severe);
+    }
+
+    final animation = SasmexMapAnimation.at(event, now);
+    if (animation == null) return null;
+    final state = stateFor(event);
+    return state == null ? null : (state: state, severe: animation.severe);
   }
 
   SasmexStateGeometry? stateFor(UnifiedQuakeData event) {

@@ -11,6 +11,9 @@ library;
 import 'dart:async';
 
 import 'hosted_source_lists.dart';
+import 'hosted_source_retry.dart';
+import 'hosted_source_reload_request.dart';
+import 'hosted_notification_dispatch.dart';
 import 'hosted_station_bus_stub.dart'
     if (dart.library.ffi) 'hosted_station_bus_io.dart';
 
@@ -50,7 +53,6 @@ import 'sources/nied_realtime_pipeline.dart';
 import 'sources/hosted_station_source_worker.dart';
 import '../models/unified_event_presentation.dart';
 import '../core/app_edition.dart';
-import '../core/utils/jian_cea_eew.dart';
 import '../models/quake_message.dart';
 import '../models/cenc_ir_data.dart';
 import '../models/weather_alarm.dart';
@@ -118,6 +120,22 @@ void _stationFailure(String phase, Object error, [StackTrace? stack]) {
   );
 }
 
+void _reportBackgroundNotificationFailure(
+  String phase,
+  Object error,
+  StackTrace stack,
+) {
+  debugPrint('[BackgroundEvent] $phase: $error\n$stack');
+  FlutterError.reportError(
+    FlutterErrorDetails(
+      exception: error,
+      stack: stack,
+      library: 'RhythmQuake background notifications',
+      context: ErrorDescription(phase),
+    ),
+  );
+}
+
 /// EEW 历史存储偏好键（与 QuakeProvider._eewHistoryPreferenceKey 一致）。
 const String _backgroundEewHistoryPreferenceKey = 'unified_eew_history';
 
@@ -151,6 +169,9 @@ class BackgroundService {
 
   final _mapUiVisibility = ValueNotifier<bool>(!Platform.isAndroid);
   ValueListenable<bool> get mapUiVisibility => _mapUiVisibility;
+  final _windowsForegroundReadiness = ValueNotifier<bool>(false);
+  ValueListenable<bool> get windowsForegroundReadiness =>
+      _windowsForegroundReadiness;
 
   BackgroundSettingsProvider? _settings;
   final ValueNotifier<bool> connectionHostingNotifier = ValueNotifier(false);
@@ -162,9 +183,37 @@ class BackgroundService {
   bool _foregroundServiceConfigured = false;
   bool _isForegroundServiceRunning = false;
   bool _foregroundNotificationsReady = false;
+  String? _foregroundNotificationError;
+  String? get foregroundNotificationError => _foregroundNotificationError;
   bool get foregroundNotificationsReady =>
       isAndroidConnectionHostedByForegroundService &&
       _foregroundNotificationsReady;
+
+  /// Test-only overrides for the Android notification boundary. Production
+  /// leaves both null and uses the real platform and background-service plugin.
+  @visibleForTesting
+  bool? debugAndroidOverride;
+
+  @visibleForTesting
+  FlutterBackgroundService? debugBackgroundServiceOverride;
+
+  bool get _isAndroid => debugAndroidOverride ?? Platform.isAndroid;
+
+  FlutterBackgroundService get _backgroundService =>
+      debugBackgroundServiceOverride ?? FlutterBackgroundService();
+
+  @visibleForTesting
+  bool get debugHasForegroundUnifiedListener =>
+      _foregroundUnifiedController.hasListener;
+
+  /// Android hosted Rust owns background-notification decisions and posts,
+  /// including its explicit unavailable state; the main isolate must not
+  /// silently decide or post them in Dart.
+  bool get backgroundNotificationsOwnedByHostedRust =>
+      HostedNotificationDispatch.usesRustFor(
+        isWeb: kIsWeb,
+        isAndroid: _isAndroid,
+      );
 
   StreamSubscription<Map<String, dynamic>?>? _foregroundEventSubscription;
   StreamSubscription<Map<String, dynamic>?>? _foregroundQuakeSubscription;
@@ -183,7 +232,7 @@ class BackgroundService {
     onFault: (e, st) =>
         FlutterError.reportError(FlutterErrorDetails(exception: e, stack: st)),
     onReconnect: () =>
-        FlutterBackgroundService().invoke('requestHostedSourceLists'),
+        _backgroundService.invoke('requestHostedSourceLists'),
   );
   StreamSubscription<Map<String, dynamic>?>? _foregroundCencIrSubscription;
   StreamSubscription<Map<String, dynamic>?>? _foregroundCencIrListSubscription;
@@ -227,9 +276,12 @@ class BackgroundService {
       StreamController<UnifiedQuakeData>.broadcast();
   ForegroundStationBridgeCoalescer? _stationBridgeCoalescer;
   bool _stationHistoryRecording = false;
-  Timer? _reloadDebounceTimer;
-  bool _reloadForcePending = false;
-  Completer<void>? _reloadDebounceCompleter;
+  final _sourceReloadRequests = HostedSourceReloadRequest((force) async {
+    final service = FlutterBackgroundService();
+    if (await service.isRunning()) {
+      service.invoke('reloadSources', {'force': force});
+    }
+  });
 
   static const String _foregroundChannelId = 'rhythmquake_foreground_service';
   static const String _foregroundNotificationTitle = 'RhythmQuake 后台运行中';
@@ -343,17 +395,20 @@ class BackgroundService {
 
   bool get isAndroidConnectionHostedByForegroundService =>
       !kIsWeb &&
-      Platform.isAndroid &&
+      _isAndroid &&
       (_settings?.enabled ?? false) &&
       _isForegroundServiceRunning;
 
   void _onSettingsChanged() {
     _syncConnectionHostingState();
-    if (!_initialized || !Platform.isAndroid) return;
+    if (!_initialized || !_isAndroid) return;
     final enabled = _settings?.enabled ?? false;
-    unawaited(
-      setExcludeFromRecents(enabled && (_settings?.hideFromRecents ?? false)),
-    );
+    final exclude = _settings == null ? false : _settings!.excludeFromRecents;
+    if (exclude != null) {
+      unawaited(setExcludeFromRecents(exclude));
+    } else if (_settings != null) {
+      debugPrint('[BackgroundService] Rust recents policy unavailable');
+    }
     if (enabled) {
       unawaited(_startForegroundServiceIfNeededSafely());
     } else {
@@ -406,14 +461,14 @@ class BackgroundService {
 
   void requestBufferedEvents() {
     if (!isAndroidConnectionHostedByForegroundService) return;
-    FlutterBackgroundService().invoke('requestBufferedEvents');
+    _backgroundService.invoke('requestBufferedEvents');
   }
 
   void requestInitialSourceState() {
     if (!isAndroidConnectionHostedByForegroundService) return;
     if (!kIsWeb && Platform.isAndroid)
       _hostedListReceiver.attach();
-    FlutterBackgroundService().invoke('requestInitialSourceState');
+    _backgroundService.invoke('requestInitialSourceState');
   }
 
   void setNiedPhysicalLayers(int epoch, int generation, bool enabled) {
@@ -423,12 +478,12 @@ class BackgroundService {
 
   void requestSourceStatuses() {
     if (!isAndroidConnectionHostedByForegroundService) return;
-    FlutterBackgroundService().invoke('requestSourceStatuses');
+    _backgroundService.invoke('requestSourceStatuses');
   }
 
   void _sendAppVisibility({bool sendHistoryState = true}) {
     if (!isAndroidConnectionHostedByForegroundService) return;
-    FlutterBackgroundService().invoke('appVisibility', {
+    _backgroundService.invoke('appVisibility', {
       'visible': _state == AppLifecycleStateExt.foreground,
       'stationUiVisible': _mapUiVisibility.value,
     });
@@ -453,7 +508,7 @@ class BackgroundService {
 
   void _sendStationHistoryRecording() {
     if (!isAndroidConnectionHostedByForegroundService) return;
-    FlutterBackgroundService().invoke('stationHistoryRecording', {
+    _backgroundService.invoke('stationHistoryRecording', {
       'recording': _stationHistoryRecording,
       'groups': _stationHistoryRecordingGroups,
       if (_stationHistoryEnabledKinds != null)
@@ -542,12 +597,13 @@ class BackgroundService {
       return;
     }
 
-    if (Platform.isWindows) {
+    if (!_isAndroid && Platform.isWindows) {
       await local.LocalNotifier.instance.setup(
         appName: 'RhythmQuake',
         shortcutPolicy: local.ShortcutPolicy.requireCreate,
       );
       _initialized = true;
+      _windowsForegroundReadiness.value = windowsForegroundNotificationReady;
       return;
     }
 
@@ -616,7 +672,7 @@ class BackgroundService {
   /// Android 平台在后台功能开启后保持前台服务运行。
   void onLifecycleStateChanged(AppLifecycleState state) {
     if (!isBackgroundHandlingEnabled) return;
-    final android = Platform.isAndroid;
+    final android = _isAndroid;
     final ext = lifecycleStateFor(state, android: android);
     // On Android an inactive (unfocused) window is still visibly foreground.
     // A focus-only transition returns before history, visibility or resync.
@@ -637,7 +693,7 @@ class BackgroundService {
     // 生命周期变化只负责确保服务继续运行；主 isolate 不再建立第二套连接。
     final mapBecameVisible = mapVisibilityChanged && mapUiVisible;
     if ((lifecycleChanged || mapBecameVisible) &&
-        Platform.isAndroid &&
+        _isAndroid &&
         (_settings?.enabled ?? false)) {
       unawaited(() async {
         await _startForegroundServiceIfNeededSafely();
@@ -651,7 +707,7 @@ class BackgroundService {
 
   void syncStationConnections() {
     if (!isAndroidConnectionHostedByForegroundService) return;
-    FlutterBackgroundService().invoke('syncStationConnections');
+    _backgroundService.invoke('syncStationConnections');
   }
 
   /// 发送 EEW 后台系统通知
@@ -680,6 +736,18 @@ class BackgroundService {
     await _show(presentation.title, presentation.notificationBody);
   }
 
+  bool get windowsForegroundNotificationReady =>
+      Platform.isWindows && _initialized && _supportsNotifications;
+
+  /// Windows port for already authorised/constructed foreground intents.
+  Future<void> postWindowsForegroundNotice(
+    String title,
+    String body,
+  ) {
+    if (!windowsForegroundNotificationReady) return Future.value();
+    return _show(title, body);
+  }
+
   /// 由前台轻通知逻辑触发的 EEW 系统通知（不检查后台设置）。
   Future<void> showEewSystemNotification(
     UnifiedQuakeData event, {
@@ -691,7 +759,7 @@ class BackgroundService {
   }
 
   Future<void> _showEew(UnifiedQuakeData event, double localIntensity) async {
-    if (Platform.isAndroid) {
+    if (_isAndroid) {
       final position = LocationService().currentPosition;
       await AndroidEewNotification.show(
         event,
@@ -700,6 +768,15 @@ class BackgroundService {
       );
       return;
     }
+    final display = formatDesktopEewNotice(event, localIntensity);
+    await _show(display.title, display.body, isCritical: !event.isCanceled);
+  }
+
+  /// Existing desktop rendering, separate from notification eligibility and IO.
+  ({String title, String body}) formatDesktopEewNotice(
+    UnifiedQuakeData event,
+    double localIntensity,
+  ) {
     final kma = event.source == 'kmaEew';
     final baseTitle = kma
         ? UnifiedEventPresentation.fromEvent(event).title
@@ -709,7 +786,7 @@ class BackgroundService {
       event,
       kma ? backgroundLocalIntensityForEvent(event) : localIntensity,
     );
-    await _show(title, body, isCritical: !event.isCanceled);
+    return (title: title, body: body);
   }
 
   /// 由前台轻通知逻辑触发的信息事件系统通知（不检查后台设置）。
@@ -727,7 +804,7 @@ class BackgroundService {
   }) async {
     _notificationId++;
 
-    if (Platform.isWindows) {
+    if (!_isAndroid && Platform.isWindows) {
       final notification = local.LocalNotification(title: title, body: body);
       await notification.show();
       return;
@@ -777,11 +854,54 @@ class BackgroundService {
     return buffer.toString();
   }
 
+  /// The Android service uses this assembly by default. Tests replace only
+  /// the platform sender so no real Android post can occur.
+  @visibleForTesting
+  Future<HostedNotificationDispatch> openRustHostedNotifications({
+    required SharedPreferences preferences,
+    required Future<void> Function() initializeNotifications,
+    required bool Function() notificationsReady,
+    required bool visible,
+    Future<void> Function(String, UnifiedQuakeData)? devicePostForTest,
+    bool manualClock = false,
+  }) => HostedNotificationDispatch.startRust(
+    initialRaw: HostedNotificationDispatch.readRaw(preferences.get),
+    prepare: () async {
+      await initializeNotifications();
+      final ready = notificationsReady();
+      if (ready) await preferences.reload();
+      return (
+        ready: ready,
+        initialized: _initialized,
+        supported: _supportsNotifications,
+        raw: ready ? HostedNotificationDispatch.readRaw(preferences.get) : null,
+      );
+    },
+    position: () {
+      final position = LocationService().currentPosition;
+      return position == null
+          ? null
+          : (latitude: position.latitude, longitude: position.longitude);
+    },
+    post: devicePostForTest ?? (kind, event) {
+      return kind == 'eew'
+          ? showEewSystemNotification(event)
+          : showReportSystemNotification(event);
+    },
+    onFault: (error, stack) => _reportBackgroundNotificationFailure(
+      'Rust hosted notification fault',
+      error,
+      stack,
+    ),
+    visible: visible,
+    manualClock: manualClock,
+  );
+
   /// 配置 Android 前台服务（仅在 Android 平台生效）。
   ///
   /// 应在 [main] 中初始化通知渠道后调用，确保切后台时能拉起前台服务。
   Future<void> configureForegroundService() async {
-    if (!Platform.isAndroid) return;
+    if (!_isAndroid) return;
     if (_foregroundServiceConfigured) return;
 
     await _configureForegroundService(
@@ -798,7 +918,8 @@ class BackgroundService {
   Future<void> _configureForegroundService({
     required bool autoStartOnBoot,
   }) async {
-    final service = FlutterBackgroundService();
+    if (!_isAndroid) return;
+    final service = _backgroundService;
     await service.configure(
       androidConfiguration: AndroidConfiguration(
         onStart: backgroundEntryPoint,
@@ -964,6 +1085,7 @@ class BackgroundService {
     _foregroundReadySubscription ??= service.on('foregroundBridgeReady').listen(
       (payload) {
         _foregroundNotificationsReady = payload?['notificationsReady'] == true;
+        _foregroundNotificationError = payload?['notificationError'] as String?;
         _sendAppVisibility();
         if (payload?['fromRequest'] != true) requestBufferedEvents();
         requestSourceStatuses();
@@ -974,17 +1096,17 @@ class BackgroundService {
   /// 只回传前台服务已有气象实况，不发起 HTTP 请求或重建连接。
   void requestLocalWeatherState() {
     if (!isAndroidConnectionHostedByForegroundService) return;
-    FlutterBackgroundService().invoke('requestLocalWeatherState');
+    _backgroundService.invoke('requestLocalWeatherState');
   }
 
   void requestJianStatus() {
     if (!isAndroidConnectionHostedByForegroundService) return;
-    FlutterBackgroundService().invoke('requestJianStatus');
+    _backgroundService.invoke('requestJianStatus');
   }
 
   void updateAggregateDefaultServer(String source, int index) {
     if (!isAndroidConnectionHostedByForegroundService) return;
-    FlutterBackgroundService().invoke('aggregateDefaultServer', {
+    _backgroundService.invoke('aggregateDefaultServer', {
       'source': source,
       'index': index,
     });
@@ -992,7 +1114,7 @@ class BackgroundService {
 
   Future<void> requestJianCredentialReload() async {
     if (!isAndroidConnectionHostedByForegroundService) return;
-    final service = FlutterBackgroundService();
+    final service = _backgroundService;
     if (await service.isRunning()) {
       service.invoke('reloadJianCredentials');
     }
@@ -1001,7 +1123,7 @@ class BackgroundService {
   /// Updates push filtering without restarting background connections.
   void updateJmaVolcanoPushEnabled(bool enabled) {
     if (!isAndroidConnectionHostedByForegroundService) return;
-    FlutterBackgroundService().invoke('jmaVolcanoPushEnabled', {
+    _backgroundService.invoke('jmaVolcanoPushEnabled', {
       'value': enabled,
     });
   }
@@ -1009,7 +1131,7 @@ class BackgroundService {
   /// Updates detector parameters without restarting background connections.
   void updatePAlertDetectionSensitivity(int sensitivity) {
     if (!isAndroidConnectionHostedByForegroundService) return;
-    FlutterBackgroundService().invoke('palertDetectionSensitivity', {
+    _backgroundService.invoke('palertDetectionSensitivity', {
       'value': sensitivity.clamp(1, 3),
     });
   }
@@ -1017,41 +1139,22 @@ class BackgroundService {
   /// 设置改变后要求前台服务重新读取 SharedPreferences 并重建连接。
   Future<void> requestSourceReload({bool force = false}) async {
     if (!isAndroidConnectionHostedByForegroundService) return;
-    _reloadForcePending = _reloadForcePending || force;
-    final completer = _reloadDebounceCompleter ??= Completer<void>();
-    _reloadDebounceTimer?.cancel();
-    _reloadDebounceTimer = Timer(const Duration(milliseconds: 50), () async {
-      final pendingForce = _reloadForcePending;
-      final pendingCompleter = _reloadDebounceCompleter;
-      _reloadForcePending = false;
-      _reloadDebounceCompleter = null;
-      _reloadDebounceTimer = null;
-      try {
-        final service = FlutterBackgroundService();
-        if (await service.isRunning()) {
-          service.invoke('reloadSources', {'force': pendingForce});
-        }
-        pendingCompleter?.complete();
-      } catch (e, st) {
-        pendingCompleter?.completeError(e, st);
-      }
-    });
-    return completer.future;
+    return _sourceReloadRequests.request(force);
   }
 
   void syncSatelliteCloudLayers() {
     if (!isAndroidConnectionHostedByForegroundService) return;
-    FlutterBackgroundService().invoke('syncSatelliteCloudLayers');
+    _backgroundService.invoke('syncSatelliteCloudLayers');
   }
 
   void syncWeatherMapLayers() {
     if (!isAndroidConnectionHostedByForegroundService) return;
-    FlutterBackgroundService().invoke('syncWeatherMapLayers');
+    _backgroundService.invoke('syncWeatherMapLayers');
   }
 
   /// 安全地尝试启动前台服务，避免 Android 12+ 限制导致未处理异常。
   Future<void> _startForegroundServiceIfNeededSafely() async {
-    if (!Platform.isAndroid) return;
+    if (!_isAndroid) return;
     if (!(_settings?.enabled ?? false)) return;
     try {
       await startForegroundService();
@@ -1063,9 +1166,9 @@ class BackgroundService {
 
   /// 启动 Android 前台服务（仅在 Android 平台生效）。
   Future<void> startForegroundService() async {
-    if (!Platform.isAndroid) return;
+    if (!_isAndroid) return;
 
-    final service = FlutterBackgroundService();
+    final service = _backgroundService;
     if (await service.isRunning()) {
       _isForegroundServiceRunning = true;
       _syncConnectionHostingState();
@@ -1086,14 +1189,14 @@ class BackgroundService {
 
   /// 停止 Android 前台服务（仅在 Android 平台生效）。
   Future<void> stopForegroundService({bool force = false}) async {
-    if (!Platform.isAndroid) return;
+    if (!_isAndroid) return;
     if (!force && (_settings?.enabled ?? false)) {
       debugPrint('保持 Android 前台服务运行：后台功能仍开启，忽略非强制停止请求');
       return;
     }
     if (!_isForegroundServiceRunning) {
       // 即使本地标记未运行，也尝试停止，避免进程重启后状态不一致。
-      final service = FlutterBackgroundService();
+      final service = _backgroundService;
       if (await service.isRunning()) {
         service.invoke('stopService');
       }
@@ -1103,7 +1206,7 @@ class BackgroundService {
       return;
     }
 
-    final service = FlutterBackgroundService();
+    final service = _backgroundService;
     service.invoke('stopService');
     _isForegroundServiceRunning = false;
     _foregroundNotificationsReady = false;
@@ -1113,7 +1216,7 @@ class BackgroundService {
   /// 当前平台是否支持后台生命周期处理与 Android 前台服务（仅 Android / iOS）。
   bool get isBackgroundHandlingEnabled {
     if (kIsWeb) return false;
-    if (Platform.isAndroid || Platform.isIOS) return true;
+    if (_isAndroid || Platform.isIOS) return true;
     return false;
   }
 
@@ -1141,24 +1244,68 @@ Future<SharedPreferences> _initializeServiceStorage() async {
   }
 }
 
+/// Test-only seams for the real background entry point. Production always
+/// calls the entry point without hooks.
+@visibleForTesting
+final class BackgroundEntryTestHooks {
+  const BackgroundEntryTestHooks({
+    this.android = false,
+    this.initializeStorage,
+    this.onRecordingChanged,
+    this.onSourcesStarting,
+    this.onAcceptedSink,
+  });
+
+  /// Overrides only the Android hosted-notification route selection.
+  final bool android;
+
+  /// Replaces the storage/native bootstrap in tests that cannot load plugins.
+  final Future<SharedPreferences> Function()? initializeStorage;
+
+  /// Observes the production recording-state path.
+  final void Function(bool recording)? onRecordingChanged;
+
+  /// Called immediately before the production background-source start.
+  final void Function()? onSourcesStarting;
+
+  /// Receives the production accepted-event handoff after the source start so
+  /// tests can submit retained telegrams through the background entry path.
+  final void Function(
+    Future<void> Function(UnifiedQuakeData event, bool isUpdate) accept,
+  )?
+  onAcceptedSink;
+}
+
 /// Android 前台服务入口点。
 ///
 /// 必须在顶层且带 [@pragma('vm:entry-point')] 注解，否则会被 Dart 树摇优化移除。
 @pragma('vm:entry-point')
-Future<void> backgroundEntryPoint(ServiceInstance service) async {
+Future<void> backgroundEntryPoint(
+  ServiceInstance service, {
+  @visibleForTesting BackgroundEntryTestHooks? testHooks,
+}) async {
   WidgetsFlutterBinding.ensureInitialized();
   DartPluginRegistrant.ensureInitialized();
   debugPrint('[BackgroundSources] service entry');
-  final preferences = await _initializeServiceStorage();
+  final preferences = testHooks?.initializeStorage != null
+      ? await testHooks!.initializeStorage!()
+      : await _initializeServiceStorage();
 
   // Boot/watchdog starts have no UI provider; consult persisted user consent.
-  if (preferences.getBool('background_enabled') != true) {
+  final notificationSettings = BackgroundSettingsProvider();
+  final bool consent;
+  try {
+    consent = notificationSettings.permitsHostedStart(preferences);
+    if (consent) await notificationSettings.load(preferences);
+  } catch (_) {
+    notificationSettings.dispose();
+    rethrow;
+  }
+  if (!consent) {
+    notificationSettings.dispose();
     await service.stopSelf();
     return;
   }
-
-  final notificationSettings = BackgroundSettingsProvider();
-  await notificationSettings.load(preferences);
   final stationHistoryRecorder = BackgroundStationHistoryRecorder(
     preserveMissingIndexedRecords: Platform.isAndroid,
     preferenceKey: AppEdition.isPublic
@@ -1168,7 +1315,21 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
         service.invoke('stationHistoryRecordingEnded', {'records': records}),
   );
   final notifications = BackgroundService();
+  final useRustHostedNotifications = HostedNotificationDispatch.usesRustFor(
+    isWeb: kIsWeb,
+    isAndroid: testHooks?.android ?? Platform.isAndroid,
+  );
   var notificationsReady = false;
+  String? hostedNotificationError;
+  void reportNotificationFailure(
+    String phase,
+    Object error,
+    StackTrace stack,
+  ) {
+    hostedNotificationError ??= '$phase: $error';
+    _reportBackgroundNotificationFailure(phase, error, stack);
+  }
+
   Future<void> configureNotifications() async {
     if (notificationsReady) return;
     try {
@@ -1180,23 +1341,22 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
       notificationsReady = true;
       service.invoke('foregroundBridgeReady', {
         'notificationsReady': true,
+        'notificationError': hostedNotificationError,
         'fromRequest': false,
       });
-    } catch (error) {
-      debugPrint('[BackgroundEvent] notification setup failed: $error');
+    } catch (error, stack) {
+      reportNotificationFailure('notification setup failed', error, stack);
     }
   }
 
   Future<void>? notificationSetup;
   Future<void> initializeNotifications() => notificationSetup ??=
       configureNotifications().whenComplete(() => notificationSetup = null);
-  unawaited(initializeNotifications());
+  if (!useRustHostedNotifications) unawaited(initializeNotifications());
   final bufferedEvents = BackgroundAcceptedEventBuffer(preferences);
   var appVisible = false;
   var stationUiVisible = false;
   var stationHistoryRecording = false;
-  final pendingEewNotifications = <String, Timer>{};
-  final eewWarnStates = <String, bool>{};
   final latestSourceStatuses = <String, Map<String, dynamic>>{};
   final hostedListWriter =
       !kIsWeb && Platform.isAndroid
@@ -1219,6 +1379,7 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
         : const <HostedStationWorkerFrame>[];
     if (recording) seedWorkers.clear();
     stationHistoryRecording = recording;
+    testHooks?.onRecordingChanged?.call(recording);
     updateHostedStationWorkerRecording(recording);
     notifications._stationBridgeCoalescer?.setRecording(recording);
     managedArchiveQueue = managedArchiveQueue
@@ -1263,6 +1424,42 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
     }
   }
 
+  final HostedNotificationDispatch hostedNoticeDispatch;
+  if (useRustHostedNotifications) {
+    HostedNotificationDispatch? opened;
+    Object? openError;
+    try {
+      opened = await notifications.openRustHostedNotifications(
+        preferences: preferences,
+        initializeNotifications: initializeNotifications,
+        notificationsReady: () => notificationsReady,
+        visible: appVisible,
+      );
+    } catch (error, stack) {
+      openError = error;
+      reportNotificationFailure(
+        'Rust hosted notification unavailable',
+        error,
+        stack,
+      );
+    }
+    if (opened != null) {
+      hostedNoticeDispatch = opened;
+      // Only report the hosted path ready once the chosen owner has bound its
+      // preferences and Android channel initialization has succeeded.
+      unawaited(initializeNotifications());
+    } else {
+      // Failure isolates only the notification feature. Sources, recording
+      // and listeners below keep starting, and no Dart notification route is
+      // constructed as a silent fallback.
+      hostedNoticeDispatch = HostedNotificationDispatch.unavailable(
+        openError ?? StateError('Rust hosted notification did not start'),
+      );
+    }
+  } else {
+    hostedNoticeDispatch = HostedNotificationDispatch.dart(notifyAcceptedEvent);
+  }
+
   Future<void> sendUnifiedEvent(UnifiedQuakeData event, bool isUpdate) async {
     if (event.isEew &&
         !event.isReplay &&
@@ -1276,31 +1473,7 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
     }
     bufferedEvents.add(event);
     service.invoke('foregroundUnifiedEvent', event.toMap());
-    if (event.isHistory || event.isSnapshot) return;
-    if (!event.isEew) {
-      if (!isUpdate) unawaited(notifyAcceptedEvent(event));
-      return;
-    }
-
-    final key = '${event.source}|${event.eventId}';
-    final warn = effectiveEewWarn(event);
-    final warnUpgrade = warn && eewWarnStates[key] != true;
-    eewWarnStates[key] = warn;
-    if (eewWarnStates.length > 100) {
-      eewWarnStates.remove(eewWarnStates.keys.first);
-    }
-    pendingEewNotifications.remove(key)?.cancel();
-    if (!isUpdate || event.isFinal || event.isCanceled || warnUpgrade) {
-      unawaited(notifyAcceptedEvent(event));
-    } else {
-      pendingEewNotifications[key] = Timer(
-        const Duration(milliseconds: 300),
-        () {
-          pendingEewNotifications.remove(key);
-          unawaited(notifyAcceptedEvent(event));
-        },
-      );
-    }
+    hostedNoticeDispatch.accepted(event, isUpdate);
   }
 
   Future<void> sendQuakeEvent(QuakeMessage event) async {
@@ -1580,7 +1753,6 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
     service.invoke('foregroundAuxData', payload);
   }
 
-  Timer? sourceRetryTimer;
   Timer? notificationDebounceTimer;
   String? lastNotificationTitle;
   String? lastNotificationContent;
@@ -1627,10 +1799,16 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
   bool stationSyncPending = false;
   late Future<void> Function({bool force, bool stationSyncOnly}) reloadSources;
 
+  final sourceRetry = HostedSourceRetry(
+    reload: () => reloadSources(force: true),
+    reportUnavailable: (error, stack) {
+      debugPrint('[BackgroundSources] Rust retry unavailable: $error\n$stack');
+    },
+  );
+
   Future<void> startSources() async {
     if (stopping) return;
-    sourceRetryTimer?.cancel();
-    sourceRetryTimer = null;
+    sourceRetry.cancel();
     latestSourceStatuses.clear();
     latestSourceLists.clear();
     latestCencIrLists.clear();
@@ -1652,6 +1830,8 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
       }
       if (stopping) return;
       debugPrint('[BackgroundSources] starting sources');
+      testHooks?.onSourcesStarting?.call();
+      testHooks?.onAcceptedSink?.call(sendUnifiedEvent);
       await startBackgroundSources(
         onUnifiedEvent: sendUnifiedEvent,
         onQuakeEvent: sendQuakeEvent,
@@ -1686,11 +1866,7 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
       );
     } catch (error, stack) {
       debugPrint('[BackgroundSources] startup failed: $error\n$stack');
-      if (!stopping) {
-        sourceRetryTimer = Timer(const Duration(seconds: 30), () {
-          unawaited(reloadSources(force: true));
-        });
-      }
+      if (!stopping) sourceRetry.afterFailure();
     }
   }
 
@@ -1764,6 +1940,7 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
 
   service.on('appVisibility').listen((event) {
     appVisible = event?['visible'] == true;
+    hostedNoticeDispatch.visibility(appVisible);
     final nextStationUiVisible = event?['stationUiVisible'] == true;
     if (stationUiVisible != nextStationUiVisible) {
       stationUiVisible = nextStationUiVisible;
@@ -1793,6 +1970,7 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
   service.on('requestBufferedEvents').listen((_) {
     service.invoke('foregroundBridgeReady', {
       'notificationsReady': notificationsReady,
+      'notificationError': hostedNotificationError,
       'fromRequest': true,
     });
     for (final event in bufferedEvents.snapshot()) {
@@ -1841,6 +2019,7 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
   });
   service.invoke('foregroundBridgeReady', {
     'notificationsReady': notificationsReady,
+    'notificationError': hostedNotificationError,
     'fromRequest': false,
   });
 
@@ -1872,11 +2051,10 @@ Future<void> backgroundEntryPoint(ServiceInstance service) async {
       stationBus?.close();
       notifications._stationBridgeCoalescer?.dispose();
       notifications._stationBridgeCoalescer = null;
-      sourceRetryTimer?.cancel();
+      sourceRetry.dispose();
       notificationDebounceTimer?.cancel();
-      for (final timer in pendingEewNotifications.values) {
-        timer.cancel();
-      }
+      notificationSettings.dispose();
+      hostedNoticeDispatch.dispose();
       await bufferedEvents.flush();
       await managedArchiveQueue;
       await drainHostedNiedHistory();

@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.util.Log
 import android.provider.Settings
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -115,12 +116,17 @@ class MainActivity : FlutterActivity() {
         super.onPause()
     }
 
+    private external fun nativeExcludeFromRecents(enabled: Boolean, hide: Boolean): Boolean
+
     private fun applySavedExcludeFromRecents() {
         try {
             val prefs = getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
             val enabled = prefs.getBoolean("flutter.background_enabled", false)
             val hide = prefs.getBoolean("flutter.background_hide_from_recents", false)
-            applyExcludeFromRecents(enabled && hide)
+            System.loadLibrary("rq_station_core")
+            applyExcludeFromRecents(nativeExcludeFromRecents(enabled, hide))
+        } catch (error: LinkageError) {
+            Log.e("RhythmQuake", "Rust recents policy unavailable", error)
         } catch (_: Exception) {
         }
     }

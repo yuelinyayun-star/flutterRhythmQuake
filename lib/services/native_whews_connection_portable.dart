@@ -1,7 +1,14 @@
 /// Explicit compatibility for platforms without the native Windows backend.
 abstract final class NativeWhewsConnection {
+  static bool get windowsDefault => false;
   static bool get supported => false;
   static int get outputs => 0;
+  static void requireFeature(String feature) {
+    throw UnsupportedError(
+      'WHEWS Rust feature unavailable on this host: $feature',
+    );
+  }
+
   static dynamic prepare(Map<String, dynamic> request) {
     if (request['op'] == 'endpoints') {
       final original = request['url'] as String;
@@ -45,4 +52,16 @@ abstract final class NativeWhewsConnection {
     }
     throw ArgumentError('Unknown WHEWS connection operation');
   }
+}
+
+class NativeWhewsDeadline {
+  NativeWhewsDeadline(
+    int seconds,
+    int generation,
+    void Function(int) fire, {
+    bool periodic = false,
+  }) {
+    throw UnsupportedError('Native WHEWS deadline unavailable');
+  }
+  void cancel() {}
 }

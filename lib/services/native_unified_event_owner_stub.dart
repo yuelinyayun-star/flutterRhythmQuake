@@ -1,4 +1,5 @@
 import '../models/unified_quake_data.dart';
+import '../models/native_wave_frame.dart';
 import '../models/quake_message.dart';
 
 class NativeUnifiedEventOwner {
@@ -6,6 +7,7 @@ class NativeUnifiedEventOwner {
     required void Function(Map<String, dynamic>, Map<int, UnifiedQuakeData>)
     onBatch,
     void Function(List<QuakeMessage>)? onCatalog,
+    void Function(NativeWaveSnapshot, Map<int, UnifiedQuakeData>)? onWaves,
     bool? manualClock,
   }) {
     throw UnsupportedError('Native unified event owner requires Windows');
@@ -13,6 +15,12 @@ class NativeUnifiedEventOwner {
   static bool get supported => false;
   static Map<String, int> get diagnostics => const {};
   static List<Map<String, dynamic>> get runtimeDiagnostics => const [];
+  Future<void> sendStagedReplay(
+    Map<String, dynamic> command, {
+    Map<String, dynamic> Function()? context,
+  }) async =>
+      throw UnsupportedError('Rust staged replay requires Windows');
+  bool cancelStagedReplay(int request) => false;
   int get retainedViewCount => 0;
   bool get usesWorker => false;
   bool retainsView(UnifiedQuakeData event) => false;
@@ -67,5 +75,6 @@ class NativeUnifiedEventOwner {
     required Set<String> sourceFilter,
     required double magnitudeFilter,
     required Map<String, double> bucketFilters,
+    void Function()? onCapacityRestored,
   }) {}
 }

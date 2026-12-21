@@ -1,10 +1,17 @@
 import 'dart:convert';
 import 'dart:typed_data';
+
 import 'package:archive/archive.dart';
 import 'package:xml/xml.dart';
 
 /// Explicit compatibility on platforms without the Windows Rust backend.
 abstract final class NativeDyfiGrid {
+  static bool get cellsCandidateAvailable => false;
+  static const cellsSelectedByBuild = false;
+  static void requireCellsAbi() =>
+      throw UnsupportedError('Rust DYFI cells unavailable on this platform');
+  static List<dynamic> projectCells(Map<String, dynamic> grid) =>
+      throw UnsupportedError('Rust DYFI cells unavailable on this platform');
   static bool get supported => false;
   static int get outputs => 0;
   static Map<String, dynamic> select(List<String> files) {

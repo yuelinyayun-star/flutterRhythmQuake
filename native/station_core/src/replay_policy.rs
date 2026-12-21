@@ -155,45 +155,62 @@ fn source_time(value: &Value, zone: i64) -> Option<i64> {
     )
 }
 
+pub(crate) fn report_instant(v: &Value) -> Option<i64> {
+    let zone = v["timeZone"].as_i64()?;
+    let report = v["reportTime"]
+        .as_str()
+        .and_then(wall)
+        .map(|us| us - zone * HOUR);
+    let stored = v["storedReportInstant"].as_i64();
+    let payload = &v["sourcePayload"];
+    let body = if payload["Data"].is_object() {
+        &payload["Data"]
+    } else if payload["data"].is_object() {
+        &payload["data"]
+    } else {
+        payload
+    };
+    let raw = [
+        "ReportTime",
+        "reportTime",
+        "AnnouncedTime",
+        "createTime",
+        "updateTime",
+    ]
+    .iter()
+    .map(|key| &body[*key])
+    .find(|value| !value.is_null())
+    .unwrap_or(&body["issue"]["time"]);
+    report.or(stored).or_else(|| source_time(raw, zone))
+}
+
+#[path = "replay_policy_zip_order.rs"]
+mod zip_order;
+#[path = "replay_policy_clock.rs"]
+mod clock;
+
 fn execute(v: &Value) -> Result<Value, String> {
     match v["op"].as_str() {
+        Some("zipReportOrder") => zip_order::order(v),
+        Some("legacyPackageClockAdmission") => clock::execute(v),
         Some("needsHistory") => Ok(json!(
             (v["hasStoredReports"] == true
                 && (v["storedSelection"] == true || v["hasFileReports"] != true))
                 || v["hasStoredStations"] == true
         )),
+        Some("equalStationBody") => {
+            let left = v["left"].as_str().ok_or("Missing first station body")?;
+            let right = v["right"].as_str().ok_or("Missing second station body")?;
+            Ok(json!(left == right))
+        }
         Some("reportInstant") => {
             let zone = v["timeZone"].as_i64().ok_or("Invalid replay time zone")?;
             if !(-12..=14).contains(&zone) {
                 return Err("Invalid replay time zone".into());
             }
-            let report = v["reportTime"]
-                .as_str()
-                .and_then(wall)
-                .map(|us| us - zone * HOUR);
-            let stored = v["storedReportInstant"].as_i64();
-            let payload = &v["sourcePayload"];
-            let body = if payload["Data"].is_object() {
-                &payload["Data"]
-            } else if payload["data"].is_object() {
-                &payload["data"]
-            } else {
-                payload
-            };
-            let raw = [
-                "ReportTime",
-                "reportTime",
-                "AnnouncedTime",
-                "createTime",
-                "updateTime",
-            ]
-            .iter()
-            .map(|key| &body[*key])
-            .find(|value| !value.is_null())
-            .unwrap_or(&body["issue"]["time"]);
-            let instant = report.or(stored).or_else(|| source_time(raw, zone));
+            let instant = report_instant(v);
             Ok(json!({"micros":instant, "needsPayload":instant.is_none()
-                && v["hasStoredRef"] == true && payload.is_null()}))
+                && v["hasStoredRef"] == true && v["sourcePayload"].is_null()}))
         }
         _ => Err("Unknown replay policy operation".into()),
     }

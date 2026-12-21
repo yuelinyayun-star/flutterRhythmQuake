@@ -10,6 +10,7 @@ import '../../core/source_estimation/station_event_tracker.dart';
 import 'nied_monitor.dart';
 import 'jp_shindo_scale.dart';
 import 'native_nied_detection_owner.dart';
+import 'native_srev_projection_state.dart';
 import 'nied_source_estimation_driver.dart';
 import 'nied_source_station_frame.dart';
 
@@ -57,13 +58,39 @@ class NiedSourceEstimationResult {
 
 /// Projection of the original SREV slots, not a second trigger or estimator.
 class SrevSourceProjection {
+  SrevSourceProjection({this.useForegroundNativeContract = false});
+
+  final bool useForegroundNativeContract;
+  static bool get androidForegroundNeedsRust => NativeSrevProjectionState.isAndroid;
+  static bool get supportsForegroundNativeContract =>
+      NativeSrevProjectionState.supportsForegroundContract;
   static const method = 'nied_srev_hyp_rust_v1';
   static const _epoch2000Ms = 946684800000;
   final _active = <String, SeismicActiveEvent>{};
   final _history = <SeismicActiveEvent>[];
   String? _primaryId;
+  static bool get useRustDetectionView =>
+      NativeSrevProjectionState.supportsDetectionView;
+  static bool get useRustMagnitudeState =>
+      NativeSrevProjectionState.supportsMagnitude;
+  static bool get useRustLifecycleState =>
+      NativeSrevProjectionState.supportsLifecycle;
+  static bool get requiresRustWideSelection => NativeSrevProjectionState.requiresWideSelection;
+  static bool get useRustWideSelectionState =>
+      NativeSrevProjectionState.supportsWideSelection;
+  static bool get useRustSelectionState =>
+      NativeSrevProjectionState.supportsSelection;
   // Production magnitude: reuse the pre-migration calibrated formula and 10s hold.
   // The former HYP report-number lock does not have a SREV equivalent.
+  static bool get useRustProjectionState =>
+      !NativeSrevProjectionState.isAndroid && NativeSrevProjectionState.supported;
+  static bool get useRustMemberState => NativeSrevProjectionState.supportsMembers;
+  late final _nativeProjection =
+      (useForegroundNativeContract
+              ? supportsForegroundNativeContract
+              : useRustProjectionState)
+          ? NativeSrevProjectionState()
+          : null;
   final _rqMagnitudeHold = SrevKaizouMagnitudeIntensityState();
   final _rqPeakByEvent = <String, double>{};
 
@@ -71,8 +98,15 @@ class SrevSourceProjection {
     _active.clear();
     _history.clear();
     _primaryId = null;
+    _nativeProjection?.reset();
     _rqMagnitudeHold.clear();
     _rqPeakByEvent.clear();
+  }
+
+  static int _legacyReport(int old, num? accepted, Object? observed, num? previous) {
+    final commitNow = accepted != null && accepted == observed &&
+        (previous == null || accepted > previous);
+    return accepted != null && (old == 0 || commitNow) ? old + 1 : old;
   }
 
   static DateTime _time(num seconds) => DateTime.fromMillisecondsSinceEpoch(
@@ -90,17 +124,25 @@ class SrevSourceProjection {
     final triggers = <_Trigger>[];
     final published = <Map<String, Object?>>[];
     // Same comparable physical shindo convention as the retired driver.
+    final native = _nativeProjection;
+    final nativeLifecycle = native != null && useRustLifecycleState;
+    final lifecycleKeys = <(int, int)>[];
+    final lifecycleEvents = <SeismicActiveEvent>[];
     final active = <String, double?>{};
-    for (final s in stations) {
-      if (!s.isActive || s.isRealtimeObservationMissing) continue;
-      final fine = s.gifObservation?.shindo;
-      active[s.code] = fine != null && fine.isFinite
-          ? fine
-          : s.kaLevel >= 0
-          ? JpShindoScale.rawShindoFromKanameishiLevel(s.kaLevel)
-          : null;
+    if (native != null) {
+      native.beginFrame(observedAt, stations);
+    } else {
+      for (final s in stations) {
+        if (!s.isActive || s.isRealtimeObservationMissing) continue;
+        final fine = s.gifObservation?.shindo;
+        active[s.code] = fine != null && fine.isFinite
+            ? fine
+            : s.kaLevel >= 0
+            ? JpShindoScale.rawShindoFromKanameishiLevel(s.kaLevel)
+            : null;
+      }
+      _rqMagnitudeHold.updateFrame(active, observedAt: observedAt);
     }
-    _rqMagnitudeHold.updateFrame(active, observedAt: observedAt);
     final multiple = rows.length > 1;
     for (final raw in rows) {
       final row = raw as Map;
@@ -112,19 +154,27 @@ class SrevSourceProjection {
           if (index is int && index >= 0 && index < stations.length)
             stations[index],
       ];
-      var max = -1;
-      for (final station in members) {
-        final rank = JpShindoScale.jmaNumberFromKanameishiLevel(station.level);
-        if (rank > max) max = rank;
-      }
       final previous = _active[id];
-      if (previous != null && previous.maxShindo > max)
-        max = previous.maxShindo;
-      final stage = max >= 4
-          ? 'strong'
-          : max >= 1
-          ? 'detected'
-          : 'weak';
+      var max = -1;
+      final String stage;
+      if (native != null && NativeSrevProjectionState.supportsSelection) {
+        var level = -1;
+        for (final station in members) {
+          if (station.level > level) level = station.level;
+        }
+        final (rank, band) = native.stage(level, previous?.maxShindo ?? -1);
+        max = rank;
+        stage = const ['weak', 'detected', 'strong'][band];
+      } else {
+        for (final station in members) {
+          final rank = JpShindoScale.jmaNumberFromKanameishiLevel(station.level);
+          if (rank > max) max = rank;
+        }
+        if (previous != null && previous.maxShindo > max) {
+          max = previous.maxShindo;
+        }
+        stage = max >= 4 ? 'strong' : max >= 1 ? 'detected' : 'weak';
+      }
       final rawEstimate = row['estimate'];
       final accepted = row['hyp_accepted_at'] as num?;
       final oldAccepted =
@@ -133,36 +183,51 @@ class SrevSourceProjection {
           (previous?.estimate?.diagnostics['srev_hyp_report_num'] as int?) ?? 0;
       // Count the first accepted solution and distinct commits at this
       // observation time. A merge can copy another slot's older timestamp.
-      final commitNow =
-          accepted != null &&
-          accepted == row['observed_at'] &&
-          (oldAccepted == null || accepted > oldAccepted);
-      final report = accepted != null && (oldReport == 0 || commitNow)
-          ? oldReport + 1
-          : oldReport;
+      final report = native?.report(
+        oldReport, accepted, row['observed_at'], oldAccepted,
+      ) ?? _legacyReport(oldReport, accepted, row['observed_at'], oldAccepted);
       final hypState = row['hyp_state'] as String? ?? 'unknown';
 
       final count = (row['count'] as num).toInt();
-      final current = _rqMagnitudeHold.maximumFor(
-        multiple ? members.map((s) => s.code) : active.keys,
-      );
-      if (current != null &&
-          (_rqPeakByEvent[id] == null || current > _rqPeakByEvent[id]!)) {
-        _rqPeakByEvent[id] = current;
+      final double? current;
+      final double? peak;
+      if (native != null) {
+        (current, peak) = native.peak(start.millisecondsSinceEpoch, slot, multiple, members);
+      } else {
+        current = _rqMagnitudeHold.maximumFor(
+          multiple ? members.map((s) => s.code) : active.keys,
+        );
+        if (current != null &&
+            (_rqPeakByEvent[id] == null || current > _rqPeakByEvent[id]!)) {
+          _rqPeakByEvent[id] = current;
+        }
+        peak = _rqPeakByEvent[id];
       }
       final shadow = <String, Object?>{};
       if (rawEstimate is Map) {
-        final peak = _rqPeakByEvent[id];
-        SrevKaizouMagnitudeResult? calc(double? input) => input == null
-            ? null
-            : calculateSrevKaizouMagnitude(
-                sourceLatitude: (rawEstimate['lat'] as num).toDouble(),
-                sourceLongitude: (rawEstimate['lon'] as num).toDouble(),
-                inputIntensity: input,
-                multipleSources: multiple,
-              );
-        final now = calc(current);
-        final held = peak == current ? now : calc(peak);
+        final latitude = (rawEstimate['lat'] as num).toDouble();
+        final longitude = (rawEstimate['lon'] as num).toDouble();
+        (SrevKaizouMagnitudeResult?, double?) calc(double? input) {
+          if (input == null) return (null, null);
+          if (native != null && useRustMagnitudeState) {
+            return native.calculateMagnitude(latitude, longitude, input, multiple);
+          }
+          final result = calculateSrevKaizouMagnitude(
+            sourceLatitude: latitude,
+            sourceLongitude: longitude,
+            inputIntensity: input,
+            multipleSources: multiple,
+          );
+          return (
+            result,
+            result == null ? null :
+                (result.processedIntensity - 0.94 +
+                    1.73 * (math.log(result.clampedStationDistanceKm) / math.ln10))
+                    .clamp(0.0, double.infinity),
+          );
+        }
+        final (now, uncalibrated) = calc(current);
+        final held = peak == current ? now : calc(peak).$1;
         shadow.addAll({
           'rq_magnitude_shadow': held?.magnitude,
           'rq_magnitude_shadow_current': now?.magnitude,
@@ -174,13 +239,7 @@ class SrevSourceProjection {
           'rq_magnitude_shadow_policy':
               'legacy_hold_peak_recompute_no_report_lock',
           if (now != null)
-            'rq_magnitude_uncalibrated_current':
-                (now.processedIntensity -
-                        0.94 +
-                        1.73 *
-                            (math.log(now.clampedStationDistanceKm) /
-                                math.ln10))
-                    .clamp(0.0, double.infinity),
+            'rq_magnitude_uncalibrated_current': uncalibrated,
         });
       }
       final rqMagnitude = (shadow['rq_magnitude_shadow'] as num?)?.toDouble();
@@ -228,7 +287,37 @@ class SrevSourceProjection {
             )
           : null;
       final records = <String, SeismicStationEventRecord>{};
-      for (final s in members) {
+      final preparedMembers = native != null && useRustMemberState
+          ? native.observeMembers(start.millisecondsSinceEpoch, slot, observedAt, members)
+          : null;
+      for (var memberIndex = 0; memberIndex < members.length; memberIndex++) {
+        final s = members[memberIndex];
+        final descriptor = SeismicStationDescriptor(
+          stationId: s.code,
+          code: s.code,
+          sourceId: 'nied',
+          network: s.network,
+          coordinate: s.coordinate,
+        );
+        if (preparedMembers != null) {
+          final row = preparedMembers[memberIndex];
+          records[s.code] = SeismicStationEventRecord(
+            descriptor: descriptor,
+            firstObservedAt: row.first,
+            firstTriggerAt: row.trigger,
+            peakAt: row.peakAt,
+            lastObservedAt: row.lastAt,
+            peakValue: row.peak,
+            lastValue: row.value,
+            lastRawLevel: row.rawLevel,
+            lastDetectLevel: row.detectLevel,
+            sampleCount: row.count,
+            state: row.strong
+                ? StationLifecycleState.strong
+                : StationLifecycleState.triggered,
+          );
+          continue;
+        }
         final old = previous?.stationRecords[s.code];
         final value =
             s.gifObservation?.shindo ??
@@ -236,13 +325,7 @@ class SrevSourceProjection {
         final priorPeak = old?.peakValue;
         final newPeak = priorPeak == null || value > priorPeak;
         records[s.code] = SeismicStationEventRecord(
-          descriptor: SeismicStationDescriptor(
-            stationId: s.code,
-            code: s.code,
-            sourceId: 'nied',
-            network: s.network,
-            coordinate: s.coordinate,
-          ),
+          descriptor: descriptor,
           firstObservedAt: old?.firstObservedAt ?? observedAt,
           firstTriggerAt: s.triggerStamp > 0
               ? DateTime.fromMillisecondsSinceEpoch(s.triggerStamp, isUtc: true)
@@ -276,7 +359,10 @@ class SrevSourceProjection {
         },
       );
       next[id] = event;
-      if (previous == null) {
+      if (nativeLifecycle) {
+        lifecycleKeys.add((start.millisecondsSinceEpoch, slot));
+        lifecycleEvents.add(event);
+      } else if (previous == null) {
         triggers.add((
           id,
           observedAt,
@@ -285,42 +371,95 @@ class SrevSourceProjection {
         ));
       }
     }
-    _rqPeakByEvent.removeWhere((id, _) => !next.containsKey(id));
-    var historyChanged = false;
-    for (final entry in _active.entries) {
-      if (!next.containsKey(entry.key)) {
-        entry.value.endedAt = observedAt;
-        _history.add(entry.value);
-        historyChanged = true;
-      }
+    if (native != null) {
+      native.endFrame();
+    } else {
+      _rqPeakByEvent.removeWhere((id, _) => !next.containsKey(id));
     }
-    if (_history.length > 100) _history.removeRange(0, _history.length - 100);
+    var historyChanged = false;
+    if (nativeLifecycle) {
+      final (opened, closed, trim) = native.lifecycle(lifecycleKeys, _active.length);
+      for (final i in opened) {
+        final event = lifecycleEvents[i];
+        triggers.add((
+          event.eventId,
+          observedAt,
+          event.stageName,
+          {'source_estimation_entry': method},
+        ));
+      }
+      final prior = _active.values.toList();
+      for (final i in closed) {
+        final event = prior[i]..endedAt = observedAt;
+        _history.add(event);
+      }
+      historyChanged = closed.isNotEmpty;
+      if (trim > 0) _history.removeRange(0, trim);
+    } else {
+      for (final entry in _active.entries) {
+        if (!next.containsKey(entry.key)) {
+          entry.value.endedAt = observedAt;
+          _history.add(entry.value);
+          historyChanged = true;
+        }
+      }
+      if (_history.length > 100) _history.removeRange(0, _history.length - 100);
+    }
     _active
       ..clear()
       ..addAll(next);
-    final candidates = next.values.toList()
-      ..sort((a, b) {
-        final estimated = (b.estimate != null ? 1 : 0).compareTo(
-          a.estimate != null ? 1 : 0,
-        );
-        if (estimated != 0) return estimated;
-        return (b.estimate?.supportingStationCount ?? 0).compareTo(
-          a.estimate?.supportingStationCount ?? 0,
-        );
-      });
-    var primary = next[_primaryId];
-    if (primary == null ||
-        (primary.estimate == null &&
-            candidates.isNotEmpty &&
-            candidates.first.estimate != null)) {
-      primary = candidates.isEmpty ? null : candidates.first;
+    final sourceRows = next.values.toList();
+    final ranked = native != null && NativeSrevProjectionState.supportsSelection
+        ? native.rank(
+            [
+              for (final e in sourceRows)
+                (e.estimate != null, e.estimate?.supportingStationCount ?? 0),
+            ],
+            sourceRows.indexWhere((e) => e.eventId == _primaryId),
+          )
+        : null;
+    final List<SeismicActiveEvent> candidates;
+    SeismicActiveEvent? primary;
+    if (ranked != null) {
+      candidates = [for (final index in ranked.$2) sourceRows[index]];
+      primary = ranked.$1 < 0 ? null : sourceRows[ranked.$1];
+    } else {
+      candidates = sourceRows
+        ..sort((a, b) {
+          final estimated = (b.estimate != null ? 1 : 0).compareTo(
+            a.estimate != null ? 1 : 0,
+          );
+          if (estimated != 0) return estimated;
+          return (b.estimate?.supportingStationCount ?? 0).compareTo(
+            a.estimate?.supportingStationCount ?? 0,
+          );
+        });
+      primary = next[_primaryId];
+      if (primary == null ||
+          (primary.estimate == null &&
+              candidates.isNotEmpty &&
+              candidates.first.estimate != null)) {
+        primary = candidates.isEmpty ? null : candidates.first;
+      }
     }
     _primaryId = primary?.eventId;
-    for (final event in candidates) {
-      final a = event.estimate;
-      if (a == null) continue;
+    final view = native != null && useRustDetectionView
+        ? native.detectionView(
+            [for (final event in candidates)
+              (event.estimate != null, event.maxShindo)],
+            candidates.indexWhere((event) => event.eventId == _primaryId),
+          )
+        : null;
+    final publicationRows = view?.$3 ??
+        [
+          for (var i = 0; i < candidates.length; i++)
+            if (candidates[i].estimate != null)
+              (i, candidates[i].eventId == _primaryId),
+        ];
+    for (final (index, selected) in publicationRows) {
+      final a = candidates[index].estimate!;
       published.add({
-        'selected': event.eventId == _primaryId,
+        'selected': selected,
         'latitude': a.latitude,
         'longitude': a.longitude,
         'depth_km': a.depthKm,
@@ -341,7 +480,14 @@ class SrevSourceProjection {
       observedAt: observedAt,
       startedAt: primary?.startedAt,
       updatedAt: primary?.updatedAt,
-      state: primary == null
+      state: view != null
+          ? const [
+              EventDetectionState.idle,
+              EventDetectionState.candidate,
+              EventDetectionState.confirmed,
+              EventDetectionState.strong,
+            ][view.$1]
+          : primary == null
           ? EventDetectionState.idle
           : primary.stageName == 'strong'
           ? EventDetectionState.strong
@@ -351,7 +497,7 @@ class SrevSourceProjection {
       memberStationIds: primary == null
           ? const []
           : (primary.metadata['member_station_ids'] as List).cast<String>(),
-      maxIntensity: primary?.maxShindo ?? -1,
+      maxIntensity: view?.$2 ?? primary?.maxShindo ?? -1,
     );
     return NiedSourceEstimationResult(
       detection,

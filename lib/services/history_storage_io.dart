@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:shared_preferences_platform_interface/shared_preferences_platform_interface.dart';
 import 'package:shared_preferences_platform_interface/types.dart';
+
 import 'history_storage.dart';
 import 'windows_preferences_worker.dart';
 import 'replay_history_files.dart';
@@ -77,9 +78,8 @@ Future<void> migrateAndroidHistoryPreferences(
   );
   if (history.isEmpty) return;
 
-  final destination = await Directory(
-    _legacyPreferencesPath(root),
-  ).create(recursive: true);
+  final destination = await Directory(_legacyPreferencesPath(root))
+      .create(recursive: true);
   // Android can start the UI and the service in separate isolate groups.
   // Each migrator stages in its own directory and publishes immutable values.
   final staging = await destination.createTemp('migration-');
@@ -123,10 +123,31 @@ Future<void> migrateAndroidHistoryPreferences(
   }
 }
 
+Future<bool> _migrateDirectoryLegacyStation(
+  String root,
+  String preferenceKey,
+  String text,
+) => Isolate.run(() {
+  final native = NativeReplayHistoryFiles(root);
+  try {
+    return native.migrateLegacyStation(
+      preferenceKey,
+      text,
+      standalone: true,
+      table: true,
+    );
+  } finally {
+    native.dispose();
+  }
+}, debugName: 'rust-directory-legacy-station-migration');
+
 /// IO platforms use the same file layout. Preferences are a read-only legacy
 /// migration source, never the destination of newly received frames/reports.
 class DirectoryHistoryStorage
-    implements HistoryStorage, HistoryStreamingStorage {
+    implements
+        HistoryStorage,
+        HistoryStreamingStorage,
+        HistoryLegacyStationMigration {
   DirectoryHistoryStorage(String root, {bool readMigratedPreferences = false})
     : files = _openHistoryFiles(root),
       _legacyPreferences = readMigratedPreferences
@@ -134,6 +155,36 @@ class DirectoryHistoryStorage
           : null;
   final ReplayHistoryFiles files;
   final ReplayHistoryFiles? _legacyPreferences;
+  // The directory backend (Android/Linux/Apple and Windows without the
+  // preferences worker) uses the same native archive graph and frame writer.
+  // Keep activation explicit until each host has exercised its real history.
+  static const _nativeLegacyStations = bool.fromEnvironment(
+    'RQ_DIRECTORY_RUST_LEGACY_STATION_MIGRATION',
+  );
+
+  @override
+  bool get usesNativeLegacyStations => _nativeLegacyStations;
+
+  @override
+  bool get usesNativeLegacyStationTables => _nativeLegacyStations;
+
+  @override
+  Future<bool> migrateStandaloneStation(
+    String archiveKey,
+    String preferenceKey,
+  ) async {
+    if (!_nativeLegacyStations) return false;
+    if (files is! NativeReplayHistoryFiles) {
+      throw StateError('Rust legacy station migration core unavailable');
+    }
+    final value = await read(archiveKey);
+    if (value is! String) {
+      throw FormatException('Missing legacy station file: $archiveKey');
+    }
+    await flushPending();
+    return _migrateDirectoryLegacyStation(files.root, preferenceKey, value);
+  }
+
   @override
   bool get separate => true;
   @override
@@ -216,9 +267,110 @@ class DirectoryHistoryStorage
 }
 
 class _WindowsHistoryStorage
-    implements HistoryStorage, HistoryStreamingStorage {
+    implements
+        HistoryStorage,
+        HistoryStreamingStorage,
+        HistoryNativeCommitStorage,
+        HistoryNativeManifestStorage,
+        HistoryLegacyStationMigration,
+        HistoryLegacyPreferenceMigration,
+        HistoryNativeReportProjection {
   _WindowsHistoryStorage(this.worker);
   final WindowsPreferencesWorker worker;
+  @override
+  bool get usesNativeReportProjection =>
+      Platform.isWindows &&
+      const bool.fromEnvironment(
+        'RQ_WINDOWS_RUST_HISTORY_REPORT_PROJECTION',
+        defaultValue: true,
+      );
+
+  @override
+  Future<UnifiedQuakeData> readVerifiedHistoryReport(
+    String recordKey,
+    String digest,
+    String signature,
+  ) async {
+    await flushPending();
+    return await worker.replayFileOperation('report-project', [
+      recordKey,
+      digest,
+      signature,
+    ]) as UnifiedQuakeData;
+  }
+
+  @override
+  bool get usesNativeLegacyPreferences =>
+      Platform.isWindows &&
+      const bool.fromEnvironment(
+        'RQ_WINDOWS_RUST_LEGACY_HISTORY_PREFS',
+        defaultValue: true,
+      );
+
+  @override
+  Future<Map<String, dynamic>> legacyPreferencePlan(
+    String primaryKey,
+    String? alias,
+  ) async => Map<String, dynamic>.from(
+    await worker.replayFileOperation('history-legacy-prefs-plan', [
+      primaryKey,
+      alias,
+    ]) as Map,
+  );
+  @override
+  bool get usesNativeLegacyStations =>
+      Platform.isWindows &&
+      const bool.fromEnvironment(
+        'RQ_WINDOWS_RUST_LEGACY_STATION_MIGRATION',
+        defaultValue: true,
+      );
+
+  @override
+  bool get usesNativeLegacyStationTables =>
+      Platform.isWindows &&
+      const bool.fromEnvironment(
+        'RQ_WINDOWS_RUST_LEGACY_STATION_TABLE',
+        defaultValue: true,
+      );
+
+  @override
+  Future<bool> migrateStandaloneStation(
+    String archiveKey,
+    String preferenceKey,
+  ) async => await worker.replayFileOperation('history-station-migrate', [
+    archiveKey,
+    preferenceKey,
+    usesNativeLegacyStations,
+    usesNativeLegacyStationTables,
+  ]) as bool;
+
+  @override
+  bool get usesNativeManifest =>
+      Platform.isWindows &&
+      const bool.fromEnvironment(
+        'RQ_WINDOWS_RUST_HISTORY_MANIFEST',
+        defaultValue: true,
+      );
+  @override
+  Future<String> writeNativeManifest(
+    String key,
+    Map<String, Object?> input,
+  ) async =>
+      await worker.replayFileOperation('history-manifest-write', [key, input])
+          as String;
+  @override
+  bool get usesNativeCommitPlan =>
+      Platform.isWindows &&
+      const bool.fromEnvironment(
+        'RQ_WINDOWS_NATIVE_HISTORY_COMMIT_PLAN',
+        defaultValue: true,
+      );
+  @override
+  Future<Map<String, dynamic>> planHistoryCommit(
+    Map<String, dynamic> input,
+  ) async => Map<String, dynamic>.from(
+    await worker.replayFileOperation('history-commit-plan', [input]) as Map,
+  );
   @override
   bool get separate => true;
   @override
@@ -232,7 +384,10 @@ class _WindowsHistoryStorage
       worker.replayFileOperation('remove', [key]).then((v) => v as bool);
   @override
   Future<Map<String, dynamic>?> readSnapshot(String key) => worker
-      .replayFileOperation('snapshot', [key])
+      .replayFileOperation(
+        usesNativeManifest ? 'history-manifest-read' : 'snapshot',
+        [key],
+      )
       .then((v) => v == null ? null : Map<String, dynamic>.from(v as Map));
   @override
   Future<bool> writeWithSnapshot(
@@ -304,4 +459,35 @@ class _WindowsHistoryStorage
   Future<void> removeFrame(String frameKey) async {
     await worker.replayFileOperation('frame-remove', [frameKey]);
   }
+}
+
+HistorySaveClock? openHistorySaveClock(void Function(int) ticket) {
+  const active = bool.fromEnvironment(
+    'RQ_WINDOWS_RUST_HISTORY_SAVE_CLOCK',
+    defaultValue: true,
+  );
+  final backend = SharedPreferencesStorePlatform.instance;
+  return active && Platform.isWindows && backend is WindowsPreferencesWorker
+      ? _WindowsHistorySaveClock(backend, ticket)
+      : null;
+}
+
+class _WindowsHistorySaveClock implements HistorySaveClock {
+  _WindowsHistorySaveClock(this.worker, void Function(int) onTicket) {
+    generation = worker.openHistoryLifecycle(onTicket);
+    ready = worker.historyLifecycle(0, generation);
+  }
+
+  final WindowsPreferencesWorker worker;
+  late final int generation;
+  late final Future<bool> ready;
+
+  @override
+  Future<bool> send(HistorySaveSignal signal, [int ticket = 0]) async {
+    await ready;
+    return worker.historyLifecycle(signal.code, generation, ticket);
+  }
+
+  @override
+  void release() => worker.releaseHistoryLifecycle(generation);
 }

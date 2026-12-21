@@ -1,5 +1,10 @@
 //! Complete NIED neighbour preparation from original directory coordinates.
 //! Preserve distance/ID ordering, sparse fallback and four-direction coverage.
+#[path = "nied_live_policy.rs"]
+mod nied_live_policy;
+#[path = "srev_projection_state.rs"]
+mod srev_projection_state;
+
 use serde_json::{json, Value};
 use std::f64::consts::PI;
 use std::ffi::c_void;
@@ -265,4 +270,105 @@ mod tests {
             rq_nied_topology_free(std::ptr::null_mut());
         }
     }
+}
+ 
+// 0 reject, 1 unchanged, 2 rebuild. Wire coordinates preserve infinities and
+// encode NaN as null (NaN must not match another NaN).
+fn array_directory(v: &Value) -> i32 {
+    let Some(next) = v["coordinates"].as_array() else { return 0 };
+    let Some(old) = v["old"].as_array() else { return 0 };
+    if next.is_empty() { return 3; }
+    if v["values"].as_u64() != Some(next.len() as u64) { return 0; }
+    let jian = v["jian"].as_bool() == Some(true);
+    let keys = ["codes", "names", "regions", "types"];
+    if jian && (keys.iter().any(|k| v[*k].as_array().map(Vec::len) != Some(next.len()))
+        || v["codes"].as_array().unwrap().iter().any(|x| x.as_str().is_none_or(str::is_empty))) {
+        return 0;
+    }
+    if old.len() != next.len() { return 2; }
+    let coord_eq = |a: &Value, b: &Value| match (a.as_f64(), b.as_f64()) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.as_str().is_some() && a.as_str() == b.as_str(),
+    };
+    for (i, (new, old)) in next.iter().zip(old).enumerate() {
+        if !coord_eq(&new[0], &old[0]) || !coord_eq(&new[1], &old[1]) { return 2; }
+        if jian {
+            for (j, key) in keys.iter().enumerate() {
+                let incoming = v[*key][i].as_str().unwrap_or("");
+                if (j == 0 || !incoming.is_empty()) && old[2+j].as_str() != Some(incoming) {
+                    return 2;
+                }
+            }
+        }
+    }
+    1
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rq_nied_array_directory_v1(input: *const u8, bytes: usize) -> i32 {
+    if input.is_null() || bytes > isize::MAX as usize { return 0; }
+    let data = unsafe { std::slice::from_raw_parts(input, bytes) };
+    serde_json::from_slice(data).ok().as_ref().map_or(0, array_directory)
+}
+
+#[test]
+fn array_directory_preserves_jian_optional_metadata() {
+    let mut v = json!({"jian": true, "values": 1, "coordinates": [[-0.0,2.0]],
+        "old": [[0.0,2.0,"A","name","region","type"]], "codes":["A"], "names":[""],
+        "regions":[""], "types":[""]});
+    assert_eq!(array_directory(&v), 1);
+    v["regions"][0] = json!("new");
+    assert_eq!(array_directory(&v), 2);
+    v["codes"][0] = json!("");
+    assert_eq!(array_directory(&v), 0);
+    v["coordinates"] = json!([]);
+    assert_eq!(array_directory(&v), 3);
+}
+
+const NO_STAMP: i64 = i64::MIN;
+fn frame_output(rows: &[[i64; 6]], choose_receipt: bool) -> (i64, i64, Vec<[i64; 5]>) {
+    let (mut data, mut receipt) = (-1, -1);
+    let (mut newest_data, mut newest_receipt) = (NO_STAMP, NO_STAMP);
+    let mut obs = Vec::new();
+    for (index, &[stamp, received, update, active, ka, detect]) in rows.iter().enumerate() {
+        let index = index as i64;
+        if stamp > newest_data { data = index; newest_data = stamp; }
+        if choose_receipt && received > newest_receipt { receipt = index; newest_receipt = received; }
+        if active != 0 {
+            let level = match ka {
+                ..=7 => 0, 8..=9 => 1, 10..=11 => 2, 12..=13 => 3, 14..=15 => 4,
+                16 => 5, 17 => 6, 18 => 7, 19 => 8, _ => 9,
+            };
+            let quarters = match ka { ..=0 => -12, 20.. => 26, _ => ka * 2 - 13 };
+            let kind = if stamp != NO_STAMP { 0 } else if update != NO_STAMP { 1 } else { 2 };
+            obs.push([index, kind, level, quarters, i64::from(detect == 1) | (i64::from(detect >= 6) << 1)]);
+        }
+    }
+    (data, receipt, obs)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rq_nied_frame_output_v1(
+    input: *const [i64; 6], count: usize, receipt: i32, out: *mut i64,
+) -> i32 {
+    if input.is_null() || out.is_null() || count > isize::MAX as usize / 48 - 1 { return 0; }
+    let rows = unsafe { std::slice::from_raw_parts(input, count) };
+    let (stamp, arrival, obs) = frame_output(rows, receipt != 0);
+    unsafe {
+        *out = stamp; *out.add(1) = arrival; *out.add(2) = obs.len() as i64;
+        for (i, row) in obs.iter().enumerate() {
+            std::ptr::copy_nonoverlapping(row.as_ptr(), out.add(3 + i*5), 5);
+        }
+    }
+    1
+}
+
+#[test]
+fn frame_output_uses_first_tied_stamp_and_preserves_obs_ka() {
+    let rows = [[4, 1, 9, 1, 16, 1], [4, 9, 1, 0, 17, 6],
+        [NO_STAMP, 9, 3, 1, -3, 6], [NO_STAMP, NO_STAMP, NO_STAMP, 1, 30, 0]];
+    let (data, receipt, obs) = frame_output(&rows, true);
+    assert_eq!((data, receipt), (0, 1));
+    assert_eq!(obs, [[0, 0, 5, 19, 1], [2, 1, 0, -12, 2], [3, 2, 9, 26, 0]]);
+    assert_eq!(frame_output(&rows, false).1, -1);
 }

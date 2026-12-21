@@ -89,8 +89,7 @@ pub unsafe extern "C" fn rq_mobile_eew_popup_select(
 
 /// Common local intensity used by this popup. Preserve its previous
 /// magnitude/distance relation and never substitute a reported maximum.
-#[no_mangle]
-pub extern "C" fn rq_mobile_eew_popup_local_intensity(
+pub(crate) fn popup_local_intensity(
     magnitude: f64,
     user_lat: f64,
     user_lon: f64,
@@ -110,6 +109,17 @@ pub extern "C" fn rq_mobile_eew_popup_local_intensity(
         .clamp(0.0, 1.0);
     let distance = (6371.0 * 2.0 * a.sqrt().atan2((1.0 - a).sqrt())).max(1.0);
     (0.92 + 1.63 * magnitude - 3.49 * (distance + 7.0).ln() / std::f64::consts::LN_10).max(0.0)
+}
+
+#[no_mangle]
+pub extern "C" fn rq_mobile_eew_popup_local_intensity(
+    magnitude: f64,
+    user_lat: f64,
+    user_lon: f64,
+    event_lat: f64,
+    event_lon: f64,
+) -> f64 {
+    popup_local_intensity(magnitude, user_lat, user_lon, event_lat, event_lon)
 }
 
 #[cfg(test)]

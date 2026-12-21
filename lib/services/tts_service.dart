@@ -3,14 +3,16 @@ import 'dart:collection';
 import 'dart:io';
 
 import 'package:audioplayers/audioplayers.dart';
+import 'package:clock/clock.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
 import '../models/system_voice_availability.dart';
 import 'native_windows_tts.dart';
-import 'windows_sapi_worker.dart';
+import 'native_eew_voice_reports.dart';
 
 class TtsVoiceOption {
   final String id;
@@ -79,7 +81,25 @@ class _TtsJob {
 class TtsService {
   static final TtsService _instance = TtsService._internal();
   factory TtsService() => _instance;
-  TtsService._internal();
+  TtsService._internal({
+    bool? rustQueueRequired,
+    NativeSpeechQueue? Function()? openRustQueue,
+  }) : _rustQueueRequiredOverride = rustQueueRequired,
+       _openRustQueue = openRustQueue ?? NativeSpeechQueue.open;
+
+  // Production always uses the singleton. An isolated host can compare the
+  // old queue and simulate a missing DLL without changing the App's gate.
+  @visibleForTesting
+  factory TtsService.forTesting({
+    bool? rustQueueRequired,
+    NativeSpeechQueue? Function()? openRustQueue,
+  }) => TtsService._internal(
+    rustQueueRequired: rustQueueRequired,
+    openRustQueue: openRustQueue,
+  );
+
+  final bool? _rustQueueRequiredOverride;
+  final NativeSpeechQueue? Function() _openRustQueue;
 
   static const enabledKey = 'tts_enabled';
   static const eventEnabledKey = 'tts_event_enabled';
@@ -114,11 +134,81 @@ class TtsService {
   Completer<void>? _gptSovitsPlaybackCanceled;
   Completer<void>? _windowsPlaybackCanceled;
   Future<void>? _playbackStopFuture;
-  final WindowsSapiWorker _windowsSapiWorker = WindowsSapiWorker();
   AudioPlayer? _gptSovitsPlayer;
   AudioPlayer? _windowsTtsPlayer;
   @visibleForTesting
   Future<void> Function(String text)? windowsSpeechOverrideForTest;
+  @visibleForTesting
+  Future<void> Function()? stopPlaybackOverrideForTest;
+  @visibleForTesting
+  int Function()? rustQueueMonotonicOverrideForTest;
+  @visibleForTesting
+  Map<String, dynamic> Function(String operation, Map<String, dynamic> inputs)?
+  rustStepOverrideForTest;
+
+  // Test seam: lets a Windows host exercise the Android foreground route
+  // without changing the production platform gate.
+  @visibleForTesting
+  bool? debugAndroidOverride;
+
+  bool get _isAndroid =>
+      !kIsWeb && (debugAndroidOverride ?? Platform.isAndroid);
+  bool get _isWindows => !kIsWeb && !_isAndroid && Platform.isWindows;
+
+  // Fixed when the singleton first uses playback: the two arbiters never run
+  // together, including for ordinary alerts and settings previews.
+  bool get _requiresRustQueue =>
+      _rustQueueRequiredOverride ?? (_isAndroid || _isWindows);
+
+  String get _platformLabel => _isAndroid
+      ? 'Android'
+      : (_isWindows ? 'Windows' : Platform.operatingSystem);
+
+  // Android and Windows builds cannot opt out of the native queue or
+  // silently use the compatibility queue; the old opt-in remains elsewhere.
+  late final NativeSpeechQueue? _rustQueue = _initializeRustQueue();
+
+  Object? _rustSpeechQueueError;
+  Object? get rustSpeechQueueError {
+    if (_requiresRustQueue && _rustQueue == null) return _rustSpeechQueueError;
+    return null;
+  }
+
+  NativeSpeechQueue? _initializeRustQueue() {
+    if (!_requiresRustQueue &&
+        !(_rustQueueRequiredOverride == null &&
+            const bool.fromEnvironment('RQ_TTS_RUST_SHARED_QUEUE'))) {
+      return null;
+    }
+    try {
+      final queue = _openRustQueue();
+      if (queue != null || !_requiresRustQueue) return queue;
+      throw StateError('$_platformLabel Rust speech queue ABI unavailable');
+    } catch (error) {
+      if (!_requiresRustQueue) rethrow;
+      _rustSpeechQueueError = error;
+      debugPrint(
+        '$_platformLabel speech queue unavailable; queue playback disabled: '
+        '$error',
+      );
+      return null;
+    }
+  }
+
+  late final _speechClock = clock.stopwatch()..start();
+  final Map<int, bool Function()> _rustCurrentChecks = {};
+  @visibleForTesting
+  bool get usesRustSpeechQueue => _rustQueue != null;
+
+  int _rustNextRef = 0;
+  int _rustDedupeCount = 0;
+  Timer? _rustTimer;
+  ({int ticket, _TtsJob job})? _rustPlayback;
+  Future<void>? _rustStopAwait;
+
+  int get _rustNow =>
+      rustQueueMonotonicOverrideForTest?.call() ??
+      _speechClock.elapsedMilliseconds;
   List<TtsVoiceOption> _voices = const [TtsVoiceOption.systemDefault];
 
   bool enabled = false;
@@ -156,7 +246,7 @@ class TtsService {
 
   Future<List<TtsVoiceOption>> loadVoices() async {
     await _ensureInitialized();
-    if (!kIsWeb && Platform.isWindows) {
+    if (_isWindows) {
       return _loadWindowsVoices();
     }
     try {
@@ -228,9 +318,7 @@ class TtsService {
       this.gptSovitsPromptText = gptSovitsPromptText;
     }
 
-    if (!this.gptSovitsEnabled &&
-        _engineReady &&
-        (kIsWeb || !Platform.isWindows)) {
+    if (!this.gptSovitsEnabled && _engineReady && (kIsWeb || !_isWindows)) {
       await _applyEngineConfig();
     }
 
@@ -286,7 +374,41 @@ class TtsService {
     bool Function()? isCurrent,
     bool isUpdate = false,
     Duration delay = const Duration(milliseconds: 1150),
-  }) {
+  }) async {
+    if (_rustQueue != null) {
+      await _ensureInitialized();
+      int? ref;
+      if (isCurrent != null) {
+        // Rust decides event/update/master gates and empty cleaned text
+        // before the host validity callback is read, matching legacy
+        // speakEvent. A closed gate never calls isCurrent or writes dedupe.
+        final gate = _rustStep('event-gate', {
+          'body': text,
+          'isUpdate': isUpdate,
+        });
+        if (gate['open'] != true || !isCurrent()) {
+          await _rustStopAwait;
+          return;
+        }
+        ref = ++_rustNextRef;
+        _rustCurrentChecks[ref] = isCurrent;
+      }
+      // Rust owns eventEnabled/updateEnabled, text cleaning, the event:
+      // dedupe key/window, delay and FIFO enqueue. Flutter only supplies the
+      // host validity result/callback and the shared plugin bridge.
+      _applyRustSpeech('event', {
+        'key': eventKey,
+        'dedupe': dedupeKey,
+        'body': text,
+        'isUpdate': isUpdate,
+        'current': true,
+        'opaque': ref,
+        'delayMs': delay.inMilliseconds,
+      });
+      await _rustStopAwait;
+      return;
+    }
+    if (_requiresRustQueue) return;
     if (!eventEnabled) return Future.value();
     if (isUpdate && !updateEnabled) return Future.value();
     return speak(
@@ -300,6 +422,354 @@ class TtsService {
     );
   }
 
+  // This formal Windows information contract accepts both legacy templates.
+  // Rust owns gate, phase, dedupe and delay, then uses the same speech queue.
+  Object? _rustJmaInformationError;
+  Object? get rustJmaInformationError => _rustJmaInformationError;
+  void queueWindowsJmaInformation({
+    required String key,
+    required String source,
+    required String title,
+    required String report,
+    required bool useShindo,
+    required bool isLpgm,
+    required bool isVolcano,
+    required bool isFirst,
+    required String firstBody,
+    required String updateBody,
+  }) {
+    if (_rustJmaInformationError != null) return;
+    if (_rustQueue == null) {
+      _rustJmaInformationError =
+          rustSpeechQueueError ??
+          StateError('Windows Rust JMA information queue unavailable');
+      return;
+    }
+    try {
+      _applyRustSpeech('jma-information', {
+        'key': key,
+        'source': source,
+        'title': title,
+        'report': report,
+        'useShindo': useShindo,
+        'isLpgm': isLpgm,
+        'isVolcano': isVolcano,
+        'first': isFirst,
+        'firstBody': _cleanText(firstBody),
+        'updateBody': _cleanText(updateBody),
+      });
+    } catch (error) {
+      _rustJmaInformationError = error;
+      debugPrint(
+        'Windows Rust JMA information selection unavailable; JMA information voice disabled: $error',
+      );
+    }
+  }
+
+  // Android ordinary JMA information: Rust owns wording, report status, the
+  // event/update switches, the event: dedupe key/window, 1250 ms delay and
+  // FIFO enqueue. The Android formal route only sends ordinary jmaEqlist
+  // events (useShindo, not LPGM, no volcano, not 遠地噴火); other classes keep
+  // their existing Android routes.
+  Object? _rustAndroidJmaInformationError;
+  Object? get rustAndroidJmaInformationError => _rustAndroidJmaInformationError;
+  void queueAndroidJmaInformation({
+    required String key,
+    required String source,
+    required String title,
+    required String report,
+    required String hypocenter,
+    required double magnitude,
+    required double depth,
+    required String maxIntensity,
+    required bool useShindo,
+    required bool isJmaLpgm,
+    required bool isCanceled,
+    required String warnArea,
+    required String? volcanoDisplayLocation,
+    required bool isFirst,
+  }) {
+    if (_rustAndroidJmaInformationError != null) return;
+    if (_rustQueue == null) {
+      _rustAndroidJmaInformationError =
+          rustSpeechQueueError ??
+          StateError('Android Rust JMA information queue unavailable');
+      debugPrint(
+        'Android Rust JMA information selection unavailable; JMA information voice disabled: '
+        '$_rustAndroidJmaInformationError',
+      );
+      return;
+    }
+    try {
+      _applyRustSpeech('jma-ordinary-information', {
+        'key': key,
+        'source': source,
+        'title': title,
+        'report': report,
+        'hypocenter': hypocenter,
+        'magnitude': magnitude.isFinite ? magnitude : magnitude.toString(),
+        'depth': depth.isFinite ? depth : depth.toString(),
+        'maxIntensity': maxIntensity,
+        'useShindo': useShindo,
+        'isJmaLpgm': isJmaLpgm,
+        'isCanceled': isCanceled,
+        'warnArea': warnArea,
+        'volcano': volcanoDisplayLocation == null
+            ? null
+            : {'displayLocation': volcanoDisplayLocation},
+        'first': isFirst,
+      });
+    } catch (error) {
+      _rustAndroidJmaInformationError = error;
+      debugPrint(
+        'Android Rust JMA information selection unavailable; JMA information voice disabled: '
+        '$error',
+      );
+    }
+  }
+
+  // Android LPGM information: only the two supported Android entries
+  // (`jmaLpgm` source and `jmaEqlist` with `isJmaLpgm`) use this op. Rust
+  // owns wording, report status, the event/update switches, the event:
+  // dedupe key/window, 1250 ms delay and FIFO enqueue. Its error latch is
+  // independent from ordinary JMA information, so either capability can be
+  // unavailable without affecting the other or legacy event speech.
+  Object? _rustAndroidJmaLpgmInformationError;
+  Object? get rustAndroidJmaLpgmInformationError =>
+      _rustAndroidJmaLpgmInformationError;
+  void queueAndroidJmaLpgmInformation({
+    required String key,
+    required String source,
+    required String title,
+    required String report,
+    required String hypocenter,
+    required double magnitude,
+    required double depth,
+    required String maxIntensity,
+    required bool useShindo,
+    required bool isJmaLpgm,
+    required bool isCanceled,
+    required String warnArea,
+    required bool isFirst,
+  }) {
+    if (_rustAndroidJmaLpgmInformationError != null) return;
+    if (_rustQueue == null) {
+      _rustAndroidJmaLpgmInformationError =
+          rustSpeechQueueError ??
+          StateError('Android Rust LPGM information queue unavailable');
+      debugPrint(
+        'Android Rust LPGM information selection unavailable; LPGM voice disabled: '
+        '$_rustAndroidJmaLpgmInformationError',
+      );
+      return;
+    }
+    try {
+      _applyRustSpeech('jma-lpgm-information', {
+        'key': key,
+        'source': source,
+        'title': title,
+        'report': report,
+        'hypocenter': hypocenter,
+        'magnitude': magnitude.isFinite ? magnitude : magnitude.toString(),
+        'depth': depth.isFinite ? depth : depth.toString(),
+        'maxIntensity': maxIntensity,
+        'useShindo': useShindo,
+        'isJmaLpgm': isJmaLpgm,
+        'isCanceled': isCanceled,
+        'warnArea': warnArea,
+        'first': isFirst,
+      });
+    } catch (error) {
+      _rustAndroidJmaLpgmInformationError = error;
+      debugPrint(
+        'Android Rust LPGM information selection unavailable; LPGM voice disabled: '
+        '$error',
+      );
+    }
+  }
+
+  // Android JMA distant-eruption information (`遠地噴火`): only the
+  // `jmaEqlist` entry with a `遠地噴火` title, not LPGM and no local-volcano
+  // payload, uses this op. Rust owns wording, report status, gates, dedupe,
+  // 1250 ms delay and FIFO enqueue through the shared event_speech queue. Its
+  // error latch is independent, so a missing capability disables only this
+  // class without Dart fallback or affecting other speech.
+  Object? _rustAndroidJmaFarEruptionInformationError;
+  Object? get rustAndroidJmaFarEruptionInformationError =>
+      _rustAndroidJmaFarEruptionInformationError;
+  void queueAndroidJmaFarEruptionInformation({
+    required String key,
+    required String source,
+    required String title,
+    required String report,
+    required String hypocenter,
+    required double magnitude,
+    required double depth,
+    required String maxIntensity,
+    required bool useShindo,
+    required bool isJmaLpgm,
+    required bool isCanceled,
+    required String warnArea,
+    required bool isFirst,
+  }) {
+    if (_rustAndroidJmaFarEruptionInformationError != null) return;
+    if (_rustQueue == null) {
+      _rustAndroidJmaFarEruptionInformationError =
+          rustSpeechQueueError ??
+          StateError(
+            'Android Rust JMA far eruption information queue unavailable',
+          );
+      debugPrint(
+        'Android Rust JMA far eruption information selection unavailable; far eruption voice disabled: '
+        '$_rustAndroidJmaFarEruptionInformationError',
+      );
+      return;
+    }
+    try {
+      _applyRustSpeech('jma-far-eruption-information', {
+        'key': key,
+        'source': source,
+        'title': title,
+        'report': report,
+        'hypocenter': hypocenter,
+        'magnitude': magnitude.isFinite ? magnitude : magnitude.toString(),
+        'depth': depth.isFinite ? depth : depth.toString(),
+        'maxIntensity': maxIntensity,
+        'useShindo': useShindo,
+        'isJmaLpgm': isJmaLpgm,
+        'isCanceled': isCanceled,
+        'warnArea': warnArea,
+        'first': isFirst,
+      });
+    } catch (error) {
+      _rustAndroidJmaFarEruptionInformationError = error;
+      debugPrint(
+        'Android Rust JMA far eruption information selection unavailable; far eruption voice disabled: '
+        '$error',
+      );
+    }
+  }
+
+  // Android foreground information outside the dedicated JMA ordinary/LPGM/
+  // far-eruption contracts. Rust owns wording, report status, event/update
+  // gates, the event: dedupe key/window, 1250 ms delay, FIFO enqueue and the
+  // EMSC host-key/opaque callback wiring. Its error latch is independent, so a
+  // missing capability disables only this class without Dart fallback.
+  Object? _rustAndroidInformationError;
+  Object? get rustAndroidInformationError => _rustAndroidInformationError;
+  void queueAndroidInformation({
+    required String key,
+    required String source,
+    required String title,
+    required String report,
+    required String hypocenter,
+    required double magnitude,
+    required double depth,
+    required String maxIntensity,
+    required bool useShindo,
+    required bool isJmaLpgm,
+    required bool isCanceled,
+    required String warnArea,
+    required String? volcanoDisplayLocation,
+    required bool isFirst,
+    String? eventKey,
+    bool Function()? isCurrent,
+  }) {
+    if (_rustAndroidInformationError != null) return;
+    if (_rustQueue == null) {
+      _rustAndroidInformationError =
+          rustSpeechQueueError ??
+          StateError('Android Rust information queue unavailable');
+      debugPrint(
+        'Android Rust information selection unavailable; information voice disabled: '
+        '$_rustAndroidInformationError',
+      );
+      return;
+    }
+    try {
+      final fields = <String, dynamic>{
+        'key': key,
+        'source': source,
+        'title': title,
+        'report': report,
+        'hypocenter': hypocenter,
+        'magnitude': magnitude.isFinite ? magnitude : magnitude.toString(),
+        'depth': depth.isFinite ? depth : depth.toString(),
+        'maxIntensity': maxIntensity,
+        'useShindo': useShindo,
+        'isJmaLpgm': isJmaLpgm,
+        'isCanceled': isCanceled,
+        'warnArea': warnArea,
+        'volcano': volcanoDisplayLocation == null
+            ? null
+            : {'displayLocation': volcanoDisplayLocation},
+        'first': isFirst,
+      };
+      int? ref;
+      if (eventKey != null && isCurrent != null) {
+        // EMSC keeps the legacy speakEvent order: Rust answers the closed
+        // gate before the host callback is read; the callback is then bound to
+        // the queued job by opaque reference.
+        final gate = _rustStep('android-information-gate', fields);
+        if (gate['open'] != true || !isCurrent()) return;
+        ref = ++_rustNextRef;
+        _rustCurrentChecks[ref] = isCurrent;
+      }
+      _applyRustSpeech('android-information', {
+        ...fields,
+        'eventKey': eventKey,
+        'current': true,
+        'opaque': ref,
+      });
+    } catch (error) {
+      _rustAndroidInformationError = error;
+      debugPrint(
+        'Android Rust information selection unavailable; information voice disabled: '
+        '$error',
+      );
+    }
+  }
+
+  // Android EEW reports resolved by the shared Rust owner. The owner already
+  // produced the kind/dedupe/body; this submits the shared queue `report` op
+  // directly so Rust owns the event/update gates, dedupe window and expiry.
+  Object? _rustAndroidEewReportError;
+  Object? get rustAndroidEewReportError => _rustAndroidEewReportError;
+  void queueAndroidEewReport({
+    required String key,
+    required EewSpeechKind kind,
+    required String dedupeKey,
+    required String body,
+  }) {
+    if (_rustAndroidEewReportError != null) return;
+    if (_rustQueue == null) {
+      _rustAndroidEewReportError =
+          rustSpeechQueueError ??
+          StateError('Android Rust EEW report queue unavailable');
+      debugPrint(
+        'Android Rust EEW report speech unavailable; EEW voice disabled: '
+        '$_rustAndroidEewReportError',
+      );
+      return;
+    }
+    try {
+      _applyRustSpeech('report', {
+        'key': key,
+        'kind': kind.name,
+        'body': body,
+        'dedupe': dedupeKey.startsWith('event:')
+            ? dedupeKey.substring('event:'.length)
+            : dedupeKey,
+        'delayMs': 1250,
+      });
+    } catch (error) {
+      _rustAndroidEewReportError = error;
+      debugPrint(
+        'Android Rust EEW report speech unavailable; EEW voice disabled: $error',
+      );
+    }
+  }
+
   Future<void> speakEew(
     String text, {
     required String eventKey,
@@ -308,7 +778,9 @@ class TtsService {
     Duration delay = const Duration(milliseconds: 1250),
   }) {
     if (!eventEnabled) return Future.value();
-    if (kind == EewSpeechKind.update &&
+    if (!_requiresRustQueue &&
+        _rustQueue == null &&
+        kind == EewSpeechKind.update &&
         !updateEnabled &&
         !_queue.any(
           (job) => job.eewEventKey == eventKey && job.isCriticalEew,
@@ -329,7 +801,10 @@ class TtsService {
   }
 
   Future<void> speakCountdown(String eventId, int seconds) {
-    if (!countdownEnabled) return Future.value();
+    if (_rustQueue != null) {
+      return _rustCountdown(eventId, seconds);
+    }
+    if (_requiresRustQueue || !countdownEnabled) return Future.value();
     if (_hasCriticalEewSpeech) return Future.value();
     return speak(
       '$seconds',
@@ -341,7 +816,10 @@ class TtsService {
   }
 
   Future<void> speakArrival(String eventId) {
-    if (!countdownEnabled) return Future.value();
+    if (_rustQueue != null) {
+      return _rustCountdown(eventId, null);
+    }
+    if (_requiresRustQueue || !countdownEnabled) return Future.value();
     if (_hasCriticalEewSpeech) return Future.value();
     return speak(
       '\u5730\u9707\u6ce2\u5230\u8fbe\u3002',
@@ -367,6 +845,38 @@ class TtsService {
     await _ensureInitialized();
     final cleaned = _cleanText(text);
     if (!enabled || cleaned.isEmpty || isCurrent?.call() == false) return;
+
+    if (_rustQueue != null) {
+      if (eewEventKey != null && eewKind != null) {
+        final key = dedupeKey!;
+        _applyRustSpeech('report', {
+          'key': eewEventKey,
+          'kind': eewKind.name,
+          'body': cleaned,
+          'dedupe': key.startsWith('event:') ? key.substring(6) : key,
+          'delayMs': delay.inMilliseconds,
+        });
+      } else {
+        int? ref;
+        if (isCurrent != null) {
+          ref = ++_rustNextRef;
+          _rustCurrentChecks[ref] = isCurrent;
+        }
+        _applyRustSpeech('ordinary', {
+          'key': eventKey,
+          'body': cleaned,
+          'dedupe': dedupeKey,
+          'windowMs': dedupeWindow.inMilliseconds,
+          'opaque': ref,
+          'interrupt': interrupt,
+          'preserveCritical': preserveCriticalEew,
+          'delayMs': delay.inMilliseconds,
+        });
+      }
+      await _rustStopAwait;
+      return;
+    }
+    if (_requiresRustQueue) return;
 
     if (dedupeKey != null && dedupeWindow > Duration.zero) {
       final now = DateTime.now();
@@ -441,7 +951,8 @@ class TtsService {
   }
 
   @visibleForTesting
-  int get dedupeCacheSize => _lastSpokenAt.length;
+  int get dedupeCacheSize =>
+      _rustQueue == null ? _lastSpokenAt.length : _rustDedupeCount;
 
   bool get _hasCriticalEewSpeech =>
       (_activeJob?.isCriticalEew == true && _activeJob?.obsolete != true) ||
@@ -494,6 +1005,11 @@ class TtsService {
   }
 
   void discardEew(String eventKey) {
+    if (_rustQueue != null) {
+      _applyRustSpeech('discard-report', {'key': eventKey});
+      return;
+    }
+    if (_requiresRustQueue) return;
     _queue.removeWhere((job) => job.eewEventKey == eventKey);
     if (_activeJob?.eewEventKey != eventKey) return;
     _activeJob!.cancel();
@@ -502,6 +1018,11 @@ class TtsService {
   }
 
   void discardEvent(String eventKey) {
+    if (_rustQueue != null) {
+      _applyRustSpeech('discard-ordinary', {'key': eventKey});
+      return;
+    }
+    if (_requiresRustQueue) return;
     _queue.removeWhere((job) => job.eventKey == eventKey);
     if (_activeJob?.eventKey != eventKey) return;
     _activeJob!.cancel();
@@ -532,15 +1053,20 @@ class TtsService {
   }
 
   Future<void> _stopActivePlaybackBackend() async {
+    final fakeStop = stopPlaybackOverrideForTest;
+    if (fakeStop != null) {
+      await fakeStop();
+      return;
+    }
     if (gptSovitsEnabled) {
       _gptSovitsGeneration++;
       if (_gptSovitsPlaybackCanceled?.isCompleted == false) {
         _gptSovitsPlaybackCanceled!.complete();
       }
       await _gptSovitsPlayer?.stop();
-    } else if (!kIsWeb && Platform.isWindows) {
+    } else if (_isWindows) {
       _windowsGeneration++;
-      if (_windowsSapiWorker.isSynthesizing) _windowsSapiWorker.abort();
+      await NativeWindowsTts.cancelActive();
       if (_windowsPlaybackCanceled?.isCompleted == false) {
         _windowsPlaybackCanceled!.complete();
       }
@@ -551,13 +1077,31 @@ class TtsService {
   }
 
   Future<void> stop() async {
+    if (_rustQueue != null) {
+      _applyRustSpeech('stop', const {});
+      final pendingStop = _rustStopAwait;
+      if (pendingStop != null) {
+        await pendingStop;
+        return;
+      }
+      // Legacy stop() still calls the system plugin stop when the engine is
+      // ready even if no playback ticket is active. Keep that observable
+      // plugin call for the idle (or delayed-pending) shared queue path.
+      if (_engineReady) {
+        await _safeTtsCall(() => _flutterTts.stop());
+      }
+      await _gptSovitsPlayer?.stop();
+      await _windowsTtsPlayer?.stop();
+      return;
+    }
+    if (_requiresRustQueue) return;
     _queue.clear();
     _generation++;
     _activeJob?.cancel();
     _cancelActiveDelay();
     _gptSovitsGeneration++;
     _windowsGeneration++;
-    if (_windowsSapiWorker.isSynthesizing) _windowsSapiWorker.abort();
+    await NativeWindowsTts.cancelActive();
     if (_gptSovitsPlaybackCanceled?.isCompleted == false) {
       _gptSovitsPlaybackCanceled!.complete();
     }
@@ -637,7 +1181,7 @@ class TtsService {
       file = File(
         '${dir.path}/rq_windows_tts_${DateTime.now().microsecondsSinceEpoch}.wav',
       );
-      await _windowsSapiWorker.synthesize(
+      await NativeWindowsTts.synthesize(
         text: text,
         file: file.path,
         rate: _windowsRate(),
@@ -659,10 +1203,8 @@ class TtsService {
         await player.stop();
         return;
       }
-      await Future.any([
-        playbackFinished.future,
-        playbackCanceled.future,
-      ]).timeout(const Duration(minutes: 5), onTimeout: () {});
+      await Future.any([playbackFinished.future, playbackCanceled.future])
+          .timeout(const Duration(minutes: 5), onTimeout: () {});
       if (!playbackFinished.isCompleted && !playbackCanceled.isCompleted) {
         await player.stop();
       }
@@ -727,10 +1269,8 @@ class TtsService {
         await player.stop();
         return;
       }
-      await Future.any([
-        playbackFinished.future,
-        playbackCanceled.future,
-      ]).timeout(const Duration(minutes: 5), onTimeout: () {});
+      await Future.any([playbackFinished.future, playbackCanceled.future])
+          .timeout(const Duration(minutes: 5), onTimeout: () {});
       if (!playbackFinished.isCompleted && !playbackCanceled.isCompleted) {
         await player.stop();
       }
@@ -839,6 +1379,109 @@ class TtsService {
     }
   }
 
+  Future<void> _rustCountdown(String key, int? seconds) async {
+    if (!countdownEnabled) return;
+    await _ensureInitialized();
+    _applyRustSpeech(seconds == null ? 'arrival' : 'countdown', {
+      'key': key,
+      'seconds': seconds,
+    });
+    await _rustStopAwait;
+  }
+
+  Map<String, dynamic> _rustStep(
+    String operation,
+    Map<String, dynamic> inputs,
+  ) {
+    final request = {
+      'wallMs': clock.now().millisecondsSinceEpoch,
+      'monoMs': _rustNow,
+      'settings': {
+        'enabled': enabled,
+        'event': eventEnabled,
+        'update': updateEnabled,
+        'countdown': countdownEnabled,
+      },
+      ...inputs,
+    };
+    final override = rustStepOverrideForTest;
+    if (override != null) return override(operation, request);
+    return _rustQueue!.step(operation, request);
+  }
+
+  void _applyRustSpeech(String operation, Map<String, dynamic> inputs) {
+    final result = _rustStep(operation, inputs);
+    _rustTimer?.cancel();
+    final deadline = result['deadline'] as int?;
+    if (deadline != null) {
+      final wait = deadline - _rustNow;
+      _rustTimer = Timer(
+        Duration(milliseconds: wait < 0 ? 0 : wait),
+        () => _applyRustSpeech('tick', const {}),
+      );
+    }
+    speakingNotifier.value = result['busy'] as bool;
+    _rustDedupeCount = result['dedupeCount'] as int;
+    final refs = (result['liveOpaque'] as List).cast<int>().toSet();
+    _rustCurrentChecks.removeWhere((key, value) => !refs.contains(key));
+    for (final raw in result['intents'] as List) {
+      final intent = raw as Map;
+      final ticket = intent['ticket'] as int;
+      if (intent['intent'] == 'stop') {
+        final active = _rustPlayback;
+        if (active?.ticket != ticket) {
+          throw StateError('Rust TTS issued stop for a non-current ticket');
+        }
+        active!.job.cancel();
+        final stop = _stopRustSpeech(ticket);
+        _rustStopAwait = stop;
+        unawaited(
+          stop.whenComplete(() {
+            if (identical(_rustStopAwait, stop)) _rustStopAwait = null;
+          }),
+        );
+      } else {
+        final job = _TtsJob(
+          text: intent['body'] as String,
+          interrupt: intent['interrupt'] as bool,
+          isCurrent: _rustCurrentChecks[intent['opaque']],
+        );
+        job.playbackStarted = true;
+        _rustPlayback = (ticket: ticket, job: job);
+        unawaited(_playRustSpeech(ticket, job));
+      }
+    }
+  }
+
+  Future<void> _stopRustSpeech(int ticket) async {
+    try {
+      await _stopActivePlaybackBackend();
+    } catch (error) {
+      debugPrint('TTS: stop failed: $error');
+    } finally {
+      if (_rustPlayback?.ticket == ticket) _rustPlayback = null;
+      _applyRustSpeech('stopped', {'ticket': ticket});
+    }
+  }
+
+  Future<void> _playRustSpeech(int ticket, _TtsJob job) async {
+    try {
+      if (job.isCurrent?.call() != false) {
+        await _playJob(job);
+      } else {
+        // Keep callbacks out of the synchronous Rust dispatcher.
+        await Future<void>.value();
+      }
+    } catch (error) {
+      debugPrint('TTS: playback failed: $error');
+    } finally {
+      if (!job.obsolete && _rustPlayback?.ticket == ticket) {
+        _rustPlayback = null;
+        _applyRustSpeech('completed', {'ticket': ticket});
+      }
+    }
+  }
+
   Future<void> _processQueue() async {
     if (_processing) return;
     _processing = true;
@@ -890,7 +1533,7 @@ class TtsService {
       await _speakViaGptSovits(job.text);
       return;
     }
-    if (!kIsWeb && Platform.isWindows) {
+    if (_isWindows) {
       await (windowsSpeechOverrideForTest?.call(job.text) ??
           _speakViaWindowsSapi(job.text));
       return;
@@ -901,17 +1544,37 @@ class TtsService {
       await _safeTtsCall(() => _flutterTts.stop());
     }
     await _applyEngineConfig();
-    if (!job.obsolete) {
+    if (job.obsolete) return;
+    if (!_isAndroid) {
       await _safeTtsCall(() => _flutterTts.speak(job.text));
+      return;
+    }
+    // Android may lose the terminal callback entirely. Bound the wait for
+    // short alerts and allow longer messages up to the audio backend limit.
+    final budget = Duration(seconds: (15 + job.text.runes.length).clamp(30, 300));
+    final canceled = job.playbackCanceled ??= Completer<void>();
+    try {
+      await Future.any<void>([
+        _flutterTts.speak(job.text).then<void>((_) {}),
+        canceled.future,
+      ]).timeout(budget);
+    } on TimeoutException {
+      // Never let a timer belonging to a canceled job stop its successor.
+      if (!job.obsolete) {
+        debugPrint('[TTS] Android speech timed out after $budget');
+        await _safeTtsCall(() => _flutterTts.stop());
+      }
+    } catch (error) {
+      debugPrint('[TTS] Android speech failed: $error');
     }
   }
 
   Future<void> _ensureEngineReady() async {
     if (_engineReady) return;
     try {
-      await _flutterTts.awaitSpeakCompletion(true).timeout(
-        const Duration(seconds: 5),
-      );
+      await _flutterTts
+          .awaitSpeakCompletion(true)
+          .timeout(const Duration(seconds: 5));
       _engineReady = true;
     } catch (e) {
       debugPrint('[TTS] init error: $e');
@@ -978,7 +1641,9 @@ class TtsService {
 
   Future<void> _safeTtsCall(Future<dynamic> Function() action) async {
     try {
-      await action();
+      final pending = action();
+      // A failed engine must not block the queue in configuration or stop.
+      await (_isAndroid ? pending.timeout(const Duration(seconds: 5)) : pending);
     } catch (e) {
       debugPrint('[TTS] platform error: $e');
     }

@@ -1,4 +1,9 @@
 //! Original FSSN layout and binary overlay frames, in upstream station order.
+#[path = "fdsn_station_api.rs"]
+mod fdsn_station_api;
+#[path = "fssn_station_ingress.rs"]
+mod fssn_station_ingress;
+
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

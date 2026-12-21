@@ -1,7 +1,9 @@
 import 'dart:async';
 import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:web_socket_channel/web_socket_channel.dart';
+
 import 'api_json_decoder.dart';
 import 'source_socket.dart';
 import 'source_socket_error.dart';
@@ -29,7 +31,15 @@ class WhewsSocketClient {
     DateTime Function()? now,
     WebSocketChannel Function(Uri)? socketFactory,
     WhewsAuthorizationPolicy? authorizationPolicy,
-  }) : _apiToken = apiToken.trim(),
+    this.rustAnonymousLifecycle = false,
+    this.nativeAnonymousBatch,
+    this.nativeAnonymousOrdinary,
+    List<String>? loopbackEndpointsForTest,
+  }) : _loopbackEndpointsForTest = _checkedLoopbackEndpoints(
+         url,
+         loopbackEndpointsForTest,
+       ),
+       _apiToken = apiToken.trim(),
        _now = now ?? DateTime.now,
        _authorizationPolicy = authorizationPolicy ?? WhewsAuthorizationPolicy(),
        _socketFactory =
@@ -39,13 +49,119 @@ class WhewsSocketClient {
              connectTimeout: const Duration(seconds: 12),
            ));
 
+  // A single supported anonymous-loopback host can select the entire native
+  // connection bundle. This is not a production-domain enablement.
+  static const nativeLoopbackOwner = bool.fromEnvironment(
+    'RQ_NATIVE_WHEWS_LOOPBACK_OWNER',
+  );
+  static const nativeHeartbeatExperiment =
+      bool.fromEnvironment('RQ_NATIVE_WHEWS_LOOPBACK_HEARTBEAT_POLICY') ||
+      nativeLoopbackOwner;
+
+  @visibleForTesting
+  bool get usesNativeHeartbeatForTest => _usesNativeHeartbeat;
+
+  // Only the aggregate service enables this for its formal Windows route.
+  // An authenticated start keeps its old lifecycle/authorization contract.
+  final bool rustAnonymousLifecycle;
+  final void Function(List<dynamic>)? nativeAnonymousBatch;
+  final void Function(Map<dynamic, dynamic>)? nativeAnonymousOrdinary;
+  bool get _nativeAnonymousEnvelope => _apiToken.isEmpty &&
+      nativeAnonymousBatch != null && nativeAnonymousOrdinary != null;
+
+  bool get _formalAnonymousRust =>
+      rustAnonymousLifecycle && _apiToken.isEmpty;
+
+  static const nativeLifecycleExperiment =
+      bool.fromEnvironment('RQ_NATIVE_WHEWS_LOOPBACK_LIFECYCLE') ||
+      nativeLoopbackOwner;
+
+  @visibleForTesting
+  bool get usesNativeLifecycleForTest =>
+      _formalAnonymousRust ||
+      (nativeLifecycleExperiment && _isNativeAnonymousLoopback);
+
+  static const nativeRetryDeadlineExperiment =
+      bool.fromEnvironment('RQ_NATIVE_WHEWS_LOOPBACK_RETRY_DEADLINE') ||
+      nativeLoopbackOwner;
+
+  @visibleForTesting
+  bool get usesNativeRetryDeadlineForTest =>
+      _formalAnonymousRust ||
+      (nativeRetryDeadlineExperiment && usesNativeLifecycleForTest);
+
+  static const nativeConnectionClocksExperiment =
+      bool.fromEnvironment('RQ_NATIVE_WHEWS_LOOPBACK_CONNECTION_CLOCKS') ||
+      nativeLoopbackOwner;
+
+  @visibleForTesting
+  bool get usesNativeConnectionClocksForTest =>
+      _formalAnonymousRust ||
+      (nativeConnectionClocksExperiment && usesNativeRetryDeadlineForTest);
+
+  bool get _usesNativeHeartbeat =>
+      nativeHeartbeatExperiment && _isNativeAnonymousLoopback;
+
+  bool get _isNativeAnonymousLoopback {
+    if (_apiToken.isNotEmpty || !NativeWhewsConnection.supported) {
+      return false;
+    }
+    return _isAnonymousLoopbackUrl(activeUrl);
+  }
+
+  static bool _isAnonymousLoopbackUrl(String url) {
+    final uri = Uri.tryParse(url);
+    return uri != null &&
+        uri.scheme == 'ws' &&
+        uri.host == '127.0.0.1' &&
+        uri.hasPort &&
+        uri.port > 0 &&
+        uri.path == '/ws/all' &&
+        uri.userInfo.isEmpty &&
+        !uri.hasQuery &&
+        !uri.hasFragment;
+  }
+
+  static List<String>? _checkedLoopbackEndpoints(
+    String url,
+    List<String>? endpoints,
+  ) {
+    if (endpoints == null) return null;
+    if (endpoints.isEmpty ||
+        endpoints.first != url ||
+        !endpoints.every(_isAnonymousLoopbackUrl)) {
+      throw ArgumentError('WHEWS test endpoint list must be numeric loopback');
+    }
+    return List.unmodifiable(endpoints);
+  }
+
+  bool _heartbeatDeadline(
+    String kind,
+    Duration elapsed,
+    Duration legacyThreshold,
+    String action,
+  ) {
+    if (!_usesNativeHeartbeat && !usesNativeConnectionClocksForTest) {
+      return elapsed > legacyThreshold;
+    }
+    return NativeWhewsConnection.prepare({
+          'op': 'heartbeat_deadline',
+          'kind': kind,
+          'elapsedUs': elapsed.inMicroseconds,
+        }) ==
+        action;
+  }
+
   static const heartbeatInterval = Duration(seconds: 30);
   static const stallTimeout = Duration(seconds: 90);
   static const livenessTimeout = Duration(seconds: 20);
   final String url;
-  late final List<String> _urls = List<String>.from(
-    NativeWhewsConnection.prepare({'op': 'endpoints', 'url': url}) as List,
-  );
+  final List<String>? _loopbackEndpointsForTest;
+  late final List<String> _urls =
+      _loopbackEndpointsForTest ??
+      List<String>.from(
+        NativeWhewsConnection.prepare({'op': 'endpoints', 'url': url}) as List,
+      );
   int _endpointIndex = 0;
   int _defaultEndpointIndex = 0;
   String get activeUrl => _urls[_endpointIndex];
@@ -64,10 +180,127 @@ class WhewsSocketClient {
   WebSocketChannel? _channel;
   StreamSubscription<dynamic>? _subscription;
   Timer? _reconnectTimer, _heartbeatTimer, _livenessTimer, _stableTimer;
-  int _serial = 0, _retrySeconds = 3;
-  bool _running = false,
-      _authorizationRejected = false,
-      _aliveConfirmed = false;
+  NativeWhewsDeadline? _nativeRetryDeadline;
+  final _clocks = <String, NativeWhewsDeadline>{};
+  Map<String, dynamic>? _nativeWatchdog;
+
+  void _cancelClock(String key) => _clocks.remove(key)?.cancel();
+
+  void _scheduleClock(
+    String key,
+    int seconds,
+    int serial,
+    void Function() fire, {
+    bool periodic = false,
+  }) {
+    _cancelClock(key);
+    late final NativeWhewsDeadline deadline;
+    deadline = NativeWhewsDeadline(seconds, serial, (generation) {
+      if (!identical(_clocks[key], deadline)) return;
+      if (!periodic) _cancelClock(key);
+      if (_running && generation == _serial) fire();
+    }, periodic: periodic);
+    _clocks[key] = deadline;
+  }
+
+  Future<void> _waitNativeReady(Future<void> ready, int serial) {
+    final result = Completer<void>();
+    final deadline = DateTime.now().add(const Duration(seconds: 12));
+    void finish([Object? error, StackTrace? stack]) {
+      if (result.isCompleted) return;
+      _cancelClock('ready');
+      _finishReady = null;
+      if (error == null) {
+        result.complete();
+      } else {
+        result.completeError(error, stack);
+      }
+    }
+
+    _finishReady = finish;
+    ready.then(
+      (_) => finish(),
+      onError: (Object e, StackTrace st) {
+        finish(e, st);
+      },
+    );
+    _scheduleClock('ready', 12, serial, () {
+      if (_heartbeatDeadline(
+        'liveness',
+        DateTime.now().difference(deadline),
+        const Duration(seconds: 5),
+        'rearm',
+      )) {
+        _scheduleClock(
+          'ready',
+          2,
+          serial,
+          () => finish(
+            TimeoutException(
+              'Future not completed',
+              const Duration(seconds: 2),
+            ),
+          ),
+        );
+      } else {
+        finish(
+          TimeoutException(
+            'Source handshake timed out',
+            const Duration(seconds: 12),
+          ),
+        );
+      }
+    });
+    return result.future;
+  }
+
+  void Function()? _finishReady;
+
+  void _cancelRetryDeadline() {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    _nativeRetryDeadline?.cancel();
+    _nativeRetryDeadline = null;
+  }
+
+  int _legacySerial = 0, _legacyRetrySeconds = 3;
+  bool _legacyRunning = false;
+  bool _authorizationRejected = false, _aliveConfirmed = false;
+  Map<String, dynamic>? _nativeLifecycle;
+
+  int get _serial => _nativeLifecycle?['generation'] as int? ?? _legacySerial;
+  int get _retrySeconds =>
+      _nativeLifecycle?['seconds'] as int? ?? _legacyRetrySeconds;
+  bool get _running => _nativeLifecycle?['running'] as bool? ?? _legacyRunning;
+
+  Map<String, dynamic> _transition(String event, {int code = 0}) =>
+      _nativeLifecycle = Map<String, dynamic>.from(
+        NativeWhewsConnection.prepare({
+          'op': 'lifecycle',
+          'event': event,
+          'generation': _serial,
+          'seconds': _retrySeconds,
+          'running': _running,
+          'code': code,
+          'index': _endpointIndex,
+          'count': _urls.length,
+        }) as Map,
+      );
+
+  int _advanceGeneration() {
+    if (_nativeLifecycle == null) return ++_legacySerial;
+    _transition('advance');
+    return _serial;
+  }
+
+  void _markStable() {
+    if (_nativeLifecycle == null) {
+      _legacyRetrySeconds = 3;
+    } else {
+      _transition('stable');
+    }
+  }
+
   DateTime? _lastFrameAt;
   bool get isRunning => _running;
   bool get authorizationRejected => _authorizationRejected;
@@ -113,19 +346,59 @@ class WhewsSocketClient {
     if (restart) start();
   }
 
+  void validateNativeHost() {
+    if (_nativeAnonymousEnvelope) requireWhewsEnvelopeAbi();
+    if (_formalAnonymousRust) {
+      NativeWhewsConnection.requireFeature('lifecycle');
+      NativeWhewsConnection.requireFeature('nativeDeadline');
+      NativeWhewsConnection.requireFeature('heartbeatPolicy');
+      NativeWhewsConnection.requireFeature('periodicDeadline');
+      return;
+    }
+    if (!nativeLifecycleExperiment &&
+        !nativeRetryDeadlineExperiment &&
+        !nativeConnectionClocksExperiment &&
+        !nativeHeartbeatExperiment) {
+      return;
+    }
+    if (_apiToken.isNotEmpty || !_isAnonymousLoopbackUrl(url)) return;
+    if ((nativeConnectionClocksExperiment &&
+            (!nativeRetryDeadlineExperiment || !nativeLifecycleExperiment)) ||
+        (nativeRetryDeadlineExperiment && !nativeLifecycleExperiment)) {
+      throw StateError('WHEWS native deadlines require the native lifecycle');
+    }
+    if (nativeHeartbeatExperiment || nativeConnectionClocksExperiment) {
+      NativeWhewsConnection.requireFeature('heartbeatPolicy');
+    }
+    if (nativeLifecycleExperiment) {
+      NativeWhewsConnection.requireFeature('lifecycle');
+    }
+    if (nativeRetryDeadlineExperiment) {
+      NativeWhewsConnection.requireFeature('nativeDeadline');
+    }
+    if (nativeConnectionClocksExperiment) {
+      NativeWhewsConnection.requireFeature('periodicDeadline');
+    }
+  }
+
   void start() {
     if (_running) return;
-    _running = true;
+    validateNativeHost();
+    if (usesNativeLifecycleForTest) {
+      _transition('start');
+    } else {
+      _legacyRunning = true;
+      _legacyRetrySeconds = 3;
+    }
     _authorizationRejected = false;
-    _retrySeconds = 3;
     _endpointIndex = _defaultEndpointIndex;
     unawaited(_connect());
   }
 
   Future<void> _connect() async {
     if (!_running || _authorizationRejected || _channel != null) return;
-    final serial = ++_serial;
-    _reconnectTimer?.cancel();
+    final serial = _advanceGeneration();
+    _cancelRetryDeadline();
     var blockedCause = 'previous_close_unconfirmed';
     try {
       await _closing.wait();
@@ -184,7 +457,11 @@ class WhewsSocketClient {
         onDone: () => _handleClosed(channel!, serial),
         cancelOnError: true,
       );
-      await sourceReady(channel.ready, const Duration(seconds: 12));
+      if (usesNativeConnectionClocksForTest) {
+        await _waitNativeReady(channel.ready, serial);
+      } else {
+        await sourceReady(channel.ready, const Duration(seconds: 12));
+      }
       if (!_isCurrent(channel, serial)) return;
       _startHeartbeat(channel, serial);
     } catch (error) {
@@ -211,12 +488,19 @@ class WhewsSocketClient {
   void _handleFrame(WebSocketChannel channel, int serial, dynamic raw) {
     if (!_isCurrent(channel, serial)) return;
     dynamic decoded;
+    int? nativeKind;
     try {
-      decoded = raw is String
-          ? frameDecoder(raw)
-          : raw is List<int>
-          ? binaryFrameDecoder(raw)
-          : raw;
+      if (_nativeAnonymousEnvelope && (raw is String || raw is List<int>)) {
+        final envelope = decodeWhewsSocketFrame(raw as Object);
+        decoded = envelope.body;
+        nativeKind = envelope.kind;
+      } else {
+        decoded = raw is String
+            ? frameDecoder(raw)
+            : raw is List<int>
+            ? binaryFrameDecoder(raw)
+            : raw;
+      }
     } catch (_) {
       return;
     }
@@ -250,18 +534,29 @@ class WhewsSocketClient {
       );
       return;
     }
-    if (decoded is! Map && decoded is! List) return;
+    if (nativeKind == 0 ||
+        (nativeKind == null && decoded is! Map && decoded is! List)) {
+      return;
+    }
     _lastFrameAt = _now();
     if (!_aliveConfirmed) {
       _aliveConfirmed = true;
       _diagnostic('alive_confirmed');
       _livenessTimer?.cancel();
+      _cancelClock('liveness');
       onStateChanged?.call(WhewsSocketState.connected);
-      _stableTimer = Timer(const Duration(minutes: 1), () {
-        if (_isCurrent(channel, serial) && _aliveConfirmed) _retrySeconds = 3;
-      });
+      void stable() {
+        if (_isCurrent(channel, serial) && _aliveConfirmed) _markStable();
+      }
+
+      if (usesNativeConnectionClocksForTest) {
+        _scheduleClock('stable', 60, serial, stable);
+      } else {
+        _stableTimer = Timer(const Duration(minutes: 1), stable);
+      }
     }
-    if (decoded is Map && decoded['type'] == 'heartbeat') {
+    if (nativeKind == 3 ||
+        (nativeKind == null && decoded is Map && decoded['type'] == 'heartbeat')) {
       try {
         channel.sink.add(jsonEncode({'type': 'ping'}));
       } catch (error) {
@@ -274,12 +569,26 @@ class WhewsSocketClient {
       }
       return;
     }
-    if (decoded is Map && decoded['type'] == 'pong') return;
-    onMessage(decoded);
+    if (nativeKind == 4 ||
+        (nativeKind == null && decoded is Map && decoded['type'] == 'pong')) {
+      return;
+    }
+    if (nativeKind == 2) {
+      nativeAnonymousBatch!(decoded as List<dynamic>);
+    } else if (nativeKind == 1) {
+      nativeAnonymousOrdinary!(decoded as Map<dynamic, dynamic>);
+    } else {
+      onMessage(decoded);
+    }
   }
 
   void _startHeartbeat(WebSocketChannel channel, int serial) {
-    _watchdog.reset(_now());
+    final nativeClocks = usesNativeConnectionClocksForTest;
+    if (nativeClocks) {
+      _nativeWatchdog = {'previousUs': _now().microsecondsSinceEpoch};
+    } else {
+      _watchdog.reset(_now());
+    }
     void probe() {
       try {
         channel.sink.add(jsonEncode({'type': 'ping'}));
@@ -297,31 +606,70 @@ class WhewsSocketClient {
     if (!_isCurrent(channel, serial)) return;
     void armLiveness() {
       final deadline = _now().add(livenessTimeout);
-      _livenessTimer = Timer(livenessTimeout, () {
+      void expire() {
         if (!_isCurrent(channel, serial) || _aliveConfirmed) return;
-        if (_now().difference(deadline) > const Duration(seconds: 5)) {
+        if (_heartbeatDeadline(
+          'liveness',
+          _now().difference(deadline),
+          const Duration(seconds: 5),
+          'rearm',
+        )) {
           armLiveness();
           return;
         }
         _handleClosed(channel, serial, trigger: 'liveness_timeout');
-      });
+      }
+
+      if (nativeClocks) {
+        _scheduleClock('liveness', 20, serial, expire);
+      } else {
+        _livenessTimer = Timer(livenessTimeout, expire);
+      }
     }
 
     if (!_aliveConfirmed) armLiveness();
-    _heartbeatTimer = Timer.periodic(heartbeatInterval, (_) {
+    void heartbeat() {
       if (!_isCurrent(channel, serial)) return;
-      final mayExpire = _watchdog.mayDeclareStale(_now());
+      final bool mayExpire;
+      if (nativeClocks) {
+        _nativeWatchdog = Map<String, dynamic>.from(
+          NativeWhewsConnection.prepare({
+            ...?_nativeWatchdog,
+            'op': 'heartbeat_watch',
+            'nowUs': _now().microsecondsSinceEpoch,
+          }) as Map,
+        );
+        mayExpire = _nativeWatchdog!['mayExpire'] as bool;
+      } else {
+        mayExpire = _watchdog.mayDeclareStale(_now());
+      }
       if (mayExpire &&
           _lastFrameAt != null &&
-          _now().difference(_lastFrameAt!) > stallTimeout) {
+          _heartbeatDeadline(
+            'stall',
+            _now().difference(_lastFrameAt!),
+            stallTimeout,
+            'close',
+          )) {
         _handleClosed(channel, serial, trigger: 'heartbeat_stale');
         return;
       }
       probe();
-    });
+    }
+
+    if (nativeClocks) {
+      _scheduleClock('heartbeat', 30, serial, heartbeat, periodic: true);
+    } else {
+      _heartbeatTimer = Timer.periodic(heartbeatInterval, (_) => heartbeat());
+    }
   }
 
   void _stopHeartbeatTimers() {
+    _finishReady?.call();
+    for (final key in _clocks.keys.toList()) {
+      _cancelClock(key);
+    }
+    _nativeWatchdog = null;
     _heartbeatTimer?.cancel();
     _heartbeatTimer = null;
     _livenessTimer?.cancel();
@@ -346,7 +694,7 @@ class WhewsSocketClient {
       'peerCloseReason': channel.closeReason,
       if (error != null) 'error': error.toString(),
     });
-    ++_serial;
+    _advanceGeneration();
     _stopHeartbeatTimers();
     final subscription = _subscription;
     _subscription = null;
@@ -373,7 +721,7 @@ class WhewsSocketClient {
         );
       }
       _diagnostic('retry_stopped', {'code': closeCode});
-      _reconnectTimer?.cancel();
+      _cancelRetryDeadline();
       onStateChanged?.call(
         closeCode == 4401 || closeCode == 401
             ? WhewsSocketState.unauthorized
@@ -387,30 +735,49 @@ class WhewsSocketClient {
   void _scheduleRetry(int serial, {bool temporaryAuthFailure = false}) {
     if (!_running || _authorizationRejected) return;
     onStateChanged?.call(WhewsSocketState.error);
-    final plan =
-        NativeWhewsConnection.prepare({
-              'op': 'retry',
-              'index': _endpointIndex,
-              'count': _urls.length,
-              'seconds': _retrySeconds,
-              'code': temporaryAuthFailure ? 4503 : 0,
-            })
-            as Map;
-    final delay = plan['delay'] as int;
     final previousUrl = activeUrl;
-    _endpointIndex = plan['index'] as int;
-    _retrySeconds = plan['next'] as int;
+    final code = temporaryAuthFailure ? 4503 : 0;
+    final int delay;
+    if (_nativeLifecycle != null) {
+      final plan = _transition('retry', code: code);
+      delay = plan['delay'] as int;
+      _endpointIndex = plan['index'] as int;
+    } else {
+      final plan = NativeWhewsConnection.prepare({
+        'op': 'retry',
+        'index': _endpointIndex,
+        'count': _urls.length,
+        'seconds': _retrySeconds,
+        'code': code,
+      }) as Map;
+      delay = plan['delay'] as int;
+      _endpointIndex = plan['index'] as int;
+      _legacyRetrySeconds = plan['next'] as int;
+    }
     if (previousUrl != activeUrl) {
       _diagnostic('endpoint_switched', {
         'previousEndpoint': WhewsAuthorizationPolicy.endpoint(previousUrl),
       });
     }
     _diagnostic('retry_scheduled', {'afterSeconds': delay});
-    _reconnectTimer?.cancel();
-    _reconnectTimer = Timer(Duration(seconds: delay), () {
-      if (_running && serial == _serial && !_authorizationRejected)
+    _cancelRetryDeadline();
+    void fire(int generation) {
+      if (_running && generation == _serial && !_authorizationRejected) {
         unawaited(_connect());
-    });
+      }
+    }
+
+    if (_nativeLifecycle != null && usesNativeRetryDeadlineForTest) {
+      late final NativeWhewsDeadline deadline;
+      deadline = NativeWhewsDeadline(delay, serial, (generation) {
+        if (!identical(_nativeRetryDeadline, deadline)) return;
+        _cancelRetryDeadline();
+        fire(generation);
+      });
+      _nativeRetryDeadline = deadline;
+    } else {
+      _reconnectTimer = Timer(Duration(seconds: delay), () => fire(serial));
+    }
   }
 
   bool _isCurrent(WebSocketChannel channel, int serial) =>
@@ -430,10 +797,16 @@ class WhewsSocketClient {
 
   void stop() {
     if (_running || _channel != null) _diagnostic('stop_requested');
-    _running = false;
-    ++_serial;
-    _reconnectTimer?.cancel();
-    _reconnectTimer = null;
+    if (_nativeLifecycle != null) {
+      _transition('stop');
+      _legacySerial = _serial;
+      _legacyRetrySeconds = _retrySeconds;
+      _nativeLifecycle = null;
+    } else {
+      ++_legacySerial;
+    }
+    _legacyRunning = false;
+    _cancelRetryDeadline();
     _stopHeartbeatTimers();
     final channel = _channel;
     final subscription = _subscription;

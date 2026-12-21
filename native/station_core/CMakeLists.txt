@@ -6,7 +6,15 @@ file(GLOB_RECURSE RQ_STATION_CORE_SOURCES CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/vendor/srev-detector/src/*.rs"
   "${CMAKE_CURRENT_SOURCE_DIR}/vendor/srev-detector/src/*.json"
   "${CMAKE_CURRENT_SOURCE_DIR}/vendor/srev-detector/src/*.bin"
-  "${CMAKE_CURRENT_SOURCE_DIR}/vendor/srev-detector/Cargo.toml")
+  "${CMAKE_CURRENT_SOURCE_DIR}/vendor/srev-detector/Cargo.toml"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vendor/lzma-rust2-0.26.1/src/*.rs"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vendor/lzma-rust2-0.26.1/Cargo.toml"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vendor/liblzma-sys-0.4.11/*.rs"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vendor/liblzma-sys-0.4.11/*.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vendor/liblzma-sys-0.4.11/xz/src/*.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vendor/liblzma-sys-0.4.11/xz/src/*.h"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vendor/liblzma-sys-0.4.11/xz/src/*.inc"
+  "${CMAKE_CURRENT_SOURCE_DIR}/vendor/liblzma-sys-0.4.11/Cargo.toml")
 set(RQ_STATION_CORE_DLL "${RQ_CARGO_TARGET_DIR}/x86_64-pc-windows-msvc/release/rq_station_core.dll")
 add_custom_command(
   OUTPUT "${RQ_STATION_CORE_DLL}"
@@ -14,6 +22,9 @@ add_custom_command(
     --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
     --target x86_64-pc-windows-msvc --target-dir "${RQ_CARGO_TARGET_DIR}"
   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
+    "${CMAKE_CURRENT_SOURCE_DIR}/build.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../lib/utils/fe_regions.dart"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../lib/core/utils/jma_voice_locations.g.dart"
     ${RQ_STATION_CORE_SOURCES}
     "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.lock"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/lib.rs"
@@ -51,6 +62,7 @@ add_custom_command(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/japan_sea_regions.rs"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/korea_land_regions.rs"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/east_asia_regions.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../assets/travel_times.json"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../assets/regions/east_asia_names.bin"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../assets/regions/east_asia_china_coast.bin"
     "${CMAKE_CURRENT_SOURCE_DIR}/../../assets/regions/korea_land_regions.bin"
@@ -78,6 +90,7 @@ add_custom_command(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/nied_topology.rs"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/nied_detection_state.rs"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/nied_gif_sample.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/nied_gif_owner_shadow.rs"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/unified_event_policy.rs"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/unified_event_state.rs"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/unified_event_runtime.rs"
@@ -91,6 +104,9 @@ add_custom_command(
     "${CMAKE_CURRENT_SOURCE_DIR}/src/map_coordinates.rs"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/camera_focus.rs"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/obs_automation_policy.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/obs_event_delivery_shadow.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/obs_station_input.rs"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/obs_globalquake_program.rs"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/hyp_travel_tables.rs"
   COMMENT "Building Rust station image core"
   VERBATIM)

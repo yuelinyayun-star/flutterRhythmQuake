@@ -2,6 +2,21 @@ use crate::unified_event_policy::*;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
+#[path = "foreground_notice_runtime.rs"]
+mod foreground_notices;
+#[path = "hosted_notice_runtime.rs"]
+mod hosted_notices;
+#[path = "notification_settings_runtime.rs"]
+mod notification_settings;
+#[path = "saved_replay.rs"]
+mod saved_replay;
+#[path = "unified_product_overlay.rs"]
+mod product_overlay;
+#[path = "saved_replay_zip.rs"]
+mod saved_replay_zip;
+#[path = "saved_replay_legacy.rs"]
+mod saved_replay_legacy;
+
 #[derive(Default)]
 pub struct Engine {
     pub identity: Identity,
@@ -29,14 +44,70 @@ pub struct Engine {
     next_view: i64,
     views: Vec<Value>,
     actions: Vec<Value>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    obs_intents: Vec<Value>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    web_recording: bool,
+    #[cfg(any(target_arch = "wasm32", test))]
+    web_recording_keys: std::collections::HashSet<(String, String)>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    web_station_prefix: Option<String>,
+    #[cfg(any(target_arch = "wasm32", test))]
+    web_station_keys: HashMap<(String, String), std::collections::HashSet<String>>,
     persist_due: Option<i64>,
     catalog: crate::unified_catalog_history::CatalogHistory,
     bucket_policy: crate::unified_catalog_bucket::BucketPolicy,
     early_rows: Vec<Value>,
     lpgm_display: crate::jma_lpgm_display::LpgmDisplay,
+    #[cfg(any(target_arch = "wasm32", test))]
+    web_lpgm: crate::jma_lpgm_display::WebLpgmIngress,
+    wave_display: Option<crate::eew_wave_runtime::WaveDisplay>,
+    wave_generation: u64,
+    saved_replay: Option<saved_replay::SavedReplay>,
+    saved_wire: saved_replay::wire::Wire,
+    saved_serial: u64,
+    saved_update: Option<Value>,
+    front_notice: Option<foreground_notices::ForegroundMirror>,
+    notice_sequence: u64,
+    notice_intents: Vec<Value>,
+    hosted_notices: Option<hosted_notices::HostedNotices>,
+    hosted_notice_serial: u64,
+    hosted_notice_rows: Vec<Value>,
+    notification_settings: Option<notification_settings::Runtime>,
+    notification_settings_result: Option<Value>,
+    notification_settings_serial: u64,
     product_revision: u64,
+    sync_product_overlay: product_overlay::Overlay,
+    accepted_event_store: Option<crate::accepted_event_store::AcceptedEventStore>,
 }
 impl Engine {
+    #[cfg(test)]
+    pub(crate) fn attach_accepted_event_store(
+        &mut self,
+        store: crate::accepted_event_store::AcceptedEventStore,
+    ) {
+        self.accepted_event_store = Some(store);
+    }
+
+    pub(crate) fn accepted_checkpoint_deadline(&self) -> Option<i64> {
+        self.accepted_event_store.as_ref()?.next_checkpoint()
+    }
+
+    pub(crate) fn dispatch_accepted_checkpoint(&mut self, monotonic_us: i64) {
+        if let Some(store) = self.accepted_event_store.as_mut() {
+            if let Err(error) = store.dispatch_checkpoint(monotonic_us) {
+                eprintln!("[AcceptedEvents] could not start checkpoint worker: {error}");
+            }
+        }
+    }
+
+    pub(crate) fn flush_accepted_event_store(&mut self) -> std::io::Result<()> {
+        if let Some(store) = self.accepted_event_store.as_mut() {
+            store.flush()?;
+        }
+        Ok(())
+    }
+
     fn remember_ignored(&mut self, key: String, number: i64) {
         if !self.ignored.contains_key(&key) {
             self.ignored_order.push(key.clone());
@@ -142,12 +213,21 @@ impl Engine {
         self.action("persistSeen", &Value::Null);
     }
     pub fn next_deadline(&self) -> Option<i64> {
+        self.business_deadline()
+            .into_iter()
+            .chain(self.wave_display.as_ref().and_then(|w| w.next_deadline()))
+            .min()
+    }
+    fn business_deadline(&self) -> Option<i64> {
         self.deadlines
             .values()
             .copied()
             .chain(self.effects.values().map(|v| v.0))
             .chain(self.persist_due)
             .chain(self.lpgm_display.next_deadline())
+            .chain(self.saved_replay.as_ref().and_then(|p| p.deadline()))
+            .chain(self.saved_wire.deadline())
+            .chain(self.hosted_notices.as_ref().and_then(|state| state.deadline()))
             .min()
     }
     fn cfg(&self, k: &str) -> bool {
@@ -339,21 +419,7 @@ impl Engine {
     fn sort(&mut self) {
         let offset = self.offset;
         let now = self.now;
-        self.active.sort_by(|a, bv| {
-            let ar = !s(a, "$replaySessionId").is_empty();
-            let br = !s(bv, "$replaySessionId").is_empty();
-            if b(a, "isEew") && !ar && br {
-                return std::cmp::Ordering::Less;
-            }
-            if b(bv, "isEew") && !br && ar {
-                return std::cmp::Ordering::Greater;
-            }
-            b(bv, "isEew").cmp(&b(a, "isEew")).then_with(|| {
-                absolute(s(bv, "arrivedAt"), offset)
-                    .unwrap_or(now)
-                    .cmp(&absolute(s(a, "arrivedAt"), offset).unwrap_or(now))
-            })
-        });
+        self.active.sort_by(|a,b| product_overlay::display_order(a,b,offset,now));
     }
     fn suppressed_body(&mut self, e: &Value) -> bool {
         let Some(key) = body_cache_key(e) else {
@@ -409,7 +475,7 @@ impl Engine {
                 .is_some_and(|t| self.now >= t && self.now - t < timeout(old) * SECOND)
         })
     }
-    pub fn admit(&mut self, e: Value, accepted: bool, suppress: bool) {
+    pub fn admit(&mut self, mut e: Value, accepted: bool, suppress: bool) {
         if self.config["blockedSources"]
             .as_array()
             .is_some_and(|v| v.iter().any(|v| v == s(&e, "source")))
@@ -810,6 +876,15 @@ impl Engine {
             || old
                 .as_ref()
                 .is_some_and(|v| !effective_warn(v) && effective_warn(&next));
+        #[cfg(any(target_arch = "wasm32", test))]
+        if !suppress {
+            let action = self.actions.len();
+            self.obs_intents.extend(
+                obs_acceptance_intents(&next, old.as_ref(), new_info)
+                    .into_iter()
+                    .map(|row| json!([action, row[0], row[1]])),
+            );
+        }
         self.actions.push(json!([
             "accepted",
             i(&next, "$token"),
@@ -819,13 +894,26 @@ impl Engine {
             quiet,
             immediate
         ]));
+        if !accepted && s(&e, "$replaySessionId").is_empty() {
+            if let Some(store) = self.accepted_event_store.as_mut() {
+                // Persist the admitted source report, not actor-only view
+                // metadata or an effect. This path performs no file I/O.
+                if let Some(fields) = e.as_object_mut() {
+                    fields.retain(|name, _| !name.starts_with('$'));
+                }
+                if let Err(error) =
+                    store.record_at(&e, crate::accepted_event_store::wall_now_ms, self.clock)
+                {
+                    eprintln!("[AcceptedEvents] could not encode report: {error}");
+                }
+            }
+        }
         if !suppress {
             if old.is_some() && b(&next, "isEew") && !immediate {
                 self.effects.insert(key, (self.clock + 300_000, next));
             } else if !quiet || b(&next, "isEew") || old.is_none() {
                 self.effects.remove(&key);
-                self.actions
-                    .push(json!(["effects", i(&next, "$token"), old.is_some()]));
+                self.publish_effects(next, old.is_some());
             }
         } else {
             self.effects.remove(&key);
@@ -919,10 +1007,75 @@ impl Engine {
                 }
             }
         }
+        #[cfg(any(target_arch = "wasm32", test))]
+        if !groups.is_empty() {
+            self.persist_due.get_or_insert(self.clock + 250_000);
+        }
+        #[cfg(any(target_arch = "wasm32", test))]
+        self.obs_intents.push(json!([self.actions.len(), i(&e, "$token"), "removed"]));
         self.actions
             .push(json!(["removed", i(&e, "$token"), key, groups]));
     }
+    fn present_replay(&mut self, e: &Value) {
+        let index = self.same_eew_index(e);
+        let old = index.map(|j| self.active[j].clone());
+        if !old.as_ref().is_some_and(|v| {
+            b(v, "isCanceled")
+                || ((b(v, "hasReportSequence") || b(e, "hasReportSequence"))
+                    && report(e) <= report(v)
+                    && !self.identity.same_revision(v, e))
+        }) {
+            if let Some(j) = index {
+                self.active.remove(j);
+            }
+            let next = self.view(e.clone(), i(e, "$token"), json!({}), None);
+            self.active.insert(0, next.clone());
+            self.sort();
+            self.actions.push(json!([
+                "replay",
+                i(&next, "$token"),
+                old.is_some(),
+                old.as_ref().map(|previous| i(previous, "$token"))
+            ]));
+        }
+    }
+    fn clear_replay(&mut self, session: &str) {
+        let tokens = self
+            .active
+            .iter()
+            .filter(|v| s(v, "$replaySessionId") == session)
+            .map(|v| i(v, "$token"))
+            .collect::<Vec<_>>();
+        self.active.retain(|v| s(v, "$replaySessionId") != session);
+        self.identity
+            .aliases
+            .retain(|k, _| !k.starts_with(&format!("{session}|")));
+        self.actions.push(json!(["replayCleared", tokens]));
+    }
+    fn expire_replay(&mut self, e: &Value) {
+        let mut tokens = vec![];
+        for j in (0..self.active.len()).rev() {
+            let old = &self.active[j];
+            // The timer belongs to a saved group, even when the live
+            // identity joins it with another CEA transport in replay.
+            let different_cea_transport = s(old, "source") == "ceaEew"
+                && i(old, "origin") != i(e, "origin")
+                && (jian_cea_wire_event_id(old).is_some()
+                    || jian_cea_wire_event_id(e).is_some())
+                && eew_id(old) == eew_id(e);
+            if s(old, "$replaySessionId") == s(e, "$replaySessionId")
+                && s(old, "source") == s(e, "source")
+                && (old["eventId"] == e["eventId"]
+                    || (!different_cea_transport && self.identity.same_eew(old, e)))
+            {
+                tokens.push(i(old, "$token"));
+                self.active.remove(j);
+            }
+        }
+        self.actions.push(json!(["replayCleared", tokens]));
+    }
     pub fn advance(&mut self, clock: i64) {
+        self.saved_wire.expire(clock);
         let delta = (clock - self.clock).max(0);
         self.now += delta;
         self.source_now += delta;
@@ -950,15 +1103,58 @@ impl Engine {
         for key in due {
             if let Some((_, e)) = self.effects.remove(&key) {
                 if self.active.iter().any(|v| self.key(v) == key) {
-                    self.actions.push(json!(["effects", i(&e, "$token"), true]));
+                    self.publish_effects(e, true);
                 }
             }
         }
+        self.tick_saved();
+        self.advance_hosted_notices(clock);
     }
+    /// A display-only deadline carries no history, effects, or retention
+    /// metadata. If anything else is due, publish one normal, ordered batch.
+    pub fn pulse(&mut self, clock: i64) -> Value {
+        let wave_only = self.wave_display.as_ref().and_then(|w| w.next_deadline())
+            .is_some_and(|due| due <= clock)
+            && !self.business_deadline().is_some_and(|due| due <= clock);
+        self.advance(clock);
+        if wave_only {
+            if let Some(display) = &mut self.wave_display {
+                let frame = display.project_with_source_clock(&self.active, self.clock, self.eew_now, self.source_now);
+                return json!({"eewWaves":frame, "nextDeadline":self.next_deadline()});
+            }
+        }
+        self.finish()
+    }
+    fn clear_jma_lpgm(&mut self, id: &str) {
+        for index in (0..self.active.len()).rev() {
+            let event = &self.active[index];
+            if b(event, "isJmaLpgm") && (id.is_empty() || s(event, "eventId") == id) {
+                let key = self.key(event);
+                self.remove(&key);
+            }
+        }
+    }
+
     pub fn execute(&mut self, c: &Value, clock: i64) -> Value {
+        self.saved_wire.expire(clock);
+        // A complete staged replay becomes the ordinary command before
+        // binding its context, handling its intent, or retaining view tokens.
+        let staged = if s(c, "op") == "savedReplay" && s(c, "intent") == "stageCommit" {
+            c["request"].as_i64().filter(|id| *id > 0)
+                .map(|id| self.saved_wire.commit(id)
+                    .unwrap_or(Err("saved replay staging is no longer active")))
+                .map(|result| result.map(|mut command| {
+                    if !c["context"].is_null() {
+                        command["context"] = c["context"].clone();
+                    }
+                    command
+                }))
+        } else {
+            None
+        };
+        let c = staged.as_ref().and_then(|value| value.as_ref().ok()).unwrap_or(c);
         if s(c, "op") == "tick" {
-            self.advance(clock);
-            return self.finish();
+            return self.pulse(clock);
         }
         let elapsed = (clock - self.clock).max(0);
         self.clock = clock;
@@ -974,22 +1170,45 @@ impl Engine {
             self.source_now += elapsed;
             self.eew_now += elapsed;
         }
+        // Hosted timers win ties with subsequent arrivals, as when the
+        // service's old timer is already due before the next input callback.
+        self.advance_hosted_notices(clock);
+        let mut product_ack = None;
+        #[cfg(any(target_arch = "wasm32", test))]
+        let mut station_ack = None;
         match s(c, "op") {
+            "replaceProductSlot" => {
+                let revision = self.replace_product_slot(c);
+                product_ack = Some(json!({
+                    "requestId": c["requestId"],
+                    "source": c["source"],
+                    "revision": revision,
+                }));
+            }
+            #[cfg(any(target_arch = "wasm32", test))]
+            "stationArchiveSeed" => self.web_station_seed(c),
+            #[cfg(any(target_arch = "wasm32", test))]
+            "stationFrame" => station_ack = Some(self.web_station_frame(c)),
+            "watchHostedNotificationSession" => self.open_raw_hosted_notification_session(c),
+            op @ ("watchHostedNotices" | "hostedNoticeVisibility" | "hostedNoticeAccepted" | "hostedNoticeReady") =>
+                self.hosted_notice_command(op, c),
+            op @ ("watchNotificationSettings" | "notificationSettingsRestore" | "notificationSettingsSet" |
+                "notificationSettingsWriteAck" | "notificationSettingsRead") => self.notification_settings_command(op, c),
+            "watchWaves" => {
+                self.wave_generation = self.wave_generation.wrapping_add(1);
+                self.wave_display = crate::eew_wave_runtime::WaveDisplay::subscribe_at(
+                    c, self.wave_generation, self.wave_display.take(), clock,
+                );
+            }
+            "refreshWaveClock" => {
+                if let Some(display) = self.wave_display.as_mut() {
+                    display.refresh_ordinary_clock(c, clock);
+                }
+            }
             "jmaLpgmSpeech" => {
                 self.lpgm_display.speech_busy = b(c, "busy");
             }
-            "clearJmaLpgm" => {
-                let id = s(c, "eventId");
-                for index in (0..self.active.len()).rev() {
-                    let event = &self.active[index];
-                    if b(event, "isJmaLpgm")
-                        && (id.is_empty() || s(event, "eventId") == id)
-                    {
-                        let key = self.key(event);
-                        self.remove(&key);
-                    }
-                }
-            }
+            "clearJmaLpgm" => self.clear_jma_lpgm(s(c, "eventId")),
             "bucketUpsertAsync" => {
                 let result = self.bucket_policy.upsert(c);
                 self.actions
@@ -1087,6 +1306,16 @@ impl Engine {
                     cache.prune(self.now, 24 * 3600 * SECOND, 1000);
                 }
             }
+            #[cfg(any(target_arch = "wasm32", test))]
+            "webLpgmInput" => {
+                use crate::jma_lpgm_display::WebLpgmRoute::*;
+                let event = &c["event"];
+                match self.web_lpgm.route(event, b(c, "direct"), self.now) {
+                    Admit => self.admit(event.clone(), b(c, "alreadyAccepted"), b(c, "suppressEffects")),
+                    Clear(id) => self.clear_jma_lpgm(&id),
+                    Ignore => {}
+                }
+            }
             "admit" => self.admit(
                 c["event"].clone(),
                 b(c, "alreadyAccepted"),
@@ -1167,70 +1396,58 @@ impl Engine {
                     }
                 }
             }
-            "replay" => {
-                let e = &c["event"];
-                let index = self.same_eew_index(e);
-                let old = index.map(|j| self.active[j].clone());
-                if !old.as_ref().is_some_and(|v| {
-                    b(v, "isCanceled")
-                        || ((b(v, "hasReportSequence") || b(e, "hasReportSequence"))
-                            && report(e) <= report(v)
-                            && !self.identity.same_revision(v, e))
-                }) {
-                    if let Some(j) = index {
-                        self.active.remove(j);
-                    }
-                    let next = self.view(e.clone(), i(e, "$token"), json!({}), None);
-                    self.active.insert(0, next.clone());
-                    self.sort();
-                    self.actions.push(json!([
-                        "replay",
-                        i(&next, "$token"),
-                        old.is_some(),
-                        old.as_ref().map(|previous| i(previous, "$token"))
-                    ]));
+            "watchForegroundNotices" => {
+                self.front_notice = foreground_notices::ForegroundMirror::configure(c);
+            }
+            "savedReplay" if s(c, "intent") == "selectLegacyImportLocal" => {}
+            "savedReplay" => {
+                if let Some(Err(message)) = staged.as_ref() {
+                    self.saved_update = Some(json!({"request":c["request"],"stageError":message}));
+                } else {
+                    self.saved_intent(c);
                 }
             }
+            "replay" => self.present_replay(&c["event"]),
             "clearReplay" => {
                 let session = s(c, "session");
-                let tokens = self
-                    .active
-                    .iter()
-                    .filter(|v| s(v, "$replaySessionId") == session)
-                    .map(|v| i(v, "$token"))
-                    .collect::<Vec<_>>();
-                self.active.retain(|v| s(v, "$replaySessionId") != session);
-                self.identity
-                    .aliases
-                    .retain(|k, _| !k.starts_with(&format!("{session}|")));
-                self.actions.push(json!(["replayCleared", tokens]));
-            }
-            "expireReplay" => {
-                let e = &c["event"];
-                let mut tokens = vec![];
-                for j in (0..self.active.len()).rev() {
-                    let old = &self.active[j];
-                    // The timer belongs to a saved group, even when the live
-                    // identity joins it with another CEA transport in replay.
-                    let different_cea_transport = s(old, "source") == "ceaEew"
-                        && i(old, "origin") != i(e, "origin")
-                        && (jian_cea_wire_event_id(old).is_some()
-                            || jian_cea_wire_event_id(e).is_some())
-                        && eew_id(old) == eew_id(e);
-                    if s(old, "$replaySessionId") == s(e, "$replaySessionId")
-                        && s(old, "source") == s(e, "source")
-                        && (old["eventId"] == e["eventId"]
-                            || (!different_cea_transport && self.identity.same_eew(old, e)))
-                    {
-                        tokens.push(i(old, "$token"));
-                        self.active.remove(j);
-                    }
+                if self.saved_replay.as_ref().is_some_and(|p| p.session == session) {
+                    self.stop_saved();
+                } else {
+                    self.clear_replay(session);
                 }
-                self.actions.push(json!(["replayCleared", tokens]));
             }
+            "expireReplay" => self.expire_replay(&c["event"]),
             _ => {}
         }
         let mut result = self.finish();
+        if staged.as_ref().is_some_and(Result::is_ok) {
+            result["savedReplayStageCommit"] = c["request"].clone();
+        }
+        #[cfg(any(target_arch = "wasm32", test))]
+        if let Some(ack) = station_ack {
+            result["stationFrameAck"] = ack;
+        }
+        if let Some(ack) = product_ack {
+            result["productSlotAck"] = ack;
+        }
+        if s(c, "op") == "savedReplay" && s(c, "intent") == "selectLegacyImportLocal" {
+            result["savedReplayLegacyImportLocal"] = json!({
+                "id": c["indexId"],
+                "index": saved_replay::SavedReplay::select_legacy_import_local(self, c),
+            });
+        }
+        if s(c, "op") == "savedReplayZipIndex" {
+            result["savedReplayZipIndex"] = json!({
+                "id": c["indexId"],
+                "index": saved_replay_zip::index(c),
+            });
+        }
+        if s(c, "op") == "savedReplayLegacyIndex" {
+            result["savedReplayLegacyIndex"] = json!({
+                "id": c["indexId"],
+                "index": saved_replay_legacy::index(c),
+            });
+        }
         result["consumed"] = json!(c
             .get("event")
             .filter(|v| !v.is_null())
@@ -1241,6 +1458,14 @@ impl Engine {
                 .as_array()
                 .map(|v| v.iter().filter_map(|r| r[1].as_i64()).collect::<Vec<_>>())
                 .unwrap_or_default());
+        }
+        if s(c, "op") == "savedReplay" {
+            if let Some(reports) = c["loadedReports"].as_array() {
+                let linked = c["linkedGroups"].as_array().into_iter().flatten()
+                    .filter_map(|group| group["reports"].as_array()).flatten();
+                result["consumed"] = json!(reports.iter().chain(linked)
+                    .map(|e|i(e,"$token")).collect::<Vec<_>>());
+            }
         }
         if matches!(s(c, "op"), "seedHistory" | "startupHistory") {
             result["consumed"] = json!(c["groups"]
@@ -1255,8 +1480,113 @@ impl Engine {
         }
         result
     }
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn web_station_seed(&mut self, c: &Value) {
+        // The storage prefix is a host namespace, not an admission rule.
+        let prefix = s(c, "storagePrefix");
+        if !matches!(prefix, "unified_eew_history" | "unified_eew_history_public") {
+            return;
+        }
+        self.web_station_prefix = Some(prefix.into());
+        for row in c["groups"].as_array().into_iter().flatten() {
+            let id = (s(row, "source").to_owned(), s(row, "eventId").to_owned());
+            let keys = self.web_station_keys.entry(id).or_default();
+            keys.extend(row["storedKeys"].as_array().into_iter().flatten()
+                .filter_map(Value::as_str).map(str::to_owned));
+            keys.extend(row["frames"].as_array().into_iter().flatten().filter_map(|frame| {
+                frame[1].as_i64().map(|at| format!("{prefix}_station_{}_{at}", frame[0].as_str().unwrap_or("")))
+            }));
+        }
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn web_station_frame(&mut self, c: &Value) -> Value {
+        let mut ack = json!({"requestId":c["requestId"],"targets":[],"status":"rejected"});
+        let Some(prefix) = self.web_station_prefix.as_deref() else { return ack };
+        let kind = s(c, "stationKind");
+        let Some(at) = c["receivedAtUs"].as_i64() else { return ack };
+        if i(c, "requestId") <= 0 || !b(c, "enabled")
+            || !matches!(kind, "nied" | "snet" | "kma" | "cwa" | "seisjs" | "palert" | "lpgm") {
+            return ack;
+        }
+        let frame = format!("{prefix}_station_{kind}_{at}");
+        let current_groups: std::collections::HashSet<_> = self.history.iter().enumerate()
+            .filter_map(|(j, rows)| rows.first().map(|e|
+                (s(e, "source").to_owned(), self.history_ids[j].clone())))
+            .collect();
+        self.web_station_keys.retain(|key, _| current_groups.contains(key));
+        let mut targets = Vec::new();
+        for (j, group) in self.history.iter().enumerate() {
+            let Some(latest) = group.first() else { continue };
+            let source = s(latest, "source");
+            let id = &self.history_ids[j];
+            if at < self.history_first[j].saturating_sub(180 * SECOND) ||
+                !self.active.iter().any(|e| b(e, "isEew") && s(e, "$replaySessionId").is_empty()
+                    && s(e, "source") == source &&
+                    (s(e, "eventId") == id || self.identity.same_eew(e, latest))) {
+                continue;
+            }
+            if self.web_station_keys.entry((source.into(), id.clone())).or_default().insert(frame.clone()) {
+                targets.push(json!([source, id]));
+            }
+        }
+        if !targets.is_empty() {
+            self.persist_due.get_or_insert(self.clock + 2 * SECOND);
+        }
+        ack["status"] = json!("ok");
+        ack["targets"] = json!(targets);
+        ack
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn web_recorder_projection(&mut self) -> Option<Value> {
+        // The old Provider calls the recorder on accepted/removal, not on
+        // arbitrary rendering pulses, saved replay, or history restore alone.
+        if !self.actions.iter().any(|act| matches!(act[0].as_str(), Some("accepted" | "removed"))) {
+            return None;
+        }
+        let live = self.active.iter().filter(|e| {
+            b(e, "isEew") && s(e, "$replaySessionId").is_empty()
+        }).collect::<Vec<_>>();
+        if live.is_empty() {
+            return self.stop_web_recorder();
+        }
+        let mut keys = std::collections::HashSet::new();
+        let mut seeds = Vec::new();
+        for (index, group) in self.history.iter().enumerate() {
+            let Some(latest) = group.first() else { continue };
+            let source = s(latest, "source");
+            let id = &self.history_ids[index];
+            if live.iter().any(|e| s(e, "source") == source
+                && (s(e, "eventId") == id || self.identity.same_eew(e, latest))) {
+                keys.insert((source.to_owned(), id.clone()));
+                seeds.push(json!([source, id, self.history_first[index], i(latest, "$token")]));
+            }
+        }
+        let phase = if !self.web_recording { "start" } else if keys != self.web_recording_keys {
+            "update"
+        } else {
+            return None;
+        };
+        self.web_recording = true;
+        self.web_recording_keys = keys;
+        Some(json!({"phase":phase, "seeds":seeds}))
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn stop_web_recorder(&mut self) -> Option<Value> {
+        if !std::mem::take(&mut self.web_recording) { return None; }
+        self.web_recording_keys.clear();
+        Some(json!({"phase":"stop", "seeds":[]}))
+    }
+
     pub fn finish(&mut self) -> Value {
         let lpgm_display = self.lpgm_display.project(&self.active, self.clock);
+        // Opt-in projection only. Legacy owners neither allocate curves nor
+        // schedule wave ticks. The worker advances its own monotonic clock.
+        let waves = self.wave_display.as_mut().and_then(|display| {
+            display.on_batch_with_source_clock(&self.active, self.clock, self.eew_now, self.source_now)
+        });
         let keys = self
             .active
             .iter()
@@ -1268,8 +1598,61 @@ impl Engine {
             .chain(self.history.iter().flatten())
             .chain(self.effects.values().map(|v| &v.1))
             .map(|v| i(v, "$token"))
+            .chain(self.saved_replay.iter().flat_map(|p| p.bases()))
+            .chain(self.hosted_notices.iter().flat_map(|state| state.tokens()))
             .collect::<std::collections::HashSet<_>>();
+        #[cfg(any(target_arch = "wasm32", test))]
+        let retained = {
+            let mut retained = retained;
+            retained.extend(self.web_lpgm.rows().map(|(_, token)| token));
+            retained
+        };
+        #[cfg(any(target_arch = "wasm32", test))]
+        let recorder = self.web_recorder_projection();
         let mut batch = json!({"views":std::mem::take(&mut self.views),"actions":std::mem::take(&mut self.actions),"active":self.active.iter().map(|v|i(v,"$token")).collect::<Vec<_>>(),"jmaLpgmDisplay":lpgm_display,"keys":keys,"retained":retained,"nextDeadline":self.next_deadline(),"nowUs":self.now,"catalogRevision":self.catalog.revision(),"catalogRetained":self.catalog.retained()});
+        #[cfg(any(target_arch = "wasm32", test))]
+        {
+            batch["webLpgmCompanions"] = json!(self.web_lpgm.rows().collect::<Vec<_>>());
+            if let Some(intent) = recorder {
+                batch["recorderIntent"] = intent;
+            }
+        }
+        batch["presentationRows"] = Value::Array(
+            self.active
+                .iter()
+                .map(|v| {
+                    json!([
+                        i(v, "$token"),
+                        message_fields(v),
+                        duration(v),
+                        slot(v),
+                        self.identity.canonical(v)
+                    ])
+                })
+                .collect(),
+        );
+        #[cfg(any(target_arch = "wasm32", test))]
+        if !self.obs_intents.is_empty() {
+            batch["obsIntents"] = Value::Array(std::mem::take(&mut self.obs_intents));
+        }
+        if !self.notice_intents.is_empty() {
+            batch["foregroundNotices"] = Value::Array(std::mem::take(&mut self.notice_intents));
+        }
+        if !self.hosted_notice_rows.is_empty() {
+            batch["hostedNotices"] = Value::Array(std::mem::take(&mut self.hosted_notice_rows));
+        }
+        if let Some(result) = self.notification_settings_result.take() {
+            batch["notificationSettings"] = result;
+        }
+        if let Some(update) = self.saved_update.take() {
+            batch["savedReplay"] = update;
+        }
+        if let Some(update) = self.saved_replay.as_mut().and_then(saved_replay::SavedReplay::station_update) {
+            batch["savedReplayStations"] = update;
+        }
+        if let Some(waves) = waves {
+            batch["eewWaves"] = waves;
+        }
         if self.product_revision != 0 {
             batch["productRevision"] = json!(self.product_revision);
             batch["productTokens"] = json!(self
@@ -1308,7 +1691,16 @@ impl Engine {
         let e = &c["event"];
         let a = &c["previous"];
         match s(c, "op") {
+            "ordinaryWaveClockCapability" => json!(true),
             "replaceProductSlot" => self.replace_product_slot(c),
+            "replaceProductSlotV2" => {
+                let result=self.replace_product_slot(c);
+                match result.as_u64() {
+                    Some(revision)=>self.sync_product_overlay.replace(s(c,"source"),e,revision),
+                    None=>Value::Null
+                }
+            }
+            "reconcileProductSnapshotV2" => self.sync_product_overlay.project(c,self.offset,self.now).unwrap_or(Value::Null),
             "bucketUpsert" => self.bucket_policy.upsert(c),
             "jmaObservedMapBindings" => crate::unified_catalog_bucket::jma_observed_map_bindings(c),
             "effectiveWarn" => json!(effective_warn(e)),
@@ -1363,23 +1755,7 @@ impl Engine {
                 let mut indices = (0..events.len()).collect::<Vec<_>>();
                 let offset = self.offset;
                 let now = self.now;
-                indices.sort_by(|&ia, &ib| {
-                    let a = &events[ia];
-                    let bv = &events[ib];
-                    let ar = !s(a, "$replaySessionId").is_empty();
-                    let br = !s(bv, "$replaySessionId").is_empty();
-                    if b(a, "isEew") && !ar && br {
-                        return std::cmp::Ordering::Less;
-                    }
-                    if b(bv, "isEew") && !br && ar {
-                        return std::cmp::Ordering::Greater;
-                    }
-                    b(bv, "isEew").cmp(&b(a, "isEew")).then_with(|| {
-                        absolute(s(bv, "arrivedAt"), offset)
-                            .unwrap_or(now)
-                            .cmp(&absolute(s(a, "arrivedAt"), offset).unwrap_or(now))
-                    })
-                });
+                indices.sort_by(|&a,&b| product_overlay::display_order(&events[a],&events[b],offset,now));
                 json!(indices)
             }
             "export" => {
@@ -1404,6 +1780,23 @@ impl Engine {
         }
     }
 }
+/// OBS input policy only: the host must not reinterpret source or user rules here.
+#[cfg(any(target_arch = "wasm32", test))]
+fn obs_acceptance_intents(next: &Value, previous: Option<&Value>, new_info: bool) -> Vec<Value> {
+    let token = i(next, "$token");
+    if let Some(previous) = previous.filter(|_| new_info) {
+        return vec![json!([i(previous, "$token"), "removed"]), json!([token, "added"])];
+    }
+    let phase = if b(next, "isCanceled") && !previous.is_some_and(|v| b(v, "isCanceled")) {
+        "canceled"
+    } else if previous.is_none() {
+        "added"
+    } else {
+        "updated"
+    };
+    vec![json!([token, phase])]
+}
+
 fn report_sort(e: &Value) -> i64 {
     s(e, "reportNumText")
         .find('第')
@@ -1418,6 +1811,75 @@ fn report_sort(e: &Value) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_station_archive_applies_group_window_saved_keys_and_live_dedup() {
+        let mut core = Engine::default();
+        let jma = json!({"source":"jmaEew","eventId":"j","isEew":true});
+        let cwa = json!({"source":"cwaEew","eventId":"c","isEew":true});
+        let replay = json!({"source":"cwaEew","eventId":"r","isEew":true,"$replaySessionId":"fake"});
+        core.active = vec![jma.clone(), cwa.clone(), replay.clone()];
+        core.history = vec![vec![jma], vec![cwa], vec![replay]];
+        core.history_first = vec![300 * SECOND, 310 * SECOND, 300 * SECOND];
+        core.history_ids = vec!["j".into(), "c".into(), "r".into()];
+        core.web_station_seed(&json!({"storagePrefix":"unified_eew_history","groups":[
+            {"source":"cwaEew","eventId":"c",
+             "storedKeys":["unified_eew_history_station_palert_131000000"]},
+        ]}));
+        let frame = |at, enabled| json!({
+            "requestId":1,"stationKind":"palert","receivedAtUs":at,"enabled":enabled,
+        });
+        assert_eq!(core.web_station_frame(&frame(120 * SECOND - 1, true))["targets"], json!([]));
+        assert_eq!(core.web_station_frame(&frame(120 * SECOND, false))["targets"], json!([]));
+        assert_eq!(core.web_station_frame(&frame(120 * SECOND, true))["targets"], json!([["jmaEew","j"]]));
+        assert_eq!(core.web_station_frame(&frame(120 * SECOND, true))["targets"], json!([]));
+        assert_eq!(core.web_station_frame(&frame(131 * SECOND, true))["targets"], json!([["jmaEew","j"]]));
+        assert_eq!(core.web_station_frame(&frame(132 * SECOND, true))["targets"],
+            json!([["jmaEew","j"],["cwaEew","c"]]));
+        assert_eq!(core.persist_due, Some(2 * SECOND));
+    }
+
+    #[test]
+    fn web_recorder_publishes_seed_changes_and_releases_once() {
+        let mut engine = Engine::default();
+        let first = json!({"source":"jmaEew","eventId":"a","isEew":true,"$token":1});
+        let second = json!({"source":"cwaEew","eventId":"b","isEew":true,"$token":2});
+        let replay = json!({"source":"globalQuakeEew","eventId":"replay","isEew":true,
+            "$token":3,"$replaySessionId":"offline"});
+        engine.active = vec![first.clone(), replay];
+        engine.history = vec![vec![first], vec![second.clone()]];
+        engine.history_first = vec![10, 20];
+        engine.history_ids = vec!["a".into(), "b".into()];
+        engine.actions = vec![json!(["accepted"])];
+        assert_eq!(engine.web_recorder_projection(), Some(json!({
+            "phase":"start","seeds":[["jmaEew","a",10,1]]
+        })));
+        assert!(engine.web_recorder_projection().is_none());
+        engine.active.push(second);
+        assert_eq!(engine.web_recorder_projection().unwrap()["phase"], "update");
+        engine.active.remove(0);
+        assert_eq!(engine.web_recorder_projection(), Some(json!({
+            "phase":"update","seeds":[["cwaEew","b",20,2]]
+        })));
+        engine.active.pop();
+        assert_eq!(engine.web_recorder_projection(), Some(json!({"phase":"stop","seeds":[]})));
+        assert!(engine.stop_web_recorder().is_none());
+    }
+
+    #[test]
+    fn obs_input_uses_admitted_phase_and_old_new_order() {
+        let first = json!({"$token": 1, "isCanceled": false});
+        let update = json!({"$token": 2, "isCanceled": false});
+        let cancel = json!({"$token": 3, "isCanceled": true});
+        assert_eq!(obs_acceptance_intents(&first, None, false), vec![json!([1, "added"])]);
+        assert_eq!(obs_acceptance_intents(&update, Some(&first), false), vec![json!([2, "updated"])]);
+        assert_eq!(obs_acceptance_intents(&cancel, Some(&update), false), vec![json!([3, "canceled"])]);
+        assert_eq!(obs_acceptance_intents(&cancel, Some(&cancel), false), vec![json!([3, "updated"])]);
+        assert_eq!(
+            obs_acceptance_intents(&update, Some(&first), true),
+            vec![json!([1, "removed"]), json!([2, "added"])]
+        );
+    }
 
     #[test]
     fn expired_deadline_without_active_event_is_consumed_once() {
@@ -1438,5 +1900,8 @@ mod tests {
         assert_eq!(engine.next_deadline(), None);
         assert!(engine.active.is_empty());
         assert_eq!(engine.actions, vec![json!(["removed", 1, active_key, []])]);
+        let batch = engine.finish();
+        assert_eq!(batch["obsIntents"], json!([[0, 1, "removed"]]));
+        assert!(engine.finish().get("obsIntents").is_none());
     }
 }

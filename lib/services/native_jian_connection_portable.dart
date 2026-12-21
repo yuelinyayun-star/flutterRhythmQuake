@@ -1,5 +1,6 @@
 abstract final class NativeJianConnection {
   static bool get supported => false;
+  static bool get windowsReportDispatch => false;
   static int get outputs => 0;
   static dynamic prepare(Map<String, dynamic> v) {
     const apis = ['api.sismotide.top', 'api.jianproject.cloud'];

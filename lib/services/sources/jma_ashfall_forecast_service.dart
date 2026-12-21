@@ -1,4 +1,6 @@
 import 'source_http_client.dart';
+import 'native_jma_ashfall.dart'
+    if (dart.library.io) 'native_jma_ashfall_io.dart';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
@@ -9,7 +11,8 @@ import '../../models/volcano_event_data.dart';
 /// Reads the official JMA XML only when a current WHEWS ashfall bulletin
 /// needs its structured AshInfo data. It does not run a background poller.
 class JmaAshfallForecastService {
-  JmaAshfallForecastService({http.Client? client}) : _client = client;
+  JmaAshfallForecastService({http.Client? client, bool? nativeCandidateForTest})
+      : _client = client, _nativeCandidateForTest = nativeCandidateForTest;
 
   static const String _feedUrl =
       'https://www.data.jma.go.jp/developer/xml/feed/eqvol.xml';
@@ -20,45 +23,74 @@ class JmaAshfallForecastService {
   };
 
   final http.Client? _client;
+  final bool? _nativeCandidateForTest;
+  bool get _native => NativeJmaAshfall.supported &&
+      (_nativeCandidateForTest ?? NativeJmaAshfall.selectedByBuild);
 
   Future<List<VolcanoAshfallWindow>> fetchFor(VolcanoEventData volcano) async {
-    if (!volcano.isAshfallForecast ||
-        volcano.volcanoCode.trim().isEmpty ||
-        volcano.reportTime == null) {
-      return const [];
-    }
-
+    final native = _native;
+    if (native) NativeJmaAshfall.requireAbi();
+    if (volcano.isCanceled) return const [];
+    final ashfall = volcano.isAshfallForecast;
+    final hasCode = volcano.volcanoCode.trim().isNotEmpty;
+    final hasTime = volcano.reportTime != null;
+    final admitted = native
+        ? NativeJmaAshfall.gate(0, (ashfall ? 1 : 0) | (hasCode ? 2 : 0) | (hasTime ? 4 : 0)) == 1
+        : ashfall && hasCode && hasTime;
+    if (!admitted) return const [];
+    final deadline = native
+        ? Duration(milliseconds: NativeJmaAshfall.gate(3, 0))
+        : const Duration(seconds: 15);
     final client = _client ?? createSourceHttpClient();
     try {
       final response = await client
           .get(Uri.parse(_feedUrl), headers: _headers)
-          .timeout(const Duration(seconds: 15));
-      if (response.statusCode != 200) return const [];
+          .timeout(deadline);
+      final feedOk = native ? NativeJmaAshfall.gate(1, response.statusCode) == 1 : response.statusCode == 200;
+      if (!feedOk) return const [];
 
-      final entries = _parseFeedEntries(
-        utf8.decode(response.bodyBytes, allowMalformed: true),
-      ).where((entry) => entry.id.contains(volcano.kindCode)).toList();
+      final xml = utf8.decode(response.bodyBytes, allowMalformed: true);
+      final entries = native
+          ? [for (final (id, link, updated) in NativeJmaAshfall.feed(xml, volcano.kindCode))
+              _FeedEntry(id: id, link: link, updated: updated)]
+          : _parseFeedEntries(xml).where((entry) => entry.id.contains(volcano.kindCode)).toList();
       if (entries.isEmpty) return const [];
 
-      final expectedUtc = _sourceClockToUtc(volcano.reportTime!, 9);
+      final offsetHours = native ? NativeJmaAshfall.gate(4, 0) : 9;
+      final expectedUtc = _toUtcInstant(volcano.reportTime!, offsetHours);
       entries.sort((left, right) {
-        final leftDelta = _utcDifference(left.updated, expectedUtc);
-        final rightDelta = _utcDifference(right.updated, expectedUtc);
+        final leftDelta = native
+            ? NativeJmaAshfall.gap(left.updated, expectedUtc)
+            : _utcDifference(left.updated, expectedUtc);
+        final rightDelta = native
+            ? NativeJmaAshfall.gap(right.updated, expectedUtc)
+            : _utcDifference(right.updated, expectedUtc);
         return leftDelta.compareTo(rightDelta);
       });
 
-      // The official short feed has a small bounded candidate set. Match by
-      // EventID before accepting a detailed XML document.
-      for (final entry in entries.take(18)) {
+      // Feed updated time only ranks candidates. Every detail document must
+      // pass shared metadata validation (EventID, product kind, InfoType,
+      // ReportDateTime/TargetDateTime, and Serial) before returning polygons.
+      for (final entry in entries.take(native ? NativeJmaAshfall.gate(2, 0) : 18)) {
         final url = entry.link;
         if (url == null) continue;
         final detailResponse = await client
             .get(url, headers: _headers)
-            .timeout(const Duration(seconds: 15));
-        if (detailResponse.statusCode != 200) continue;
-        final detail = _parseDetail(
-          utf8.decode(detailResponse.bodyBytes, allowMalformed: true),
-        );
+            .timeout(deadline);
+        final detailOk = native
+            ? NativeJmaAshfall.gate(1, detailResponse.statusCode) == 1
+            : detailResponse.statusCode == 200;
+        if (!detailOk) continue;
+        final xml = utf8.decode(detailResponse.bodyBytes, allowMalformed: true);
+        if (!_matchesDetailMetadata(xml, volcano, expectedUtc, offsetHours)) {
+          continue;
+        }
+        if (native) {
+          final windows = NativeJmaAshfall.detail(xml, expectedEvent: volcano.volcanoCode);
+          if (windows.isNotEmpty) return windows;
+          continue;
+        }
+        final detail = _parseDetail(xml);
         if (detail == null ||
             detail.eventId != volcano.volcanoCode.trim() ||
             detail.windows.isEmpty) {
@@ -76,12 +108,21 @@ class JmaAshfallForecastService {
 
   @visibleForTesting
   List<VolcanoAshfallWindow> parseDetailForTesting(String xml) {
+    if (_native) {
+      NativeJmaAshfall.requireAbi();
+      return NativeJmaAshfall.detail(xml);
+    }
     return _parseDetail(xml)?.windows ?? const [];
   }
 
   static int _utcDifference(DateTime? time, DateTime expected) {
     if (time == null) return 1 << 30;
     return time.toUtc().difference(expected).inSeconds.abs();
+  }
+
+  static DateTime _toUtcInstant(DateTime value, int defaultOffsetHours) {
+    if (value.isUtc) return value;
+    return _sourceClockToUtc(value, defaultOffsetHours);
   }
 
   static DateTime _sourceClockToUtc(DateTime sourceClock, int offsetHours) {
@@ -95,6 +136,98 @@ class JmaAshfallForecastService {
       sourceClock.millisecond,
       sourceClock.microsecond,
     ).subtract(Duration(hours: offsetHours));
+  }
+
+  bool _matchesDetailMetadata(
+    String xml,
+    VolcanoEventData volcano,
+    DateTime expectedReportUtc,
+    int offsetHours,
+  ) {
+    final head = _section(xml, 'Head');
+    if (head == null) return false;
+
+    final detailEventId = _tag(head, 'EventID').trim();
+    if (detailEventId.isEmpty || detailEventId != volcano.volcanoCode.trim()) {
+      return false;
+    }
+
+    final detailInfoType = _decode(_tag(head, 'InfoType')).trim();
+    if (detailInfoType == '取消') return false;
+
+    final expectedKind = volcano.kindCode.trim().toUpperCase();
+    final control = _section(xml, 'Control') ?? '';
+    final detailKind = _detectAshfallKindCode(control, head);
+    if (detailKind != null && detailKind != expectedKind) {
+      return false;
+    }
+
+    final detailReportRaw = _date(_tag(head, 'ReportDateTime'));
+    if (detailReportRaw == null) return false;
+    final detailReportUtc = _toUtcInstant(detailReportRaw, offsetHours);
+
+    final detailTargetRaw = _date(_tag(head, 'TargetDateTime'));
+    final detailTargetUtc = detailTargetRaw == null
+        ? null
+        : _toUtcInstant(detailTargetRaw, offsetHours);
+    final expectedTargetUtc = volcano.targetTime == null
+        ? null
+        : _toUtcInstant(volcano.targetTime!, offsetHours);
+
+    if (expectedTargetUtc != null &&
+        detailTargetUtc != null &&
+        detailTargetUtc.difference(expectedTargetUtc).inSeconds != 0) {
+      return false;
+    }
+
+    final exactReportMatch =
+        detailReportUtc.difference(expectedReportUtc).inSeconds == 0;
+    final samePeriodCorrection =
+        detailInfoType == '訂正' &&
+        expectedTargetUtc != null &&
+        detailTargetUtc != null &&
+        detailTargetUtc.difference(expectedTargetUtc).inSeconds == 0 &&
+        detailReportUtc.isAfter(expectedReportUtc);
+
+    if (!exactReportMatch && !samePeriodCorrection) {
+      return false;
+    }
+
+    final serialText = _tag(head, 'Serial').trim();
+    final detailSerial = serialText.isEmpty ? null : int.tryParse(serialText);
+    if (volcano.updates > 0 && detailSerial != null) {
+      if (samePeriodCorrection) {
+        if (detailSerial < volcano.updates) return false;
+      } else if (detailSerial != volcano.updates) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  String? _detectAshfallKindCode(String control, String head) {
+    final explicit = [
+      _tag(control, 'KindCode'),
+      _tag(head, 'KindCode'),
+      _tag(head, 'InfoKindCode'),
+    ].map((s) => s.trim().toUpperCase()).firstWhere((s) => s.isNotEmpty, orElse: () => '');
+    if (explicit.isNotEmpty) return explicit;
+
+    final descriptors = [
+      _decode(_tag(control, 'Title')),
+      _decode(_tag(head, 'Title')),
+      _decode(_tag(head, 'InfoKind')),
+    ].join(' ');
+    final codeMatch = RegExp(r'\bVFVO\d{2}\b').firstMatch(descriptors);
+    if (codeMatch != null) return codeMatch.group(0);
+    if (descriptors.contains('噴火速報')) return 'VFVO56';
+    if (descriptors.contains('噴火警報')) return 'VFVO50';
+    if (descriptors.contains('解説情報')) return 'VFVO51';
+    if (descriptors.contains('速報')) return 'VFVO53';
+    if (descriptors.contains('詳細')) return 'VFVO54';
+    if (descriptors.contains('定時')) return 'VFVO55';
+    return null;
   }
 
   List<_FeedEntry> _parseFeedEntries(String xml) {

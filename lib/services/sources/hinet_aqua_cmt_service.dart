@@ -1,5 +1,9 @@
 import 'dart:async';
 
+import 'hinet_aqua_native_unavailable.dart';
+import 'native_hinet_aqua_cmt.dart'
+    if (dart.library.io) 'native_hinet_aqua_cmt_io.dart';
+
 import 'package:euc/euc.dart';
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:http/http.dart' as http;
@@ -26,7 +30,26 @@ import 'package:http/http.dart' as http;
 class HinetAquaCmtService {
   static final HinetAquaCmtService _instance = HinetAquaCmtService._internal();
   factory HinetAquaCmtService() => _instance;
-  HinetAquaCmtService._internal();
+  HinetAquaCmtService._internal()
+    : _httpGet = http.get,
+      _now = DateTime.now,
+      _nativeForTest = null;
+
+  @visibleForTesting
+  HinetAquaCmtService.forTest({
+    required Future<http.Response> Function(Uri) httpGet,
+    required DateTime Function() now,
+    bool? nativeForTest,
+  }) : _httpGet = httpGet,
+       _now = now,
+       _nativeForTest = nativeForTest;
+
+  final Future<http.Response> Function(Uri) _httpGet;
+  final DateTime Function() _now;
+  final bool? _nativeForTest;
+  bool get _native =>
+      NativeHinetAquaCmt.supported &&
+      (_nativeForTest ?? NativeHinetAquaCmt.selectedByBuild);
 
   static const String _baseUrl =
       'https://www.hinet.bosai.go.jp/AQUA/aqua_catalogue.php';
@@ -38,75 +61,144 @@ class HinetAquaCmtService {
   bool _initialized = false;
   bool _fetching = false;
   int _generation = 0;
+  // Only an opaque transport snapshot, interpreted by Rust when selected.
+  List<Object>? _runtime;
+  static const List<Object> _newRuntime = [0, false, false];
+  int get _runtimeGeneration => (_runtime ?? _newRuntime)[0] as int;
+
+  bool _idle(bool active) =>
+      _native ? NativeHinetAquaCmt.idle(active) : !active;
+  bool _isCurrent(int expected) => _native
+      ? NativeHinetAquaCmt.sameGeneration(_runtimeGeneration, expected)
+      : expected == _generation;
+  /// Isolate this source at a multiplexer boundary without using Dart fallback.
+  void startHosted() {
+    try {
+      start();
+    } on HinetAquaNativeUnavailable catch (error) {
+      print(error);
+      onStatusChanged?.call(false);
+    }
+  }
 
   void start() {
-    if (_timer?.isActive == true) return;
-    _timer = Timer.periodic(const Duration(seconds: 300), (_) => fetch());
+    if (_native) NativeHinetAquaCmt.requireAbi();
+    if (!_idle(_timer?.isActive == true)) return;
+    _timer = Timer.periodic(
+      _native ? NativeHinetAquaCmt.period : const Duration(seconds: 300),
+      (_) => fetch(),
+    );
     fetch();
   }
 
   void stop() {
-    _generation++;
+    if (_native) {
+      final state = _runtime;
+      if (state != null) _runtime = NativeHinetAquaCmt.transition(1, state)!;
+    } else {
+      _generation++;
+    }
     _timer?.cancel();
     _timer = null;
-    _initialized = false;
-    _fetching = false;
-  }
-
-  bool get initialized => _initialized;
-
-  Future<void> fetch() async {
-    if (_fetching) return;
-    _fetching = true;
-    final generation = _generation;
-    try {
-      final now = DateTime.now().toUtc();
-      // 轮询当前月和上个月（跨月边界也能拿到最近事件）
-      final months = <DateTime>[
-        DateTime.utc(now.year, now.month, 1),
-        DateTime.utc(now.year, now.month - 1, 1),
-      ];
-
-      final allItems = <Map<String, dynamic>>[];
-      for (final month in months) {
-        final items = await _fetchMonth(month.year, month.month);
-        if (generation != _generation) return;
-        allItems.addAll(items);
-      }
-
-      // 按发震时刻降序排列，取前 50 条
-      allItems.sort((a, b) {
-        final ta = a['originTime']?.toString() ?? '';
-        final tb = b['originTime']?.toString() ?? '';
-        return tb.compareTo(ta);
-      });
-      if (allItems.length > 50) allItems.removeRange(50, allItems.length);
-
-      if (generation != _generation) return;
-      if (allItems.isNotEmpty) {
-        onListUpdated?.call(allItems);
-        _initialized = true;
-      }
-      onStatusChanged?.call(true);
-    } catch (e) {
-      if (generation != _generation) return;
-      print('Hi-net AQUA CMT fetch error: $e');
-      onStatusChanged?.call(false);
-    } finally {
+    if (!_native) {
+      _initialized = false;
       _fetching = false;
     }
   }
 
+  bool get initialized =>
+      _native ? (_runtime ?? _newRuntime)[1] as bool : _initialized;
+
+  Future<void> fetch() async {
+    final int generation;
+    if (_native) {
+      NativeHinetAquaCmt.requireAbi();
+      final entered = NativeHinetAquaCmt.transition(0, _runtime ?? _newRuntime);
+      if (entered == null) return;
+      _runtime = entered;
+      generation = _runtimeGeneration;
+    } else {
+      if (_fetching) return;
+      _fetching = true;
+      generation = _generation;
+    }
+    try {
+      final now = _now().toUtc();
+      // 轮询当前月和上个月（跨月边界也能拿到最近事件）
+      final months = _native
+          ? NativeHinetAquaCmt.months(now.year, now.month)
+          : <DateTime>[
+              DateTime.utc(now.year, now.month, 1),
+              DateTime.utc(now.year, now.month - 1, 1),
+            ];
+
+      final allItems = <Map<String, dynamic>>[];
+      for (final month in months) {
+        final items = await _fetchMonth(month.year, month.month);
+        if (!_isCurrent(generation)) return;
+        allItems.addAll(items);
+      }
+
+      // 按发震时刻降序排列，取前 50 条
+      if (_native) {
+        final orderedIndices = NativeHinetAquaCmt.order(
+          allItems.map((row) => row["originTime"]?.toString() ?? "").toList(),
+        );
+        final chosen = orderedIndices.map((index) => allItems[index]).toList();
+        allItems
+          ..clear()
+          ..addAll(chosen);
+      } else {
+        allItems.sort((a, b) {
+          final ta = a['originTime']?.toString() ?? '';
+          final tb = b['originTime']?.toString() ?? '';
+          return tb.compareTo(ta);
+        });
+        if (allItems.length > 50) allItems.removeRange(50, allItems.length);
+      }
+
+      if (!_isCurrent(generation)) return;
+      if (allItems.isNotEmpty) {
+        onListUpdated?.call(allItems);
+        if (!_isCurrent(generation)) return;
+        if (_native) {
+          _runtime = NativeHinetAquaCmt.transition(2, _runtime!)!;
+        } else {
+          _initialized = true;
+        }
+      }
+      onStatusChanged?.call(true);
+    } catch (e) {
+      if (!_isCurrent(generation)) return;
+      print('Hi-net AQUA CMT fetch error: $e');
+      onStatusChanged?.call(false);
+    } finally {
+      // A restarted poll owns its own in-flight flag.
+      if (_isCurrent(generation)) {
+        if (_native) {
+          _runtime = NativeHinetAquaCmt.transition(3, _runtime!)!;
+        } else {
+          _fetching = false;
+        }
+      }
+    }
+  }
+
   Future<List<Map<String, dynamic>>> _fetchMonth(int year, int month) async {
-    final url =
-        '$_baseUrl?LANG=ja&y=$year&m=${month.toString().padLeft(2, '0')}';
-    final r = await http.get(Uri.parse(url));
-    if (r.statusCode != 200) {
+    final uri = _native
+        ? NativeHinetAquaCmt.requestUri(year, month)
+        : Uri.parse(
+            '$_baseUrl?LANG=ja&y=$year&m=${month.toString().padLeft(2, '0')}',
+          );
+    final r = await _httpGet(uri);
+    if (!(_native
+        ? NativeHinetAquaCmt.httpOk(r.statusCode)
+        : r.statusCode == 200)) {
       print('Hi-net AQUA CMT list HTTP ${r.statusCode}');
       return [];
     }
     final body = EucJP().decode(r.bodyBytes);
-    return _parseHtml(body);
+    return _native ? NativeHinetAquaCmt.list(body) : _parseHtml(body);
   }
 
   List<Map<String, dynamic>> _parseHtml(String html) {
@@ -184,9 +276,8 @@ class HinetAquaCmtService {
 
   DateTime? _parseJstTime(String text) {
     try {
-      final match = RegExp(
-        r'(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})',
-      ).firstMatch(text.trim());
+      final match = RegExp(r'(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2}):(\d{2})')
+          .firstMatch(text.trim());
       if (match == null) return null;
       final y = int.parse(match.group(1)!);
       final mo = int.parse(match.group(2)!);

@@ -104,6 +104,94 @@ fn parse_kmz(bytes: &[u8]) -> Result<Value, String> {
         json!({"geojson":{"type":"FeatureCollection","features":features},"gridKm":if resolutions.len()==1 {resolutions.iter().copied().next()}else{None}}),
     )
 }
+fn project_cells(grid: &Value) -> Result<Value, String> {
+    let features = grid["features"]
+        .as_array()
+        .filter(|_| grid["type"] == "FeatureCollection")
+        .ok_or("USGS DYFI FeatureCollection")?;
+    let mut cells = Vec::with_capacity(features.len());
+    for feature in features {
+        if !feature.is_object()
+            || !feature["properties"].is_object()
+            || !feature["geometry"].is_object()
+        {
+            return Err("USGS DYFI feature".into());
+        }
+        let p = &feature["properties"];
+        let g = &feature["geometry"];
+        let (Some(cdi), Some(responses), Some(distance), Some(source_rings)) = (
+            p["cdi"]
+                .as_f64()
+                .filter(|v| v.is_finite() && (1.0..=12.0).contains(v)),
+            p["nresp"].as_i64().filter(|v| *v >= 0),
+            p["dist"].as_f64().filter(|v| v.is_finite() && *v >= 0.0),
+            g["coordinates"]
+                .as_array()
+                .filter(|a| !a.is_empty() && g["type"] == "Polygon"),
+        ) else {
+            return Err("USGS DYFI grid values".into());
+        };
+        let mut rings = Vec::with_capacity(source_rings.len());
+        for ring in source_rings {
+            let points = ring
+                .as_array()
+                .filter(|items| items.len() >= 3)
+                .ok_or("USGS DYFI polygon")?;
+            let mut projected = Vec::with_capacity(points.len());
+            for point in points {
+                let coordinates = point
+                    .as_array()
+                    .filter(|items| items.len() >= 2)
+                    .ok_or("USGS DYFI coordinates")?;
+                let (Some(lng), Some(lat)) = (
+                    coordinates[0]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && v.abs() <= 360.0),
+                    coordinates[1]
+                        .as_f64()
+                        .filter(|v| v.is_finite() && v.abs() <= 90.0),
+                ) else {
+                    return Err("USGS DYFI coordinates".into());
+                };
+                projected.push([lat, lng]);
+            }
+            rings.push(projected);
+        }
+        cells.push(json!({"rings":rings,"cdi":cdi,"responses":responses,"distance":distance}));
+    }
+    Ok(json!({"cells":cells}))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rq_dyfi_grid_cells_projection_v1(
+    document: *const u8,
+    len: usize,
+    size: *mut usize,
+) -> *mut u8 {
+    if document.is_null() || size.is_null() || len == 0 || len > isize::MAX as usize {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        *size = 0;
+    }
+    std::panic::catch_unwind(|| {
+        let input = unsafe { std::slice::from_raw_parts(document, len) };
+        let result = serde_json::from_slice::<Value>(input)
+            .map_err(|_| "USGS DYFI FeatureCollection".to_string())
+            .and_then(|value| project_cells(&value));
+        let mut bytes = serde_json::to_vec(&result.unwrap_or_else(|error| json!({"error":error})))
+            .unwrap()
+            .into_boxed_slice();
+        unsafe {
+            *size = bytes.len();
+        }
+        let p = bytes.as_mut_ptr();
+        std::mem::forget(bytes);
+        OUTPUTS.fetch_add(1, Ordering::Relaxed);
+        p
+    })
+    .unwrap_or(std::ptr::null_mut())
+}
 fn execute(command: &Value, bytes: &[u8]) -> Result<Value, String> {
     match command["op"].as_str().unwrap_or("") {
         "select" => {

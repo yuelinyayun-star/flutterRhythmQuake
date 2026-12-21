@@ -1,0 +1,80 @@
+diff --git a/src/lz/lz_decoder.rs b/src/lz/lz_decoder.rs
+index 2daf2dc..4dcb6d9 100644
+--- a/src/lz/lz_decoder.rs
++++ b/src/lz/lz_decoder.rs
+@@ -24,6 +24,7 @@ pub(crate) struct LzSpeculation {
+ pub(crate) struct LzDecoder {
+     buf: Vec<u8>,
+     buf_size: usize,
++    logical_match_limit: Option<usize>,
+     start: usize,
+     pos: usize,
+     full: usize,
+@@ -151,8 +152,19 @@ impl LzDecoder {
+         }
+     }
+ 
++    pub(crate) fn set_logical_match_limit(&mut self, limit: usize) {
++        self.logical_match_limit = Some(limit);
++    }
++
++    pub(crate) fn validate_strict_literal_match(&self, distance: usize) -> crate::Result<()> {
++        if self.logical_match_limit.is_some_and(|limit| distance >= limit || distance >= self.full) {
++            return Err(error_other("dist overflow"));
++        }
++        Ok(())
++    }
++
+     pub(crate) fn repeat(&mut self, dist: usize, len: usize) -> crate::Result<()> {
+-        if dist >= self.full {
++        if dist >= self.full || self.logical_match_limit.is_some_and(|limit| dist >= limit) {
+             return Err(error_other("dist overflow"));
+         }
+         let mut left = usize::min(self.limit - self.pos, len);
+diff --git a/src/decoder.rs b/src/decoder.rs
+index ca586a3..7b8abf9 100644
+--- a/src/decoder.rs
++++ b/src/decoder.rs
+@@ -236,6 +236,7 @@ impl LiteralSubDecoder {
+             }
+         } else {
+             let r = coder.reps[0];
++            lz.validate_strict_literal_match(r as usize)?;
+             let mut match_byte = lz.get_byte(r as usize) as u32;
+             let mut offset = 0x100;
+             let mut match_bit;
+diff --git a/src/lzma_reader.rs b/src/lzma_reader.rs
+index dcb56aa..0dfc242 100644
+--- a/src/lzma_reader.rs
++++ b/src/lzma_reader.rs
+@@ -406,6 +406,30 @@ impl<R: Read> LzmaReader<R> {
+         Self::construct1(reader, uncomp_size, props, dict_size, preset_dict)
+     }
+ 
++    /// Creates a raw LZMA reader with a known plaintext size and no preset
++    /// dictionary, preserving the exact declared distance limit (minimum 4096)
++    /// even when the physical dictionary rounds up for alignment.
++    ///
++    /// With no preset dictionary, matches cannot refer before the beginning
++    /// of the plaintext. A larger declaration therefore need not allocate more
++    /// history than the known plaintext size.
++    pub fn new_with_props_exact_distance(
++        reader: R,
++        uncomp_size: u64,
++        props: u8,
++        declared_dict_size: u32,
++    ) -> crate::Result<Self> {
++        if uncomp_size == u64::MAX {
++            return Err(error_invalid_input("exact distance requires known plaintext size"));
++        }
++        let declared = declared_dict_size.max(4096);
++        let physical = u64::from(declared).min(uncomp_size.max(4096)) as u32;
++        let mut decoder = Self::construct1(reader, uncomp_size, props, physical, None)?;
++        // The existing alignment and full-history validation remain active.
++        decoder.lz.set_logical_match_limit(declared as usize);
++        Ok(decoder)
++    }
++
+     /// Creates a new input stream that decompresses raw LZMA data (no .lzma header) from `reader` optionally with a preset dictionary.
+     /// - `reader` - the reader to read compressed data from.
+     /// - `uncomp_size` - the uncompressed size of the data to be decompressed.

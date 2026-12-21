@@ -451,7 +451,7 @@ class _EqlistPanelState extends State<EqlistPanel> {
                   height: _s(26, context),
                   decoration: BoxDecoration(
                     color: const Color(0xCC141416),
-                    borderRadius: BorderRadius.circular(_s(5, context)),
+                    borderRadius: BorderRadius.circular(_s(8, context)),
                     border: Border.all(
                       color: Colors.white.withValues(alpha: 0.08),
                       width: 0.6,

@@ -19,6 +19,8 @@
 library;
 
 import '../services/sources/api_json_decoder.dart';
+import '../services/sources/native_nowquake_policy_stub.dart'
+    if (dart.library.io) '../services/sources/native_nowquake_policy_io.dart';
 
 enum CencIrDataSource { fan, nowQuake }
 
@@ -238,7 +240,9 @@ class CencIrData {
       for (final item in rawStations) {
         if (item is Map) {
           stations.add(
-            InstrumentIntensity.fromJson(Map<String, dynamic>.from(item)),
+            NativeNowquakePolicy.enabled
+                ? _nowquakeStation(Map<String, dynamic>.from(item))
+                : InstrumentIntensity.fromJson(Map<String, dynamic>.from(item)),
           );
         }
       }
@@ -258,6 +262,38 @@ class CencIrData {
       subjectCodes: 'base-info,intensity-report,seismicity',
       intensityInfoText: json['info']?.toString() ?? '',
       instrumentIntensities: stations,
+    );
+  }
+
+  static InstrumentIntensity _nowquakeStation(Map<String, dynamic> raw) {
+    const aliases = [
+      ['stationName', 'name', 'stName', 'stID'],
+      ['longitude', 'lon', 'stlo'],
+      ['latitude', 'lat', 'stla'],
+      ['INT', 'intensity', 'int', 'estimateInt'],
+      ['pga', 'PGA'],
+      ['pgv', 'PGV'],
+    ];
+    var presence = 0;
+    for (var field = 0; field < aliases.length; field++) {
+      for (var i = 0; i < aliases[field].length; i++) {
+        if (raw[aliases[field][i]] != null) presence |= 1 << (4 * field + i);
+      }
+    }
+    final route = NativeNowquakePolicy.apply(10, presence, 0);
+    if (route < 0) throw StateError('Native NowQuake station alias ABI unavailable');
+    String? alias(int field) {
+      final index = (route >> (3 * field)) & 7;
+      return index == 7 ? null : raw[aliases[field][index]]?.toString();
+    }
+    double? number(int field) => double.tryParse(alias(field) ?? '');
+    return InstrumentIntensity(
+      stationName: alias(0) ?? '',
+      longitude: number(1) ?? 0,
+      latitude: number(2) ?? 0,
+      intensity: number(3) ?? 0,
+      pga: number(4),
+      pgv: number(5),
     );
   }
 

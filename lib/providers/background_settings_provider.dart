@@ -11,6 +11,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/background_api.dart';
 import '../core/background_station_connection.dart';
+import '../models/native_notification_settings_wire.dart';
+import '../services/native_notification_preference_owner.dart';
 
 /// 移动端应用外浮窗的 EEW 触发条件。
 ///
@@ -19,6 +21,39 @@ import '../core/background_station_connection.dart';
 enum MobileEewNotificationMode { allEew, localIntensity, selectedAgencies }
 
 class BackgroundSettingsProvider with ChangeNotifier {
+  BackgroundSettingsProvider({bool? rustLifecycle})
+    : _lifecycle = (rustLifecycle ?? _useRustLifecycle)
+          ? NativeNotificationPreferenceOwner.open(windowsOnly: false)
+          : null;
+
+  static bool get _useRustLifecycle =>
+      NativeNotificationPreferenceOwner.androidHost ||
+      const bool.fromEnvironment('RQ_RUST_BACKGROUND_LIFECYCLE_SETTINGS');
+
+  /// Boot/watchdog consent reads only its original key before full restore.
+  bool permitsHostedStart(SharedPreferences prefs) {
+    final owner = _lifecycle;
+    if (owner == null) return prefs.getBool(_enabledKey) == true;
+    final result = owner.apply({
+      'op': 'lifecycle:restore',
+      'raw': {
+        if (prefs.get(_enabledKey) case final Object value)
+          _enabledKey: NativeNotificationSettingsWire.raw(value),
+      },
+    });
+    if (result['readError'] == _enabledKey) {
+      prefs.getBool(_enabledKey);
+      throw StateError('Invalid background lifecycle preference type');
+    }
+    return (result['snapshot'] as Map)['enabled'] as bool;
+  }
+
+  final NativeNotificationPreferenceOwner? _lifecycle;
+  bool _closed = false;
+
+  @visibleForTesting
+  bool get usesRustLifecycle => _lifecycle != null;
+
   static const String _prefix = 'background_';
   static const String _enabledKey = '${_prefix}enabled';
   static const String _autoStartOnBootKey = '${_prefix}auto_start_on_boot';
@@ -62,6 +97,13 @@ class BackgroundSettingsProvider with ChangeNotifier {
   bool get enabled => _enabled;
   bool get autoStartOnBoot => _autoStartOnBoot;
   bool get hideFromRecents => _hideFromRecents;
+  bool? _nativeExcludeFromRecents;
+
+  // An older bundled core without the snapshot field leaves this one OS
+  // operation unavailable; do not re-derive the Android policy in Dart.
+  bool? get excludeFromRecents => _lifecycle == null
+      ? _enabled && _hideFromRecents
+      : _nativeExcludeFromRecents;
   bool get reportEnabled => _reportEnabled;
   bool get eewEnabled => _eewEnabled;
   double get eewMinIntensity => _eewMinIntensity;
@@ -82,9 +124,30 @@ class BackgroundSettingsProvider with ChangeNotifier {
 
   /// 加载持久化设置
   Future<void> load(SharedPreferences prefs) async {
-    _enabled = prefs.getBool(_enabledKey) ?? false;
-    _autoStartOnBoot = prefs.getBool(_autoStartOnBootKey) ?? false;
-    _hideFromRecents = prefs.getBool(_hideFromRecentsKey) ?? false;
+    if (_lifecycle case final owner?) {
+      if (_closed) return;
+      final result = owner.apply({
+        'op': 'lifecycle:restore',
+        'raw': {
+          for (final key in [
+            _enabledKey,
+            _autoStartOnBootKey,
+            _hideFromRecentsKey,
+          ])
+            if (prefs.get(key) case final Object value)
+              key: NativeNotificationSettingsWire.raw(value),
+        },
+      });
+      _projectLifecycle(result);
+      if (result['readError'] case final String key) {
+        prefs.getBool(key);
+        throw StateError('Invalid background lifecycle preference type');
+      }
+    } else {
+      _enabled = prefs.getBool(_enabledKey) ?? false;
+      _autoStartOnBoot = prefs.getBool(_autoStartOnBootKey) ?? false;
+      _hideFromRecents = prefs.getBool(_hideFromRecentsKey) ?? false;
+    }
     _reportEnabled = prefs.getBool(_reportEnabledKey) ?? true;
     _eewEnabled = prefs.getBool(_eewEnabledKey) ?? true;
     _eewMinIntensity = prefs.getDouble(_eewMinIntensityKey) ?? 0.0;
@@ -159,6 +222,7 @@ class BackgroundSettingsProvider with ChangeNotifier {
   }
 
   Future<void> setEnabled(bool value) async {
+    if (_lifecycle != null) return _setLifecycle(_enabledKey, value);
     if (_enabled == value) return;
     _enabled = value;
     await _saveBool(_enabledKey, value);
@@ -166,6 +230,7 @@ class BackgroundSettingsProvider with ChangeNotifier {
   }
 
   Future<void> setAutoStartOnBoot(bool value) async {
+    if (_lifecycle != null) return _setLifecycle(_autoStartOnBootKey, value);
     if (_autoStartOnBoot == value) return;
     _autoStartOnBoot = value;
     await _saveBool(_autoStartOnBootKey, value);
@@ -173,10 +238,61 @@ class BackgroundSettingsProvider with ChangeNotifier {
   }
 
   Future<void> setHideFromRecents(bool value) async {
+    if (_lifecycle != null) return _setLifecycle(_hideFromRecentsKey, value);
     if (_hideFromRecents == value) return;
     _hideFromRecents = value;
     await _saveBool(_hideFromRecentsKey, value);
     notifyListeners();
+  }
+
+  void _projectLifecycle(Map<String, dynamic> result) {
+    final view = result['snapshot'] as Map;
+    _enabled = view['enabled'] as bool;
+    _autoStartOnBoot = view['autoStartOnBoot'] as bool;
+    _hideFromRecents = view['hideFromRecents'] as bool;
+    _nativeExcludeFromRecents = view['excludeFromRecents'] as bool?;
+    if (result['notify'] == true) notifyListeners();
+  }
+
+  Future<void> _setLifecycle(String key, bool value) async {
+    if (_closed) return;
+    final owner = _lifecycle!;
+    final result = owner.apply({
+      'op': 'lifecycle:begin',
+      'key': key,
+      'value': value,
+    });
+    _projectLifecycle(result);
+    if (result['write'] case final Map write) {
+      try {
+        await _saveBool(write['key'] as String, write['value'] as bool);
+      } catch (_) {
+        if (!_closed) {
+          owner.apply({
+            'op': 'lifecycle:ack',
+            'request': write['request'],
+            'returned': false,
+          });
+        }
+        rethrow;
+      }
+      if (!_closed) {
+        _projectLifecycle(
+          owner.apply({
+            'op': 'lifecycle:ack',
+            'request': write['request'],
+            'returned': true,
+          }),
+        );
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _closed = true;
+    _lifecycle?.dispose();
+    super.dispose();
   }
 
   Future<void> setReportEnabled(bool value) async {

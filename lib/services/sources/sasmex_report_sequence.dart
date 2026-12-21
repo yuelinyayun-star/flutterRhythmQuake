@@ -17,16 +17,7 @@ class SasmexReportSequence {
     // updated is a revision timestamp, not an earthquake parameter. Keep every
     // other raw field (including sent/epochMs, coordinates and description).
     final fingerprint = sha256
-        .convert(
-          utf8.encode(
-            jsonEncode(
-              _ordered({
-                for (final entry in body.entries)
-                  if (entry.key != 'updated') entry.key: entry.value,
-              }),
-            ),
-          ),
-        )
+        .convert(utf8.encode(legacyCanonicalBody(body)))
         .toString();
     final time = event.reportTime?.millisecondsSinceEpoch;
     var state = _events[event.eventId];
@@ -98,6 +89,15 @@ class SasmexReportSequence {
     }
     _events.addAll(restored);
   }
+
+  // Exact pre-migration UTF-16 key sorting and Dart number encoding. Keep
+  // this compatibility codec while both owners read legacy preferences.
+  static String legacyCanonicalBody(Map<String, dynamic> body) => jsonEncode(
+    _ordered({
+      for (final entry in body.entries)
+        if (entry.key != 'updated') entry.key: entry.value,
+    }),
+  );
 
   static dynamic _ordered(dynamic value) {
     if (value is Map) {

@@ -9,6 +9,8 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 import '../../models/source_status.dart';
 import '../quake_event_adapter.dart';
 import 'base_source.dart';
+import 'native_icl_product_stub.dart'
+    if (dart.library.io) 'native_icl_product_io.dart';
 
 typedef JianIclSocketFactory = WebSocketChannel Function(Uri uri);
 
@@ -76,6 +78,7 @@ class JianIclService extends BaseSourceService {
   @override
   void connect() {
     if (_enabled) return;
+    if (NativeIclProduct.jianEnabled) NativeIclProduct.requireAbi();
     _enabled = true;
     unawaited(_open());
   }
@@ -136,7 +139,7 @@ class JianIclService extends BaseSourceService {
         return;
       }
       if (frame['type'] == 'heartbeat' || frame['type'] == 'pong') return;
-      final event = QuakeEventAdapter.convertJianIcl(frame);
+      final event = QuakeEventAdapter.convertJianIcl(frame, nativeProduct: NativeIclProduct.jianEnabled);
       if (event == null) {
         unrecognizedFrames++;
       } else {

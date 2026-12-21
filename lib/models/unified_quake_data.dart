@@ -44,6 +44,7 @@ class UnifiedQuakeData {
   final String titleText;
   final String reportNumText;
   final KmaEewProduct? _savedKmaEewProduct;
+  KmaEewProduct? get storedKmaEewProduct => _savedKmaEewProduct;
   final bool useShindo;
   final String maxIntensity;
 

@@ -8,12 +8,22 @@ import '../../models/source_payload.dart';
 import '../../models/unified_quake_data.dart';
 import '../../utils/catalog_location.dart';
 import 'base_source.dart';
+import 'native_rhythm_jma_lifecycle_stub.dart'
+    if (dart.library.io) 'native_rhythm_jma_lifecycle_io.dart';
 import 'source_socket.dart';
+import 'native_rhythm_jma_envelope_stub.dart'
+    if (dart.library.io) 'native_rhythm_jma_envelope_io.dart';
 
 /// Rhythm gateway JMA relay. The gateway publishes the complete data envelope.
 class RhythmJmaService extends BaseSourceService {
-  RhythmJmaService({this.information = false, String? url})
-    : url = url ?? (information ? informationUrl : eewUrl);
+  RhythmJmaService({
+    this.information = false,
+    String? url,
+    WebSocketChannel Function(Uri)? socketFactoryForTest,
+    this.legacyLifecycleForTest = false,
+    this.nativeLifecycleManualClockForTest = false,
+  }) : url = url ?? (information ? informationUrl : eewUrl),
+       _openSocket = socketFactoryForTest ?? connectSourceSocket;
 
   static const eewSourceName = 'Rhythm JMA EEW';
   static const informationSourceName = 'Rhythm JMA 情报';
@@ -21,8 +31,45 @@ class RhythmJmaService extends BaseSourceService {
   static const informationUrl = 'wss://ws.yuelinrhythm.top/jma-information';
   final bool information;
   static const enabledPreferenceKey = 'api_source_sasmex_enabled';
+  static const nativeLifecycleExperiment = bool.fromEnvironment(
+    'RQ_NATIVE_RHYTHM_JMA_LOOPBACK_LIFECYCLE',
+  );
 
   final String url;
+  final WebSocketChannel Function(Uri) _openSocket;
+  final bool legacyLifecycleForTest;
+  final bool nativeLifecycleManualClockForTest;
+  NativeRhythmJmaLifecycle? _nativeLifecycle;
+
+  // The experiment must never select a real deployment endpoint, even when
+  // someone compiles with the flag. Use numeric loopback without DNS.
+  Uri? _candidateUri() {
+    if (!nativeLifecycleExperiment ||
+        legacyLifecycleForTest ||
+        !NativeRhythmJmaLifecycle.supported) {
+      return null;
+    }
+    final uri = Uri.tryParse(url);
+    if (uri == null ||
+        uri.scheme != 'ws' ||
+        uri.host != '127.0.0.1' ||
+        !uri.hasPort ||
+        uri.port < 1 ||
+        uri.port > 65535 ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasQuery ||
+        uri.hasFragment ||
+        uri.path != (information ? '/jma-information' : '/jma-eew')) {
+      return null;
+    }
+    return uri;
+  }
+
+  bool get usesNativeLifecycleForTest => _nativeLifecycle != null;
+
+  void advanceNativeLifecycleForTest(Duration elapsed) =>
+      _nativeLifecycle!.advanceForTest(elapsed);
+
   WebSocketChannel? _channel;
   StreamSubscription<dynamic>? _subscription;
   Timer? _retryTimer;
@@ -35,6 +82,19 @@ class RhythmJmaService extends BaseSourceService {
 
   @override
   void connect() {
+    NativeRhythmJmaEnvelope.requireAbi();
+    if (_candidateUri() case final Uri uri) {
+      final lifecycle = _nativeLifecycle ??= NativeRhythmJmaLifecycle(
+        information: information,
+        uri: uri,
+        openSocket: _openSocket,
+        onStatus: (status) => onStatusChanged?.call(status),
+        onFrame: _decodeAndEmit,
+        manualClock: nativeLifecycleManualClockForTest,
+      );
+      lifecycle.start();
+      return;
+    }
     if (_running) return;
     _running = true;
     unawaited(_open());
@@ -45,18 +105,19 @@ class RhythmJmaService extends BaseSourceService {
     onStatusChanged?.call(SourceStatus.connecting);
     _closeSocket();
     try {
-      final channel = connectSourceSocket(Uri.parse(url));
+      final channel = _openSocket(Uri.parse(url));
       _channel = channel;
       await channel.ready.timeout(const Duration(seconds: 20));
       if (!_current(channel, generation)) return;
       onStatusChanged?.call(SourceStatus.connected);
       _pingTimer = Timer.periodic(const Duration(seconds: 20), (_) {
-        if (_current(channel, generation))
+        if (_current(channel, generation)) {
           channel.sink.add(jsonEncode({'type': 'ping'}));
+        }
       });
       _subscription = channel.stream.listen(
         (message) => _receive(channel, generation, message),
-        onError: (_, __) => _fail(channel, generation),
+        onError: (_, _) => _fail(channel, generation),
         onDone: () => _fail(channel, generation),
         cancelOnError: true,
       );
@@ -67,6 +128,10 @@ class RhythmJmaService extends BaseSourceService {
 
   void _receive(WebSocketChannel channel, int generation, dynamic raw) {
     if (!_current(channel, generation)) return;
+    _decodeAndEmit(raw);
+  }
+
+  void _decodeAndEmit(dynamic raw) {
     try {
       final decoded = raw is String
           ? jsonDecode(raw)
@@ -86,17 +151,27 @@ class RhythmJmaService extends BaseSourceService {
     Map<String, dynamic> envelope, {
     bool information = false,
   }) {
-    if (envelope['type'] != 'data') return null;
+    final useNative = NativeRhythmJmaEnvelope.enabled;
+    if (!useNative && envelope['type'] != 'data') return null;
     final payload = Map<String, dynamic>.from(envelope);
     final product =
         payload['product'] ??
         (payload['head'] is Map ? (payload['head'] as Map)['type'] : null);
-    final isEew =
-        product == 'VXSE42' ||
-        product == 'VXSE44' ||
-        product == 'VXSE45' ||
-        payload['classification'] == 'eew.forecast';
-    if (information && isEew || !information && !isEew) return null;
+    final bool isEew;
+    if (useNative) {
+      final route = NativeRhythmJmaEnvelope.route(
+        envelope['type'], product, payload['classification'], information,
+      );
+      if (route == 0) return null;
+      isEew = route == 2;
+    } else {
+      isEew =
+          product == 'VXSE42' ||
+          product == 'VXSE44' ||
+          product == 'VXSE45' ||
+          payload['classification'] == 'eew.forecast';
+      if (information && isEew || !information && !isEew) return null;
+    }
     final data = payload['data'] is Map
         ? Map<String, dynamic>.from(payload['data'] as Map)
         : payload;
@@ -172,8 +247,11 @@ class RhythmJmaService extends BaseSourceService {
   bool _current(WebSocketChannel c, int g) =>
       _running && g == _generation && identical(c, _channel);
   void _fail(WebSocketChannel? c, int g) {
-    if (!_running || g != _generation || (c != null && !identical(c, _channel)))
+    if (!_running ||
+        g != _generation ||
+        (c != null && !identical(c, _channel))) {
       return;
+    }
     _closeSocket();
     onStatusChanged?.call(SourceStatus.error);
     _retryTimer?.cancel();
@@ -195,6 +273,10 @@ class RhythmJmaService extends BaseSourceService {
 
   @override
   void disconnect() {
+    if (_nativeLifecycle case final NativeRhythmJmaLifecycle lifecycle) {
+      lifecycle.stop();
+      return;
+    }
     _running = false;
     _generation++;
     _retryTimer?.cancel();
@@ -205,6 +287,8 @@ class RhythmJmaService extends BaseSourceService {
   @override
   void dispose() {
     disconnect();
+    _nativeLifecycle?.dispose();
+    _nativeLifecycle = null;
     super.dispose();
   }
 }

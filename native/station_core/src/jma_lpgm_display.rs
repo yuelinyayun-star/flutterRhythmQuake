@@ -99,9 +99,108 @@ impl LpgmDisplay {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+pub(crate) struct WebLpgmIngress {
+    companions: Vec<(String, Value, i64)>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) enum WebLpgmRoute {
+    Admit,
+    Ignore,
+    Clear(String),
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl WebLpgmIngress {
+    pub(crate) fn route(&mut self, event: &Value, direct: bool, now: i64) -> WebLpgmRoute {
+        use WebLpgmRoute::*;
+        let bulletin = &event["jmaLpgmBulletin"];
+        let extra = &event["$webLpgmIngress"];
+        if !b(event, "isJmaLpgm") || bulletin.is_null() || extra.is_null() {
+            return Admit;
+        }
+        let raw_id = s(bulletin, "eventId");
+        let id = raw_id.trim();
+        let previous_index = self.companions.iter().position(|(key, _, _)| {
+            key == if !direct && s(event, "apiTypeLabel") == "Wolfx" && b(extra, "canceled") {
+                raw_id
+            } else {
+                id
+            }
+        });
+        let previous = previous_index.map(|j| &self.companions[j].1);
+        let freshness = bulletin["freshnessEpochUs"].as_i64();
+        let canceled = b(extra, "canceled");
+        let active = !canceled && i(extra, "maxClass") >= 1 &&
+            !freshness.is_some_and(|stamp| now - stamp > 60 * SECOND);
+        if direct && !active {
+            if canceled {
+                if let Some(j) = previous_index { self.companions.remove(j); }
+            }
+            return Clear(id.into());
+        }
+        if !direct && s(event, "apiTypeLabel") == "Wolfx" && canceled {
+            let old_stamp = previous.and_then(|old| old["freshnessEpochUs"].as_i64());
+            if freshness.is_some_and(|incoming| old_stamp.is_none_or(|old| incoming >= old)) {
+                if let Some(j) = previous_index { self.companions.remove(j); }
+                return Clear(id.into());
+            }
+            return Ignore;
+        }
+        if canceled {
+            if let Some(j) = previous_index { self.companions.remove(j); }
+        } else if active && !id.is_empty() && previous.is_none_or(|old| {
+            !(b(old, "hasRegions") && !b(bulletin, "hasRegions") ||
+                b(old, "hasStations") && !b(extra, "hasStations")) &&
+            (i(bulletin, "serial") > i(old, "serial") ||
+              (i(bulletin, "serial") == i(old, "serial") &&
+                s(bulletin, "signature") != s(old, "signature") &&
+                extra["reportEpochUs"].as_i64().zip(old["reportEpochUs"].as_i64())
+                    .is_none_or(|(new, old)| new >= old)))
+        }) {
+            if let Some(j) = previous_index { self.companions.remove(j); }
+            let mut next = bulletin.clone();
+            next["hasStations"] = extra["hasStations"].clone();
+            next["reportEpochUs"] = extra["reportEpochUs"].clone();
+            self.companions.push((id.into(), next, i(event, "$token")));
+            if self.companions.len() > 100 { self.companions.remove(0); }
+        }
+        Admit
+    }
+
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (&str, i64)> {
+        self.companions.iter().map(|(id, _, token)| (id.as_str(), *token))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_lpgm_keeps_official_details_and_rejects_old_relay_cancellation() {
+        let mut ingress = WebLpgmIngress::default();
+        let full = json!({"$token":1,"isJmaLpgm":true,"apiTypeLabel":"JMA · VXSE62",
+            "jmaLpgmBulletin":{"eventId":"A","serial":1,"hasRegions":true,"freshnessEpochUs":10},
+            "$webLpgmIngress":{"maxClass":3,"hasStations":true,"reportEpochUs":10}});
+        assert!(matches!(ingress.route(&full, true, 10), WebLpgmRoute::Admit));
+        let class_only = json!({"$token":2,"isJmaLpgm":true,"apiTypeLabel":"Wolfx",
+            "jmaLpgmBulletin":{"eventId":"A","serial":2,"hasRegions":false,"freshnessEpochUs":20},
+            "$webLpgmIngress":{"maxClass":3,"hasStations":false,"reportEpochUs":20}});
+        assert!(matches!(ingress.route(&class_only, false, 20), WebLpgmRoute::Admit));
+        assert_eq!(ingress.rows().collect::<Vec<_>>(), vec![("A", 1)]);
+        let mut cancel = class_only;
+        cancel["$webLpgmIngress"]["canceled"] = json!(true);
+        cancel["jmaLpgmBulletin"]["freshnessEpochUs"] = json!(9);
+        assert!(matches!(ingress.route(&cancel, false, 20), WebLpgmRoute::Ignore));
+        assert_eq!(ingress.rows().collect::<Vec<_>>(), vec![("A", 1)]);
+        cancel["jmaLpgmBulletin"]["freshnessEpochUs"] = json!(10);
+        assert!(matches!(ingress.route(&cancel, false, 20), WebLpgmRoute::Clear(id) if id == "A"));
+        assert_eq!(ingress.rows().count(), 0);
+        assert!(matches!(ingress.route(&full, true, 10 + 60 * SECOND + 1), WebLpgmRoute::Clear(id) if id == "A"));
+    }
 
     fn info(source: &str, id: &str, token: i64) -> Value {
         json!({"$token":token,"source":source,"eventId":id,"isEew":false})

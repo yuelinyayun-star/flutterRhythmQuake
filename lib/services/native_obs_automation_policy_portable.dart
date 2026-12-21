@@ -4,6 +4,10 @@ export 'native_obs_automation_policy_types.dart';
 
 /// Only used where station-core native execution is not supported.
 abstract final class NativeObsAutomationPolicy {
+  static Map<String, dynamic>? programRequest(Map<String, dynamic> request) =>
+      null;
+
+  static bool get windowsNetworkInput => false;
   static bool get supported => false;
   static int get calls => 0;
   static int get outputs => 0;

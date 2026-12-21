@@ -2,7 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_map/flutter_map.dart';
-import 'package:intl/intl.dart';
+import '../../services/sources/global_temperature_tiles.dart';
 
 import 'gpu_raster_tile_overlay.dart';
 import 'vector_basemap_gpu_overlays.dart';
@@ -18,25 +18,22 @@ class GlobalTemperatureLayer extends StatefulWidget {
 class _GlobalTemperatureLayerState extends State<GlobalTemperatureLayer>
     with WidgetsBindingObserver {
   final _tileProvider = NetworkTileProvider();
-  final _periodFormat = DateFormat('yyyyMMddHH', 'en_US');
-  late String _period;
+  GlobalTemperatureTilePlan? _plan;
   Timer? _refresh;
 
   @override
   void initState() {
     super.initState();
-    _period = _periodFormat.format(DateTime.now().toUtc());
+    _plan = availableGlobalTemperatureTilePlan(DateTime.now());
     WidgetsBinding.instance.addObserver(this);
     _refreshAtNextHour();
   }
 
   void _refreshAtNextHour() {
     _refresh?.cancel();
-    final now = DateTime.now().toUtc();
-    final period = _periodFormat.format(now);
-    if (period != _period) setState(() => _period = period);
-    final nextHour = DateTime.utc(now.year, now.month, now.day, now.hour + 1);
-    _refresh = Timer(nextHour.difference(now), _refreshAtNextHour);
+    final plan = availableGlobalTemperatureTilePlan(DateTime.now());
+    if (plan?.period != _plan?.period) setState(() => _plan = plan);
+    if (plan != null) _refresh = Timer(plan.delay, _refreshAtNextHour);
   }
 
   @override
@@ -54,13 +51,13 @@ class _GlobalTemperatureLayerState extends State<GlobalTemperatureLayer>
 
   @override
   Widget build(BuildContext context) {
-    final urlTemplate =
-        'https://weathermaps.weatherapi.com/tmp2m/tiles/'
-        '$_period/{z}/{x}/{y}.png';
+    final plan = _plan;
+    if (plan == null) return const SizedBox.shrink();
+    final urlTemplate = plan.urlTemplate;
     return GpuRasterTileOverlay(
       groupId: 'global_temperature',
       slot: VectorBasemapGpuLayerSlot.temperature,
-      sourceSignature: _period,
+      sourceSignature: plan.period,
       minZoom: 0,
       maxZoom: 6,
       opacity: 0.75,

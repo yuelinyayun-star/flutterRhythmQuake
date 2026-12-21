@@ -1,0 +1,75 @@
+--- a/xz/src/liblzma/common/stream_decoder.c
++++ b/xz/src/liblzma/common/stream_decoder.c
+@@ -10,6 +10,9 @@
+ ///////////////////////////////////////////////////////////////////////////////
+ 
+ #include "stream_decoder.h"
++
++typedef uint32_t (*rq_lzma_block_policy)(uint32_t check, uint32_t count,
++		uint64_t id0, uint64_t id1, uint64_t id2, uint64_t id3);
+ #include "block_decoder.h"
+ #include "index.h"
+ 
+@@ -60,6 +63,9 @@
+ 	/// and verifying the integrity check.
+ 	bool ignore_check;
+ 
++	// NULL for all generic upstream entry points.
++	rq_lzma_block_policy rq_policy;
++
+ 	/// If true, we will decode concatenated Streams that possibly have
+ 	/// Stream Padding between or after them. LZMA_STREAM_END is returned
+ 	/// once the application isn't giving us any new input (LZMA_FINISH),
+@@ -208,6 +214,21 @@
+ 		return_if_error(lzma_block_header_decode(&coder->block_options,
+ 				allocator, coder->buffer));
+ 
++		if (coder->rq_policy != NULL) {
++			uint64_t ids[LZMA_FILTERS_MAX] = { 0 };
++			uint32_t count = 0;
++			while (count < LZMA_FILTERS_MAX
++					&& filters[count].id != LZMA_VLI_UNKNOWN) {
++				ids[count] = filters[count].id;
++				++count;
++			}
++			if (coder->rq_policy((uint32_t)coder->block_options.check,
++					count, ids[0], ids[1], ids[2], ids[3]) != 1) {
++				lzma_filters_free(filters, allocator);
++				coder->block_options.filters = NULL;
++				return LZMA_OPTIONS_ERROR;
++			}
++		}
+ 		// If LZMA_IGNORE_CHECK was used, this flag needs to be set.
+ 		// It has to be set after lzma_block_header_decode() because
+ 		// it always resets this to false.
+@@ -457,6 +478,7 @@
+ 			= (flags & LZMA_TELL_UNSUPPORTED_CHECK) != 0;
+ 	coder->tell_any_check = (flags & LZMA_TELL_ANY_CHECK) != 0;
+ 	coder->ignore_check = (flags & LZMA_IGNORE_CHECK) != 0;
++	coder->rq_policy = NULL;
+ 	coder->concatenated = (flags & LZMA_CONCATENATED) != 0;
+ 	coder->first_stream = true;
+ 
+@@ -474,3 +496,22 @@
+ 
+ 	return LZMA_OK;
+ }
++
++
++// Only the application static link calls this, through its private Rust FFI.
++extern lzma_ret rq_lzma_replay_stream_decoder(lzma_stream *strm,
++		uint64_t memlimit, rq_lzma_block_policy policy);
++
++extern lzma_ret
++rq_lzma_replay_stream_decoder(lzma_stream *strm, uint64_t memlimit,
++		rq_lzma_block_policy policy)
++{
++	if (policy == NULL)
++		return LZMA_PROG_ERROR;
++
++	return_if_error(lzma_stream_decoder(strm, memlimit,
++			LZMA_CONCATENATED | LZMA_TELL_UNSUPPORTED_CHECK));
++	lzma_stream_coder *coder = strm->internal->next.coder;
++	coder->rq_policy = policy;
++	return LZMA_OK;
++}

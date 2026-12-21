@@ -1,5 +1,8 @@
 import 'dart:async';
+
 import 'api_json_decoder.dart';
+import 'native_whews_ingress_stub.dart'
+    if (dart.library.io) 'native_whews_ingress_io.dart';
 import '../station_history_capture.dart';
 
 import 'package:flutter/foundation.dart';
@@ -55,6 +58,13 @@ class WhewsStationService {
     String apiToken = '',
     this.socketFactory = WhewsSocketClient.new,
     StationJsonDecoder? jsonDecoder,
+    this.legacyNiedProjectionForTest = false,
+    this.legacyKmaProjectionForTest = false,
+    this.legacyNiedWatchForTest = false,
+    this.watchNowForTest,
+    this.legacyStationClearForTest = false,
+    this.legacyStationMetadataForTest = false,
+    this.legacyStationOrderForTest = false,
   }) : _apiToken = apiToken.trim(),
        _jsonDecoder = jsonDecoder ?? StationJsonDecoder();
 
@@ -66,6 +76,77 @@ class WhewsStationService {
       'api_source_whews_kma_station_enabled';
 
   final WhewsStationKind kind;
+  @visibleForTesting
+  final bool legacyNiedProjectionForTest;
+  @visibleForTesting
+  final bool legacyKmaProjectionForTest;
+  @visibleForTesting
+  final bool legacyNiedWatchForTest;
+  @visibleForTesting
+  final DateTime Function()? watchNowForTest;
+  @visibleForTesting
+  final bool legacyStationClearForTest;
+  bool get _nativeClear =>
+      _nativeStationProjection && !legacyStationClearForTest;
+
+  @visibleForTesting
+  final bool legacyStationMetadataForTest;
+  bool get _usesNativeMetadata =>
+      _nativeStationProjection && !legacyStationMetadataForTest;
+  @visibleForTesting
+  final bool legacyStationOrderForTest;
+  DateTime _watchNow() => watchNowForTest?.call() ?? DateTime.now();
+  bool get _usesNativeWatch =>
+      !legacyNiedWatchForTest &&
+      kind == WhewsStationKind.nied &&
+      _nativeStationProjection;
+  bool get _nativeStationProjection =>
+      NativeWhewsIngress.windowsDefault &&
+      (kind == WhewsStationKind.nied && !legacyNiedProjectionForTest ||
+          kind == WhewsStationKind.kma && !legacyKmaProjectionForTest);
+  bool get _isKma => kind == WhewsStationKind.kma;
+  NativeWhewsIngress? _nativeStationIngress;
+  NativeWhewsIngress _openNativeStation() =>
+      _nativeStationIngress ??= NativeWhewsIngress.forStation(kma: _isKma);
+  Map<String, dynamic>? _projectStation(Map<String, dynamic> frame) =>
+      _openNativeStation().projectStation(frame, kma: _isKma);
+
+  // Only marshal original scalar values. Rust validates numeric types/ranges.
+  static Object? _wireScalar(Object? value) {
+    if (value is double && !value.isFinite) return value.toString();
+    return value is num || value is String ? value : null;
+  }
+
+  static Object? _wireList(Object? value) =>
+      value is List ? value.map(_wireScalar).toList(growable: false) : null;
+
+  static DateTime? _nativeInstant(Map<String, dynamic> time) {
+    final parts = (time['civil'] as List).cast<int>();
+    final utc = time['isUtc'] == true;
+    final make = utc ? DateTime.utc : DateTime.new;
+    final DateTime date;
+    try {
+      date = make(
+        parts[0],
+        parts[1],
+        parts[2],
+        parts[3],
+        parts[4],
+        parts[5],
+        parts[6] ~/ 1000,
+        parts[6] % 1000,
+      );
+    } on ArgumentError {
+      return null;
+    }
+    return utc
+        ? date
+        : QuakeTime.wallClockToUtc(
+            date,
+            Duration(minutes: time['sourceMinutes'] as int),
+          );
+  }
+
   final StationJsonDecoder _jsonDecoder;
   bool _hasDecodeCatalogue = false;
   final WhewsSocketClient Function({
@@ -133,6 +214,49 @@ class WhewsStationService {
 
   void _openClient() {
     if (_client != null) return;
+    if (_nativeStationProjection) {
+      try {
+        _openNativeStation();
+        if (!legacyStationOrderForTest) {
+          try {
+            NativeWhewsIngress.stationAfter(0, 0, false);
+          } on ArgumentError catch (error) {
+            throw StateError(
+              'Required WHEWS station order ABI unavailable: $error',
+            );
+          }
+        }
+        if (_usesNativeWatch) {
+          try {
+            NativeWhewsIngress.niedWatchClock(0, 0, 0);
+          } on ArgumentError catch (error) {
+            throw StateError(
+              'Required native NIED observation watchdog ABI unavailable: $error',
+            );
+          }
+        }
+        if (_usesNativeMetadata &&
+            _projectStation({
+                  'mode': 'metadataGenerationCapability',
+                })?['version'] !=
+                1) {
+          throw StateError(
+            'Required WHEWS station metadata generation ABI unavailable',
+          );
+        }
+        if (_nativeClear &&
+            _projectStation({'mode': 'clearPublished'})?['clear'] is! bool) {
+          throw StateError(
+            'Required WHEWS station clear transition ABI unavailable',
+          );
+        }
+      } catch (_) {
+        _nativeStationIngress?.dispose();
+        _nativeStationIngress = null;
+        stateNotifier.value = WhewsSocketState.error;
+        rethrow;
+      }
+    }
     final client = socketFactory(
       url: _url,
       apiToken: _apiToken,
@@ -169,14 +293,24 @@ class WhewsStationService {
   }
 
   void _clearPublishedStations() {
-    if (kind != WhewsStationKind.nied) return;
+    if (_nativeClear && _nativeStationIngress == null) return;
     final lastTime = _lastDataTime;
-    if (lastTime == null || !_hasPublishedStations) return;
+    final clear = _nativeClear
+        ? _projectStation({
+                'mode': 'clearPublished',
+                'hasTime': lastTime != null,
+                'published': _hasPublishedStations,
+              })!['clear']
+              as bool
+        : kind == WhewsStationKind.nied &&
+              lastTime != null &&
+              _hasPublishedStations;
+    if (!clear) return;
     _hasPublishedStations = false;
     _frameController.add(
       WhewsStationFrame(
         kind: kind,
-        dataTime: lastTime,
+        dataTime: lastTime!,
         transitionAt: DateTime.now().toUtc(),
         coordinates: const [],
         values: const [],
@@ -186,15 +320,30 @@ class WhewsStationService {
 
   void _armObservationTimer([Duration delay = observationTimeout]) {
     _observationTimer?.cancel();
-    _observationDeadline = DateTime.now().add(delay);
+    if (_usesNativeWatch && delay == observationTimeout) {
+      delay = Duration(
+        microseconds: NativeWhewsIngress.niedWatchClock(0, 0, 0),
+      );
+    }
+    _observationDeadline = _watchNow().add(delay);
     _observationTimer = Timer(delay, _handleObservationTimeout);
   }
 
   void _handleObservationTimeout() {
     final deadline = _observationDeadline;
     _observationTimer = null;
-    if (deadline != null &&
-        DateTime.now().difference(deadline) > const Duration(seconds: 5)) {
+    if (_usesNativeWatch && deadline != null) {
+      final next = NativeWhewsIngress.niedWatchClock(
+        1,
+        _watchNow().microsecondsSinceEpoch,
+        deadline.microsecondsSinceEpoch,
+      );
+      if (next > 0) {
+        _armObservationTimer(Duration(microseconds: next));
+        return;
+      }
+    } else if (deadline != null &&
+        _watchNow().difference(deadline) > const Duration(seconds: 5)) {
       _armObservationTimer(const Duration(seconds: 20));
       return;
     }
@@ -219,19 +368,51 @@ class WhewsStationService {
     final rawData = frame['Data'];
     if (rawData is! Map || _coordinates.isEmpty) return;
     final data = Map<String, dynamic>.from(rawData);
-    final timestamp = _parseTimestamp(data['timestamp']);
-    if (timestamp == null) return;
+    final DateTime? timestamp;
+    final List<double>? values;
+    final List<double>? pga;
+    final List<double>? pgv;
+    if (_nativeStationProjection) {
+      final dto = _projectStation({
+        'mode': 'observation',
+        'count': _coordinates.length,
+        'data': {
+          'timestamp': _wireScalar(data['timestamp']),
+          for (final key in [_isKma ? 'mmi' : 'shindo', 'pga', 'pgv'])
+            key: _wireList(data[key]),
+        },
+      });
+      if (dto == null) return;
+      List<double> numbers(String key) => List.unmodifiable(
+        (dto[key] as List).map((v) => (v as num).toDouble()),
+      );
+      timestamp = _nativeInstant(dto['time'] as Map<String, dynamic>);
+      values = numbers('values');
+      pga = numbers('pga');
+      pgv = numbers('pgv');
+    } else {
+      timestamp = _parseTimestamp(data['timestamp']);
+      if (timestamp == null ||
+          (_lastDataTime != null && !timestamp.isAfter(_lastDataTime!)))
+        return;
+      final rawValues = kind == WhewsStationKind.kma
+          ? data['mmi']
+          : data['shindo'];
+      if (rawValues is! List || rawValues.length != _coordinates.length) return;
+      values = _readPrimaryValues(rawValues);
+      pga = _readOptionalMotionValues(data['pga'], _coordinates.length);
+      pgv = _readOptionalMotionValues(data['pgv'], _coordinates.length);
+    }
+    if (timestamp == null || values == null) return;
     final previous = _lastDataTime;
-    if (previous != null && !timestamp.isAfter(previous)) return;
-
-    final rawValues = kind == WhewsStationKind.kma
-        ? data['mmi']
-        : data['shindo'];
-    if (rawValues is! List || rawValues.length != _coordinates.length) return;
-    final values = _readPrimaryValues(rawValues);
-    if (values == null) return;
-    final pga = _readOptionalMotionValues(data['pga'], _coordinates.length);
-    final pgv = _readOptionalMotionValues(data['pgv'], _coordinates.length);
+    final accepted = _nativeStationProjection && !legacyStationOrderForTest
+        ? NativeWhewsIngress.stationAfter(
+            timestamp.microsecondsSinceEpoch,
+            previous?.microsecondsSinceEpoch ?? 0,
+            previous != null,
+          )
+        : previous == null || timestamp.isAfter(previous);
+    if (!accepted) return;
 
     _lastDataTime = timestamp;
     StationHistoryCapture.instance.retainOriginal(
@@ -282,24 +463,53 @@ class WhewsStationService {
 
   void _readCoordinates(dynamic rawStations) {
     if (rawStations is! List || rawStations.isEmpty) return;
-    final next = <LatLng>[];
-    for (final raw in rawStations) {
-      if (raw is! Map) return;
-      final lat = _number(raw['latitude']);
-      final lng = _number(raw['longitude']);
-      if (lat == null ||
-          lng == null ||
-          !lat.isFinite ||
-          !lng.isFinite ||
-          lat < -90 ||
-          lat > 90 ||
-          lng < -180 ||
-          lng > 180) {
-        return;
+    final List<LatLng> next;
+    final bool? changedByOwner;
+    if (_nativeStationProjection) {
+      final dto = _projectStation({
+        'mode': 'metadata',
+        if (_usesNativeMetadata)
+          'previous': [
+            for (final point in _coordinates) [point.latitude, point.longitude],
+          ],
+        'stations': [
+          for (final raw in rawStations)
+            if (raw is Map)
+              {
+                'latitude': _wireScalar(raw['latitude']),
+                'longitude': _wireScalar(raw['longitude']),
+              }
+            else
+              null,
+        ],
+      });
+      if (dto == null) return;
+      changedByOwner = _usesNativeMetadata ? dto['changed'] as bool : null;
+      next = [
+        for (final row in (dto['coordinates'] as List).cast<List>())
+          LatLng((row[0] as num).toDouble(), (row[1] as num).toDouble()),
+      ];
+    } else {
+      changedByOwner = null;
+      next = <LatLng>[];
+      for (final raw in rawStations) {
+        if (raw is! Map) return;
+        final lat = _number(raw['latitude']);
+        final lng = _number(raw['longitude']);
+        if (lat == null ||
+            lng == null ||
+            !lat.isFinite ||
+            !lng.isFinite ||
+            lat < -90 ||
+            lat > 90 ||
+            lng < -180 ||
+            lng > 180) {
+          return;
+        }
+        next.add(LatLng(lat, lng));
       }
-      next.add(LatLng(lat, lng));
     }
-    final changed = !listEquals(_coordinates, next);
+    final changed = changedByOwner ?? !listEquals(_coordinates, next);
     if (changed) _clearPublishedStations();
     _coordinates = List.unmodifiable(next);
     _hasDecodeCatalogue = true;
@@ -335,6 +545,8 @@ class WhewsStationService {
   }
 
   void _closeClient() {
+    _nativeStationIngress?.dispose();
+    _nativeStationIngress = null;
     _jsonDecoder.dispose();
     _hasDecodeCatalogue = false;
     _observationTimer?.cancel();

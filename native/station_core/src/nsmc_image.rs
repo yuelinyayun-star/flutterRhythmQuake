@@ -74,3 +74,72 @@ mod tests {
         for _ in 0..10 {let mut len=0;unsafe{let p=rq_nsmc_project(bytes.as_ptr(),bytes.len(),3,3,&mut len);assert!(!p.is_null());rq_nsmc_project_free(p,len);}}
     }
 }
+
+use serde_json::{json,Value};
+#[no_mangle]
+pub extern "C" fn rq_nsmc_live_policy_v1(op:u8,a:i64,b:i64)->i64 {
+    match op {
+        0=>1, 1=>20, 2=>i64::from(a==200),
+        3=>i64::from(a!=0 && b!=0),
+        4=>i64::from(a>b), 5=>i64::from(a!=0 || b!=0),
+        _=>-1
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn rq_nsmc_live_api_v1(op:u8,p:*const u8,n:usize,out:*mut u8,cap:usize)->isize{
+    if p.is_null(){return -1}
+    let input=unsafe{std::slice::from_raw_parts(p,n)};
+    let val:Value=match op{
+        0=>json!("https://data.nsmc.org.cn/nsmcapi/v1/nsmc/image/animation/datatime/mongodb?dataCode=GEO_MULT_GBAL_L2_GGM_IRX_GLL_YYYYMMDD_HHmm_4000M.PNG&hourRange=24"),
+        1=>{
+            let Ok(stamp)=std::str::from_utf8(input)else{return -1};
+            json!(["data.nsmc.org.cn","/NSMCAPI/v1/nsmc/image/wms/compose",[
+                ["layers","GEOS_IRX"],["datetime",stamp],["request","GetMap"],
+                ["bbox","-180,-85.0511287798066,180,85.0511287798066"],["width","2048"],["height","1024"],["version","1.1.0"],["format","png"]
+            ]])
+        },
+        2=>match crate::weather_playback::catalog(4,input){Ok(value)=>value,Err(_)=>return -1},
+        _=>return -1
+    };
+    let Ok(b)=serde_json::to_vec(&val)else{return -1};
+    if !out.is_null()&&cap>=b.len(){unsafe{std::ptr::copy_nonoverlapping(b.as_ptr(),out,b.len())}}
+    b.len() as isize
+}
+
+#[cfg(target_arch="wasm32")]
+mod live_web {
+    use super::rq_nsmc_live_api_v1;
+    use std::cell::RefCell;
+    thread_local! {
+        static INPUT:RefCell<Vec<u8>>=const{RefCell::new(Vec::new())};
+        static OUTPUT:RefCell<Vec<u8>>=const{RefCell::new(Vec::new())};
+    }
+    #[no_mangle]
+    pub extern "C" fn rq_nsmc_live_wasm_reserve(len:usize)->*mut u8 {
+        // Bounds mirror the existing station ABI's large-input ceiling;
+        // the shipped directory is much smaller.
+        if len>16*1024*1024{return std::ptr::null_mut();}
+        INPUT.with(|slot|{
+            let mut buf=slot.borrow_mut();
+            buf.resize(len.max(1),0);
+            buf.as_mut_ptr()
+        })
+    }
+    #[no_mangle]
+    pub extern "C" fn rq_nsmc_live_wasm_dispatch(op:u8,len:usize)->*const u8 {
+        INPUT.with(|i| OUTPUT.with(|o|{
+            let input=i.borrow();let mut out=o.borrow_mut();
+            out.clear();
+            if input.is_empty()||len>input.len(){return std::ptr::null();}
+            let n=unsafe{rq_nsmc_live_api_v1(op,input.as_ptr(),len,std::ptr::null_mut(),0)};
+            if n<=0||n>16*1024*1024{return std::ptr::null();}
+            out.resize(n as usize,0);
+            if unsafe{rq_nsmc_live_api_v1(op,input.as_ptr(),len,out.as_mut_ptr(),out.len())}!=n{
+                out.clear();return std::ptr::null();
+            }
+            out.as_ptr()
+        }))
+    }
+    #[no_mangle]
+    pub extern "C" fn rq_nsmc_live_wasm_output_len()->usize { OUTPUT.with(|o|o.borrow().len()) }
+}

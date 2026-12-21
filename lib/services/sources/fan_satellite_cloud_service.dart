@@ -1,14 +1,25 @@
+import 'weather_native_abi_guard.dart';
+import '../web_rust_weather_gate_stub.dart'
+    if (dart.library.js_interop) '../web_rust_weather_gate_web.dart';
+import 'native_fan_cloud_stub.dart'
+    if (dart.library.io) 'native_fan_cloud_io.dart'
+    as native;
 import 'hosted_aux_parse.dart';
+
 import 'dart:async';
+
 import 'api_json_decoder.dart';
+
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show debugPrint;
+import 'package:flutter/foundation.dart' show debugPrint, kIsWeb;
 import 'package:http/http.dart' as http;
 import 'package:latlong2/latlong.dart';
 
 import 'web_source_proxy.dart';
+import 'web_zhejiang_cloud_owner_stub.dart'
+    if (dart.library.js_interop) 'web_zhejiang_cloud_owner_web.dart';
 
 class FanSatelliteCloudFrame {
   const FanSatelliteCloudFrame({
@@ -44,6 +55,23 @@ class FanSatelliteCloudService {
       StreamController<FanSatelliteCloudFrame?>.broadcast();
 
   Timer? _timer;
+  WebZhejiangCloudOwner<FanSatelliteCloudFrame>? _web;
+  bool get _useWeb =>
+      kIsWeb &&
+      const bool.fromEnvironment(
+        'RQ_WEB_ZHEJIANG_CLOUD_CANDIDATE',
+        defaultValue: true,
+      );
+  WebZhejiangCloudOwner<FanSatelliteCloudFrame> _webOwner() =>
+      _web ??= WebZhejiangCloudOwner(
+        get: (uri) =>
+            http.get(sourceUri(uri), headers: sourceHeaders(_headers)),
+        project: _projectNativeRow,
+        publish: (frame) {
+          _latestFrame = frame;
+          _frameController.add(frame);
+        },
+      );
   bool _started = false;
   bool _fetching = false;
   bool _fetchQueued = false;
@@ -58,6 +86,17 @@ class FanSatelliteCloudService {
     Duration interval = const Duration(minutes: 30),
     int startupAttempts = 3,
   }) {
+    if (_useWeb) {
+      if (!webRustWeatherAvailable('__rqFanWebCloudWasm')) return;
+      final owner = _webOwner();
+      _started = true;
+      owner.start(interval, startupAttempts);
+      return;
+    }
+    if (native.selected &&
+        !weatherNativeAbiReady('FAN Zhejiang satellite', native.requireAbi)) {
+      return;
+    }
     if (_started) {
       if (_latestFrame == null) {
         unawaited(fetchNow(maxAttempts: startupAttempts));
@@ -71,6 +110,11 @@ class FanSatelliteCloudService {
   }
 
   void stop({bool clear = false}) {
+    if (_useWeb) {
+      _started = false;
+      _web?.stop(clear: clear);
+      return;
+    }
     _session++;
     _timer?.cancel();
     _timer = null;
@@ -83,7 +127,13 @@ class FanSatelliteCloudService {
   }
 
   Future<void> fetchNow({int maxAttempts = 1}) async {
-    final attempts = maxAttempts < 1 ? 1 : maxAttempts;
+    if (_useWeb) {
+      if (_started) await _web?.fetch(maxAttempts);
+      return;
+    }
+    final attempts = native.selected
+        ? native.policy(1, maxAttempts)
+        : (maxAttempts < 1 ? 1 : maxAttempts);
     if (_fetching) {
       _fetchQueued = true;
       return;
@@ -94,18 +144,28 @@ class FanSatelliteCloudService {
         _fetchQueued = false;
         final session = _session;
         for (var attempt = 1; attempt <= attempts; attempt++) {
-          if (!_started || session != _session) return;
+          if (!_valid(session)) return;
           final ok = await _fetchOnce(session);
-          if (ok || !_started || session != _session) break;
+          if (ok || !_valid(session)) break;
           if (attempt < attempts) {
-            await Future<void>.delayed(Duration(seconds: attempt * 2));
+            await Future<void>.delayed(
+              Duration(
+                seconds: native.selected
+                    ? native.policy(2, attempt)
+                    : attempt * 2,
+              ),
+            );
           }
         }
-      } while (_fetchQueued && _started);
+      } while (_eligible(_fetchQueued, _started));
     } finally {
       _fetching = false;
     }
   }
+
+  bool _eligible(bool a, bool b) =>
+      native.selected ? native.policy(3, a ? 1 : 0, b ? 1 : 0) == 1 : a && b;
+  bool _valid(int session) => _eligible(_started, session == _session);
 
   Future<bool> _fetchOnce(int session) async {
     try {
@@ -114,19 +174,23 @@ class FanSatelliteCloudService {
             sourceUri(Uri.parse(_zhejiangCloudUrl)),
             headers: sourceHeaders(_headers),
           )
-          .timeout(const Duration(seconds: 20));
-      if (!_started || session != _session) return false;
-      if (response.statusCode != 200) {
+          .timeout(Duration(seconds: native.selected ? native.policy(5) : 20));
+      if (!_valid(session)) return false;
+      if ((native.selected
+          ? native.policy(4, response.statusCode) == 0
+          : response.statusCode != 200)) {
         debugPrint('[ZhejiangSatelliteCloud] HTTP ${response.statusCode}');
         return false;
       }
-      final frame = await HostedAuxParse.run(
-        'fanSatelliteDirectory',
-        response.bodyBytes,
-        _frameFromBytes,
-      );
+      final frame = native.selected
+          ? _nativeFrameFromBytes(response.bodyBytes)
+          : await HostedAuxParse.run(
+              'fanSatelliteDirectory',
+              response.bodyBytes,
+              _frameFromBytes,
+            );
       if (frame == null) return false;
-      if (!_started || session != _session) return false;
+      if (!_valid(session)) return false;
       _latestFrame = frame;
       _frameController.add(frame);
       debugPrint('[ZhejiangSatelliteCloud] updated: ${frame.time}');
@@ -135,6 +199,30 @@ class FanSatelliteCloudService {
       debugPrint('[ZhejiangSatelliteCloud] fetch error: $e');
       return false;
     }
+  }
+
+  static FanSatelliteCloudFrame? _nativeFrameFromBytes(List<int> bytes) {
+    final row = native.frame(bytes);
+    return row == null ? null : _projectNativeRow(row);
+  }
+
+  static FanSatelliteCloudFrame? _projectNativeRow(List<dynamic> row) {
+    int at(int i) => row[i] as int;
+    double coord(int i) => double.parse(row[i] as String);
+    final time = DateTime(at(0), at(1), at(2), at(3), at(4));
+    if (time.year != at(0) ||
+        time.month != at(1) ||
+        time.day != at(2) ||
+        time.hour != at(3) ||
+        time.minute != at(4)) {
+      return null; // Wall-clock normalization belongs to the host timezone.
+    }
+    return FanSatelliteCloudFrame(
+      time: time,
+      southWest: LatLng(coord(5), coord(7)),
+      northEast: LatLng(coord(6), coord(8)),
+      imageBytes: base64Decode(row[9] as String),
+    );
   }
 
   static FanSatelliteCloudFrame? _frameFromBytes(List<int> bytes) {
@@ -200,9 +288,8 @@ class FanSatelliteCloudService {
 
   static DateTime? _parseTime(Object? value) {
     final text = '${value ?? ''}'.trim();
-    final match = RegExp(
-      r'^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})\.png$',
-    ).firstMatch(text);
+    final match = RegExp(r'^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})\.png$')
+        .firstMatch(text);
     if (match == null) return null;
     final parts = [
       for (var index = 1; index <= 5; index++) int.parse(match[index]!),

@@ -76,7 +76,10 @@ impl Stream {
                 self.event.clear();
                 self.data.clear();
             } else if let Some(value) = self.line.strip_prefix(b"event:") {
-                self.event = value.strip_prefix(b" ").unwrap_or(value).to_vec();
+                self.event = match std::str::from_utf8(value) {
+                    Ok(s) => s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}').as_bytes().to_vec(),
+                    Err(_) => value.trim_ascii().to_vec(),
+                };
             } else if let Some(value) = self.line.strip_prefix(b"data:") {
                 if !self.data.is_empty() { self.data.push(b'\n'); }
                 self.data.extend_from_slice(value.strip_prefix(b" ").unwrap_or(value));
@@ -92,6 +95,34 @@ mod tests {
     use super::*;
     const CSV: &str = include_str!("../../../test/fixtures/trem_rts_v1_20261024/station.original.csv");
     const SSE: &[u8] = include_bytes!("../../../test/fixtures/trem_rts_v1_20261024/rts.original.sse");
+    // Align with Dart's line.substring(6).trim(): leading/trailing whitespace
+    // around the SSE event name must not drop the frame.
+    #[test]
+    fn trem_event_name_extra_space_preserved() {
+        let original = std::str::from_utf8(SSE).unwrap();
+        let expected = Stream::default().push(SSE).unwrap();
+        assert_eq!(expected.len(), 1);
+        for replacement in [
+            "event: trem.rts.v1 ",
+            "event:  trem.rts.v1",
+            "event:\ttrem.rts.v1\t",
+            "event: \u{feff}trem.rts.v1",
+            "event: trem.rts.v1\u{feff}",
+        ] {
+            let varied = original.replace("event: trem.rts.v1", replacement);
+            assert_ne!(varied, original, "only the SSE header should differ");
+            assert_eq!(Stream::default().push(varied.as_bytes()).unwrap(), expected);
+        }
+        for rejected in [
+            "event: trem.other.v1",
+            "event: trem. rts.v1",
+            "event: trem.\u{feff}rts.v1",
+        ] {
+            let other = original.replace("event: trem.rts.v1", rejected);
+            assert!(Stream::default().push(other.as_bytes()).unwrap().is_empty());
+        }
+    }
+
     #[test]
     fn original_capture_survives_every_chunk_boundary() {
         let stations = catalogue(CSV);

@@ -11,6 +11,7 @@ import 'source_socket.dart';
 import 'source_connection_lifecycle.dart';
 import '../jian_auth_service.dart';
 import '../jian_auth_retry_policy.dart';
+import '../epicenter_region_service.dart';
 
 import '../../models/jian_sources.dart';
 import '../../models/tsunami_message.dart';
@@ -32,11 +33,156 @@ class JianService extends BaseSourceService {
     JianCredentialStore? credentialStore,
     JianAuthService? authService,
     JianAuthRetryPolicy? retryPolicy,
+    this.legacyReportDispatchForTest = false,
+    this.legacyHistoryPlanForTest = false,
+    this.nativeTransportLifecycleForTest,
+    this.legacyJmaCatalogClockForTest = false,
+    this.legacyOrdinaryCatalogClockForTest = false,
+    this.legacyOrdinaryCatalogValuesForTest = false,
+    this.legacyOrdinaryCatalogIdentityForTest = false,
+    this.legacyOrdinaryCatalogMaxIntensityForTest = false,
+    this.legacyOrdinaryEastAsiaLocationForTest = false,
+    this.legacyOrdinaryGeographicLocationForTest = false,
+    this.legacyEewSourceFieldsForTest = false,
+    this.legacyEewIdentityForTest = false,
+    this.legacyEewMaxIntensityForTest = false,
+    this.legacyEewLocationForTest = false,
+    this.legacyKmaReportedAreasForTest = false,
   }) : _socketFactory = socketFactory ?? (kIsWeb ? _webSocket : _nativeSocket),
        _credentialStore = credentialStore ?? JianCredentialStore(),
        _authService = authService ?? JianAuthService(),
        _retryPolicy = retryPolicy ?? JianAuthRetryPolicy(),
        _now = now ?? DateTime.now;
+
+  @visibleForTesting
+  final bool legacyReportDispatchForTest;
+  @visibleForTesting
+  final bool legacyHistoryPlanForTest;
+  @visibleForTesting
+  final bool legacyJmaCatalogClockForTest;
+  @visibleForTesting
+  final bool legacyOrdinaryCatalogClockForTest;
+  @visibleForTesting
+  final bool legacyOrdinaryCatalogValuesForTest;
+  @visibleForTesting
+  final bool legacyOrdinaryCatalogIdentityForTest;
+  @visibleForTesting
+  final bool legacyOrdinaryCatalogMaxIntensityForTest;
+  @visibleForTesting
+  final bool legacyOrdinaryEastAsiaLocationForTest;
+  @visibleForTesting
+  final bool legacyOrdinaryGeographicLocationForTest;
+  @visibleForTesting
+  final bool legacyEewSourceFieldsForTest;
+  @visibleForTesting
+  final bool legacyEewIdentityForTest;
+  @visibleForTesting
+  final bool legacyEewMaxIntensityForTest;
+  @visibleForTesting
+  final bool legacyEewLocationForTest;
+  @visibleForTesting
+  final bool legacyKmaReportedAreasForTest;
+
+  bool get _nativeKmaReportedAreas =>
+      NativeJianConnection.windowsReportDispatch && !legacyKmaReportedAreasForTest;
+
+  bool get _nativeEewLocation =>
+      NativeJianConnection.windowsReportDispatch && !legacyEewLocationForTest;
+
+  bool get _nativeEewMaxIntensity =>
+      NativeJianConnection.windowsReportDispatch && !legacyEewMaxIntensityForTest;
+
+  bool get _nativeEewIdentity =>
+      NativeJianConnection.windowsReportDispatch && !legacyEewIdentityForTest;
+
+  bool get _nativeEewSourceFields =>
+      NativeJianConnection.windowsReportDispatch && !legacyEewSourceFieldsForTest;
+
+  bool get _nativeOrdinaryGeographicLocation =>
+      NativeJianConnection.windowsReportDispatch && !legacyOrdinaryGeographicLocationForTest;
+
+  bool get _nativeOrdinaryEastAsiaLocation =>
+      NativeJianConnection.windowsReportDispatch && !legacyOrdinaryEastAsiaLocationForTest;
+
+  bool get _nativeOrdinaryCatalogMaxIntensity =>
+      NativeJianConnection.windowsReportDispatch && !legacyOrdinaryCatalogMaxIntensityForTest;
+
+  bool get _nativeOrdinaryCatalogIdentity =>
+      NativeJianConnection.windowsReportDispatch && !legacyOrdinaryCatalogIdentityForTest;
+
+  bool get _nativeOrdinaryCatalogValues =>
+      NativeJianConnection.windowsReportDispatch && !legacyOrdinaryCatalogValuesForTest;
+
+  bool get _nativeOrdinaryCatalogClock =>
+      NativeJianConnection.windowsReportDispatch && !legacyOrdinaryCatalogClockForTest;
+
+  bool get _nativeJmaCatalogClock =>
+      NativeJianConnection.windowsReportDispatch && !legacyJmaCatalogClockForTest;
+
+  bool get _nativeHistoryPlan =>
+      NativeJianConnection.windowsReportDispatch && !legacyHistoryPlanForTest;
+
+  bool get _nativeReportDispatch =>
+      NativeJianConnection.windowsReportDispatch && !legacyReportDispatchForTest;
+
+  @visibleForTesting
+  final bool? nativeTransportLifecycleForTest;
+  static const _transportCandidate = bool.fromEnvironment(
+    'RQ_JIAN_TRANSPORT_LIFECYCLE_RUST_CANDIDATE',
+  );
+  bool get _nativeTransportLifecycle => NativeJianConnection.windowsReportDispatch &&
+      (nativeTransportLifecycleForTest ?? _transportCandidate);
+  int? _nativeWatchdogCheckedAtUs;
+  int? _nativeWatchdogResumeUntilUs;
+
+  Future<void> _waitForTransportReady(Future<void> ready) {
+    if (!_nativeTransportLifecycle) {
+      return sourceReady(ready, const Duration(seconds: 20));
+    }
+    final plan = NativeJianConnection.prepare({
+      'op': 'transportTiming', 'stage': 'ready',
+    }) as List;
+    final timeout = Duration(milliseconds: plan[0] as int);
+    final deadline = DateTime.now().add(timeout);
+    return ready.timeout(timeout, onTimeout: () {
+      final resume = NativeJianConnection.prepare({
+        'op': 'transportReadyResume',
+        'lateUs': DateTime.now().difference(deadline).inMicroseconds,
+      }) == true;
+      if (resume) return ready.timeout(Duration(milliseconds: plan[1] as int));
+      throw TimeoutException('Source handshake timed out', timeout);
+    });
+  }
+
+  void _resetTransportWatchdog(DateTime at) {
+    if (!_nativeTransportLifecycle) {
+      _activityWatchdog.reset(at);
+      return;
+    }
+    _nativeWatchdogCheckedAtUs = at.microsecondsSinceEpoch;
+    _nativeWatchdogResumeUntilUs = null;
+  }
+
+  bool _transportIsStale() {
+    if (!_nativeTransportLifecycle) {
+      return _activityWatchdog.mayDeclareStale(_now()) &&
+          _now().difference(_lastFrameAt!) > const Duration(seconds: 90);
+    }
+    final checkedAt = _now().microsecondsSinceEpoch;
+    final watchdog = NativeJianConnection.prepare({
+      'op': 'transportWatchdog',
+      'nowUs': checkedAt,
+      'previousUs': _nativeWatchdogCheckedAtUs,
+      'resumeUntilUs': _nativeWatchdogResumeUntilUs,
+    }) as List;
+    _nativeWatchdogCheckedAtUs = checkedAt;
+    _nativeWatchdogResumeUntilUs = watchdog[0] as int?;
+    return watchdog[1] == true &&
+        NativeJianConnection.prepare({
+          'op': 'transportStale',
+          'idleUs': _now().difference(_lastFrameAt!).inMicroseconds,
+        }) == true;
+  }
 
   static WebSocketChannel _nativeSocket(
     Uri uri, {
@@ -157,6 +303,141 @@ class JianService extends BaseSourceService {
   @override
   void connect() {
     if (_disposed || _enabled) return;
+    if (_nativeTransportLifecycle) {
+      try {
+        if (NativeJianConnection.prepare({'op': 'transportLifecycleVersion'}) != 1) {
+          throw StateError('unsupported version');
+        }
+      } catch (error) {
+        throw StateError('Required native JIAN transport lifecycle ABI unavailable: $error');
+      }
+    }
+    if (_nativeReportDispatch) {
+      try {
+        if (NativeJianConnection.prepare({'op': 'reportDispatchVersion'}) != 1) {
+          throw StateError('Unexpected dispatch version');
+        }
+      } catch (error) {
+        throw StateError('Required native JIAN report dispatch ABI unavailable: $error');
+      }
+    }
+    if (_nativeHistoryPlan) {
+      try {
+        if (NativeJianConnection.prepare({'op': 'historyPlanVersion'}) != 1) {
+          throw StateError('Unexpected history plan version');
+        }
+      } catch (error) {
+        throw StateError('Required native JIAN history plan ABI unavailable: $error');
+      }
+    }
+    if (_nativeJmaCatalogClock) {
+      try {
+        if (NativeJianConnection.prepare({'op': 'jmaCatalogClockVersion'}) != 1) {
+          throw StateError('Unexpected JMA catalog clock version');
+        }
+      } catch (error) {
+        throw StateError('Required native JIAN JMA catalog clock ABI unavailable: $error');
+      }
+    }
+    if (_nativeOrdinaryCatalogClock) {
+      try {
+        if (NativeJianConnection.prepare({'op': 'ordinaryCatalogClockVersion'}) != 1) {
+          throw StateError('Unexpected ordinary catalog clock version');
+        }
+      } catch (error) {
+        throw StateError('Required native JIAN ordinary catalog clock ABI unavailable: $error');
+      }
+    }
+    if (_nativeOrdinaryCatalogValues) {
+      try {
+        if (NativeJianConnection.prepare({'op': 'ordinaryCatalogValuesVersion'}) != 1) {
+          throw StateError('Unexpected ordinary catalog value version');
+        }
+      } catch (error) {
+        throw StateError('Required native JIAN ordinary catalog values ABI unavailable: $error');
+      }
+    }
+    if (_nativeOrdinaryCatalogIdentity) {
+      try {
+        if (NativeJianConnection.prepare({'op': 'ordinaryCatalogIdentityVersion'}) != 1) {
+          throw StateError('Unexpected ordinary catalog identity version');
+        }
+      } catch (error) {
+        throw StateError('Required native JIAN ordinary catalog identity ABI unavailable: $error');
+      }
+    }
+    if (_nativeOrdinaryCatalogMaxIntensity) {
+      try {
+        if (NativeJianConnection.prepare({'op': 'ordinaryCatalogMaxIntensityVersion'}) != 1) {
+          throw StateError('Unexpected ordinary catalog intensity version');
+        }
+      } catch (error) {
+        throw StateError('Required native JIAN ordinary catalog max intensity ABI unavailable: $error');
+      }
+    }
+    if (_nativeOrdinaryEastAsiaLocation) {
+      try {
+        if (NativeJianConnection.prepare({'op': 'ordinaryEastAsiaLocationVersion'}) != 1) {
+          throw StateError('Unexpected ordinary location version');
+        }
+      } catch (error) {
+        throw StateError('Required native JIAN ordinary East Asia location ABI unavailable: $error');
+      }
+    }
+    if (_nativeOrdinaryGeographicLocation) {
+      try {
+        if (NativeJianConnection.prepare({'op': 'ordinaryGeographicLocationVersion'}) != 1) {
+          throw StateError('Unexpected ordinary geographic location version');
+        }
+      } catch (error) {
+        throw StateError('Required native JIAN ordinary geographic location ABI unavailable: $error');
+      }
+    }
+    if (_nativeEewSourceFields) {
+      try {
+        if (NativeJianConnection.prepare({'op': 'eewSourceFieldsVersion'}) != 1) {
+          throw StateError('Unexpected EEW source fields version');
+        }
+      } catch (error) {
+        throw StateError('Required native JIAN EEW source fields ABI unavailable: $error');
+      }
+    }
+    if (_nativeEewIdentity) {
+      try {
+        if (NativeJianConnection.prepare({'op': 'eewIdentityVersion'}) != 1) {
+          throw StateError('Unexpected EEW identity version');
+        }
+      } catch (error) {
+        throw StateError('Required native JIAN EEW identity ABI unavailable: $error');
+      }
+    }
+    if (_nativeEewMaxIntensity) {
+      try {
+        if (NativeJianConnection.prepare({'op': 'eewMaxIntensityVersion'}) != 1) {
+          throw StateError('Unexpected EEW maximum intensity version');
+        }
+      } catch (error) {
+        throw StateError('Required native JIAN EEW maximum intensity ABI unavailable: $error');
+      }
+    }
+    if (_nativeEewLocation) {
+      try {
+        if (NativeJianConnection.prepare({'op': 'eewLocationVersion'}) != 1) {
+          throw StateError('Unexpected EEW location version');
+        }
+      } catch (error) {
+        throw StateError('Required native JIAN EEW location ABI unavailable: $error');
+      }
+    }
+    if (_nativeKmaReportedAreas) {
+      try {
+        if (NativeJianConnection.prepare({'op': 'kmaReportedAreasVersion'}) != 1) {
+          throw StateError('Unexpected KMA reported areas version');
+        }
+      } catch (error) {
+        throw StateError('Required native JIAN KMA reported areas ABI unavailable: $error');
+      }
+    }
     _enabled = true;
     _endpointIndex = _defaultEndpointIndex;
     unawaited(_open());
@@ -294,7 +575,7 @@ class JianService extends BaseSourceService {
         onError: (Object error) => _transportFailed(generation, error),
         onDone: () => _transportFailed(generation),
       );
-      await sourceReady(socket.ready, const Duration(seconds: 20));
+      await _waitForTransportReady(socket.ready);
       if (!_isCurrent(generation)) return;
       // Browser clients connect from their own IP and authenticate within the
       // 15-second window allowed by Jian; shared server-IP relays hit IP limits.
@@ -309,11 +590,15 @@ class JianService extends BaseSourceService {
       authStatus = JianAuthStatus.authenticated;
       lastError = null;
       updateStatus(SourceStatus.connected);
-      _activityWatchdog.reset(_now());
-      _heartbeatTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      _resetTransportWatchdog(_now());
+      final period = _nativeTransportLifecycle
+          ? Duration(milliseconds: NativeJianConnection.prepare({
+              'op': 'transportTiming', 'stage': 'heartbeat',
+            }) as int)
+          : const Duration(seconds: 30);
+      _heartbeatTimer = Timer.periodic(period, (_) {
         if (!_isCurrent(generation)) return;
-        if (_activityWatchdog.mayDeclareStale(_now()) &&
-            _now().difference(_lastFrameAt!) > const Duration(seconds: 90)) {
+        if (_transportIsStale()) {
           _failed(generation, '超过 90 秒未收到数据');
           return;
         }
@@ -330,8 +615,13 @@ class JianService extends BaseSourceService {
     }
   }
 
-  bool _isCurrent(int generation) =>
-      _enabled && !_disposed && generation == _generation;
+  bool _isCurrent(int generation) => _nativeTransportLifecycle
+      ? NativeJianConnection.prepare({
+          'op': 'transportCurrent', 'enabled': _enabled,
+          'disposed': _disposed, 'generation': generation,
+          'owner': _generation,
+        }) == true
+      : _enabled && !_disposed && generation == _generation;
 
   void _transportFailed(int generation, [Object? error]) {
     if (!_isCurrent(generation)) return;
@@ -385,6 +675,10 @@ class JianService extends BaseSourceService {
             }),
           );
       }
+      if (_nativeReportDispatch) {
+        _dispatchNativeReport(type, frame, generation);
+        return;
+      }
       if (type == 'heartbeat' || type == 'pong') return;
       if (type == 'all') {
         for (final entry in frame.entries) {
@@ -411,6 +705,47 @@ class JianService extends BaseSourceService {
     } catch (error) {
       lastError = 'Jian 报文解析失败';
       debugPrint('Jian Project: $lastError');
+    }
+  }
+
+  void _dispatchNativeReport(
+    String type,
+    Map<String, dynamic> frame,
+    int generation,
+  ) {
+    final plan = NativeJianConnection.prepare({
+      'op': 'reportDispatch',
+      'type': type,
+    }) as Map;
+    switch (plan['mode']) {
+      case 'ignore':
+        return;
+      case 'snapshot':
+        for (final entry in frame.entries) {
+          final body = entry.value;
+          if (body is! Map) continue;
+          final source = NativeJianConnection.prepare({
+            'op': 'snapshotEntry', 'key': entry.key,
+          }) as String?;
+          if (source != null) {
+            _emitPayload(source, body['Data'], snapshot: true);
+          }
+        }
+        _requestHistory(generation);
+        return;
+      case 'history':
+        final data = frame['Data'];
+        if (data is List) {
+          for (final item in data) {
+            _emitPayload(plan['source'] as String, item, history: true);
+          }
+        }
+        return;
+      case 'live':
+        _emitPayload(plan['source'] as String, frame['Data']);
+        return;
+      default:
+        throw StateError('Unknown native JIAN report dispatch mode');
     }
   }
 
@@ -445,11 +780,120 @@ class JianService extends BaseSourceService {
     }
     if (payload is! Map) return;
     try {
+      final useEewFields = _nativeEewSourceFields && jianEewTypes.contains(type);
+      Map<String, dynamic>? nativeEew;
+      Map<String, dynamic> eewFields() =>
+          nativeEew ??= _projectEewSourceFields(type, payload);
       final event = QuakeEventAdapter.convertJian(
         type,
         Map<String, dynamic>.from(payload),
         isHistory: history || (snapshot && !jianEewTypes.contains(type)),
         isSnapshot: snapshot,
+        projectCatalogClocks: useEewFields
+            ? () => eewFields()['clocks'] as Map<String, dynamic>
+            : (type == 'jma'
+            ? _nativeJmaCatalogClock
+            : _nativeOrdinaryCatalogClock && !jianEewTypes.contains(type)) ? () {
+          const fields = ['originTime', 'reportTime'];
+          return NativeJianConnection.prepare({
+            'op': type == 'jma' ? 'jmaCatalogClock' : 'ordinaryCatalogClock',
+            'source': type,
+            'clockNumbers': {
+              for (final key in fields)
+                if (payload[key] is num) key: payload[key],
+            },
+            'clockTexts': {
+              for (final key in fields)
+                if (payload[key] != null && payload[key] is! num)
+                  key: payload[key].toString().codeUnits,
+            },
+          }) as Map<String, dynamic>;
+        } : null,
+        projectCatalogValues: useEewFields
+            ? () => eewFields()['values'] as Map<String, dynamic>
+            : _nativeOrdinaryCatalogValues && !jianEewTypes.contains(type) ? () {
+          const fields = ['magnitude', 'depth', 'latitude', 'longitude'];
+          return NativeJianConnection.prepare({
+            'op': 'ordinaryCatalogValues',
+            'source': type,
+            'magnitudeUnknown': payload['magnitudeUnknown'] == true,
+            'hypocenterUnknown': payload['hypocenterUnknown'] == true,
+            'numbers': {
+              for (final key in fields)
+                if (payload[key] case final num value when value.isFinite) key: value,
+            },
+            'texts': {
+              for (final key in fields)
+                if (payload[key] case final String value) key: value.codeUnits,
+            },
+          }) as Map<String, dynamic>;
+        } : null,
+        projectCatalogIdentity: (jianEewTypes.contains(type)
+            ? _nativeEewIdentity : _nativeOrdinaryCatalogIdentity) ? () {
+          Map<String, Object?>? wireScalar(Object? value) => switch (value) {
+            null => null,
+            num v when v.isFinite => {'numeric': v},
+            num _ => {'nonfinite': true},
+            String v => {'text': v.codeUnits},
+            _ => {},
+          };
+          return NativeJianConnection.prepare({
+            'op': jianEewTypes.contains(type) ? 'eewIdentity' : 'ordinaryCatalogIdentity',
+            'source': type,
+            'id': payload['id']?.toString().codeUnits,
+            'review': payload['infoTypeName']?.toString().codeUnits,
+            'info': payload['infoType']?.toString().codeUnits,
+            'infoIsString': payload['infoType'] is String,
+            'serial': wireScalar(payload['serial']),
+            'number': wireScalar(payload['number']),
+            'training': payload['isTraining'] == true,
+            'cancel': payload['isCancel'] == true,
+            'final': payload['isFinal'] == true,
+            'warn': payload['isWarn'] == true,
+          }) as Map<String, dynamic>;
+        } : null,
+        projectCatalogMaxIntensity: (jianEewTypes.contains(type)
+            ? _nativeEewMaxIntensity : _nativeOrdinaryCatalogMaxIntensity)
+            ? (magnitude, depth, canceled) {
+          return NativeJianConnection.prepare({
+            'op': jianEewTypes.contains(type) ? 'eewMaxIntensity' : 'ordinaryCatalogMaxIntensity',
+            'source': type,
+            'canceled': canceled,
+            'magnitude': magnitude,
+            'depth': depth,
+            'intensity': payload['intensity']?.toString().codeUnits,
+            'maxMMI': payload['maxMMI']?.toString().codeUnits,
+          }) as Map<String, dynamic>;
+        } : null,
+        projectCatalogLocation: _nativeEewLocation && jianEewTypes.contains(type)
+            ? (lat, lng) => _projectGeographicLocation(type, payload, lat, lng)
+            : _nativeOrdinaryEastAsiaLocation &&
+            (type == 'cwa' || (type == 'jma' &&
+                (payload['telegram'] ?? payload['telegramType']) == 'VXSE53'))
+            ? (_, _) => String.fromCharCodes((NativeJianConnection.prepare({
+                'op': 'ordinaryEastAsiaLocation',
+                'source': type,
+                'place': payload['placeName']?.toString().codeUnits,
+                'hypocenterUnknown': payload['hypocenterUnknown'] == true,
+              }) as List).cast<int>())
+            : _nativeOrdinaryGeographicLocation &&
+                type != 'jma' && type != 'cwa' && !jianEewTypes.contains(type)
+              ? (lat, lng) => _projectGeographicLocation(type, payload, lat, lng)
+              : null,
+        projectKmaReportedAreas: _nativeKmaReportedAreas && type == 'kma-eew'
+            ? (canceled) {
+          final input = payload['maxIntensityArea'];
+          final result = NativeJianConnection.prepare({
+            'op': 'kmaReportedAreas',
+            'canceled': canceled,
+            'areas': input is List ? [
+              for (final item in input) item is String ? item.codeUnits : null,
+            ] : null,
+          }) as List;
+          return List<String>.unmodifiable(
+            result.map((units) => String.fromCharCodes((units as List).cast<int>())),
+          );
+        } : null,
       );
       if (event != null) emitUnified(event);
     } catch (error) {
@@ -458,17 +902,92 @@ class JianService extends BaseSourceService {
     }
   }
 
+  Map<String, dynamic> _projectEewSourceFields(String source, Map raw) {
+    const clocks = ['originTime', 'reportTime'];
+    const values = ['magnitude', 'depth', 'latitude', 'longitude'];
+    return NativeJianConnection.prepare({
+      'op': 'eewSourceFields',
+      'source': source,
+      'magnitudeUnknown': raw['magnitudeUnknown'] == true,
+      'hypocenterUnknown': raw['hypocenterUnknown'] == true,
+      'clockNumbers': {
+        for (final key in clocks)
+          if (raw[key] is num) key: raw[key],
+      },
+      'clockTexts': {
+        for (final key in clocks)
+          if (raw[key] != null && raw[key] is! num)
+            key: raw[key].toString().codeUnits,
+      },
+      'numbers': {
+        for (final key in values)
+          if (raw[key] case final num value when value.isFinite) key: value,
+      },
+      'texts': {
+        for (final key in values)
+          if (raw[key] case final String value) key: value.codeUnits,
+      },
+    }) as Map<String, dynamic>;
+  }
+
+  String _projectGeographicLocation(
+    String source, Map raw, double? lat, double? lng,
+  ) {
+    final request = <String, dynamic>{
+      'op': jianEewTypes.contains(source) ? 'eewLocation' : 'ordinaryGeographicLocation',
+      'source': source,
+      'place': raw['placeName']?.toString().codeUnits,
+      'translatedPlace': raw['placename_zh']?.toString().codeUnits,
+      'hypocenterUnknown': raw['hypocenterUnknown'] == true,
+      'latitude': lat,
+      'longitude': lng,
+    };
+    var result = NativeJianConnection.prepare(request) as Map;
+    if (result['needsLookup'] == true) {
+      final regions = EpicenterRegionService.instance;
+      if (!regions.isLoaded) unawaited(regions.load());
+      final ready = regions.nativeLookupReady;
+      result = NativeJianConnection.prepare({
+        ...request,
+        'nativeDetailReady': ready,
+        'customDetail': ready ? null : regions.lookup(lat!, lng!)?.codeUnits,
+      }) as Map;
+    }
+    return String.fromCharCodes((result['location'] as List).cast<int>());
+  }
+
   void _requestHistory(int generation) {
-    if (_requestedHistory) return;
+    final Duration period;
+    final List<String> commands;
+    if (_nativeHistoryPlan) {
+      final plan = NativeJianConnection.prepare({
+        'op': 'historyPlan',
+        'alreadyScheduled': _requestedHistory,
+      }) as Map?;
+      if (plan == null) return;
+      period = Duration(milliseconds: plan['periodMs'] as int);
+      commands = (plan['commands'] as List).cast<String>();
+    } else {
+      if (_requestedHistory) return;
+      period = const Duration(milliseconds: 500);
+      commands = [for (final source in historyTypes) '${source}list'];
+    }
     _requestedHistory = true;
     var index = 0;
-    _historyTimer = Timer.periodic(const Duration(milliseconds: 500), (timer) {
-      if (!_isCurrent(generation) || index >= historyTypes.length) {
+    _historyTimer = Timer.periodic(period, (timer) {
+      final current = _isCurrent(generation);
+      final shouldDispatch = _nativeTransportLifecycle
+          ? NativeJianConnection.prepare({
+              'op': 'transportHistoryTick', 'current': current,
+              'index': index, 'count': commands.length,
+            }) == true
+          : current && index < commands.length;
+      if (!shouldDispatch) {
         timer.cancel();
         return;
       }
       try {
-        _socket?.sink.add('${historyTypes[index++]}list');
+        _socket?.sink.add(commands[index++]);
       } catch (error) {
         _failed(generation, '历史请求失败');
       }

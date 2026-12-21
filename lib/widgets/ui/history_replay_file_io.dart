@@ -1,12 +1,16 @@
 import 'dart:io';
 import 'dart:typed_data';
+
 import '../../services/debug/history_replay.dart';
 import '../../services/debug/history_replay_directory_io.dart';
 
 bool get isMobile => Platform.isAndroid || Platform.isIOS;
 bool get supportsDirectoryReplay => true;
-Future<HistoryReplayPackage> importReplay(String path) =>
-    importReplayFile(path);
+Future<HistoryReplayPackage> importReplay(
+  String path, {
+  ReplayZipIndexer? indexZip,
+  ReplayLegacyIndexer? indexLegacy,
+}) => importReplayFile(path, indexZip: indexZip, indexLegacy: indexLegacy);
 Future<void> exportReplay(HistoryReplayPackage package, String path) =>
     exportReplayDirectory(package, path);
 

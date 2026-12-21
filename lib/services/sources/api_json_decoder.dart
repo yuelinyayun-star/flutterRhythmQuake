@@ -29,6 +29,81 @@ dynamic decodeApiJsonBytes(List<int> source) {
   return _decodeNative(null, source);
 }
 
+// Index matches rq_wolfx_envelope_kind. Unknown types keep their original name.
+enum WolfxRoute {
+  other,
+  heartbeat,
+  pong,
+  jmaEew('jmaEew'),
+  ceaEew('ceaEew'),
+  cwaEew('cwaEew'),
+  fjEew('fjEew'),
+  cqEew('cqEew'),
+  scEew('scEew'),
+  cencList,
+  jmaList,
+  tsunami,
+  special;
+
+  const WolfxRoute([this.source]);
+  final String? source;
+}
+
+typedef WolfxEnvelope = ({Map<String, dynamic> body, WolfxRoute route});
+
+WolfxEnvelope? decodeWolfxSocketFrame(String raw) {
+  if (!StationJsonDecoder.nativeSupported) {
+    final body = jsonDecode(raw);
+    if (body is! Map<String, dynamic>) return null;
+    final route = switch (body['type']?.toString() ?? '') {
+      'heartbeat' => WolfxRoute.heartbeat,
+      'pong' => WolfxRoute.pong,
+      'jma_eew' => WolfxRoute.jmaEew,
+      'cenc_eew' => WolfxRoute.ceaEew,
+      'cwa_eew' || '' => WolfxRoute.cwaEew,
+      'fj_eew' => WolfxRoute.fjEew,
+      'cq_eew' => WolfxRoute.cqEew,
+      'sc_eew' => WolfxRoute.scEew,
+      'cenc_eqlist' => WolfxRoute.cencList,
+      'jma_eqlist' => WolfxRoute.jmaList,
+      'jma_tsunami' => WolfxRoute.tsunami,
+      'jma_special_eq' => WolfxRoute.special,
+      _ => WolfxRoute.other,
+    };
+    return (body: body, route: route);
+  }
+  final cached = _decoder?.target;
+  final decoder = cached ?? StationJsonDecoder(prepareStationNumbers: false);
+  if (cached == null) _decoder = WeakReference(decoder);
+  try {
+    final frame = decoder.decodeWolfxEnvelope(raw);
+    final route = WolfxRoute.values[frame.kind];
+    final body = _mutable(frame.body);
+    if (body is! Map<String, dynamic>) return null;
+    return (body: body, route: route);
+  } catch (_) {
+    disposeApiJsonResources();
+    rethrow;
+  }
+}
+
+void requireWhewsEnvelopeAbi() => StationJsonDecoder.requireWhewsEnvelopeAbi();
+
+/// Preserves the existing mutable-on-write DTO and parser on the same isolate;
+/// Rust records the source envelope kind on that already decoded tree.
+({dynamic body, int kind}) decodeWhewsSocketFrame(Object input) {
+  final cached = _decoder?.target;
+  final decoder = cached ?? StationJsonDecoder(prepareStationNumbers: false);
+  if (cached == null) _decoder = WeakReference(decoder);
+  try {
+    final envelope = decoder.decodeWhewsEnvelope(input);
+    return (body: _mutable(envelope.body), kind: envelope.kind);
+  } catch (_) {
+    disposeApiJsonResources();
+    rethrow;
+  }
+}
+
 /// Read-only consumers can use the owned native document directly, avoiding
 /// mutable container wrappers for every coordinate pair. Callers never write
 /// through this view; original Dart decoding is retained on non-native builds.

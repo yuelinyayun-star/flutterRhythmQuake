@@ -1,8 +1,10 @@
 import 'dart:math' as math;
+import 'dart:convert';
 
 import '../models/obs_automation_preset.dart';
 import '../models/obs_automation_value_expression.dart';
 import '../models/quake_message.dart';
+import '../models/unified_quake_data.dart';
 import '../models/unified_event_presentation.dart';
 import '../core/utils/quake_time.dart';
 import 'obs_automation_input_service.dart';
@@ -19,9 +21,97 @@ class ObsAutomationEvaluationContext {
 }
 
 class ObsAutomationConditionEvaluator {
-  const ObsAutomationConditionEvaluator();
+  const ObsAutomationConditionEvaluator({
+    this.useRustScalarConditions = false,
+    this.useRustDynamicComparison = false,
+    this.useRustInputFields = false,
+    this.useRustTemplates = false,
+    this.useRustExpressionOps = false,
+    this.useRustExpressionTree = false,
+    this.useRustSourceSelector = false,
+    this.useRustClassification = false,
+    this.useRustSameEarthquake = false,
+    this.useRustStationConditions = false,
+    this.randomForTest,
+    this.onScalarConditionError,
+  });
+
+  final bool useRustScalarConditions;
+  final bool useRustDynamicComparison;
+  final bool useRustInputFields;
+  final bool useRustTemplates;
+  final bool useRustExpressionOps;
+  final bool useRustExpressionTree;
+  final bool useRustSourceSelector;
+  final bool useRustClassification;
+  final bool useRustSameEarthquake;
+  final bool useRustStationConditions;
+  final math.Random? randomForTest;
+  final void Function(String error)? onScalarConditionError;
+
+  bool _rustScalarCondition(
+    ObsAutomationBlockType type,
+    Object? actual,
+    String expected,
+    String operator,
+  ) {
+    try {
+      final result = NativeObsAutomationPolicy.programRequest({
+        'op': 'evaluateScalarConditionV1',
+        'kind': type.name,
+        'actual': actual is double
+            ? (actual.isFinite ? actual.toString() : null)
+            : actual,
+        'expected': expected,
+        'operator': operator,
+      });
+      if (result?['matches'] case final bool matches) return matches;
+      throw StateError('Rust OBS scalar condition capability unavailable');
+    } catch (error) {
+      onScalarConditionError?.call(error.toString());
+      return false;
+    }
+  }
 
   static final math.Random _random = math.Random();
+
+  bool runCompiledBranches(
+    List<ObsAutomationBlock> blocks,
+    List<List<int>> branches,
+    ObsAutomationInputEvent event, {
+    required bool hasInput,
+    ObsAutomationEvaluationContext context =
+        const ObsAutomationEvaluationContext(),
+  }) {
+    final answers = <bool>[];
+    while (true) {
+      Map<String, dynamic>? result;
+      try {
+        result = NativeObsAutomationPolicy.programRequest({
+          'op': 'advanceObsBranchesV1',
+          'branches': branches,
+          'answers': answers,
+          'hasInput': hasInput,
+        });
+        if (result?['matched'] case final bool value) return value;
+        if (result?['next'] is! int ||
+            result?['input'] is! bool ||
+            answers.length >= blocks.length) {
+          throw StateError('Rust OBS branch evaluation capability unavailable');
+        }
+      } catch (error) {
+        onScalarConditionError?.call(error.toString());
+        return false;
+      }
+      final block = blocks[result!['next'] as int];
+      // Preserve real predicate evaluation errors and do not evaluate skipped operands.
+      answers.add(
+        result['input'] == true
+            ? _matchesInput(block, event)
+            : _matchesCondition(block, event, context),
+      );
+    }
+  }
 
   bool matchesStack(ObsAutomationStack stack, ObsAutomationInputEvent event) {
     return matchesBlocks(stack.blocks, event);
@@ -120,7 +210,144 @@ class ObsAutomationConditionEvaluator {
     };
   }
 
+  static final _obsNativeInputFields = Expando<Map<String, Object?>>();
+
+  static const _presentationFields = {
+    'uiTitle',
+    'uiPrimaryText',
+    'uiSecondaryText',
+    'uiCompactSecondaryText',
+    'uiTimeText',
+    'uiBadgeLabel',
+    'uiBadgeValue',
+    'uiApiTypeLabel',
+    'uiNotificationBody',
+  };
+
   Object? readInputField(ObsAutomationInputEvent event, String? field) {
+    if (!useRustInputFields) return _readInputFieldDart(event, field);
+    // The former reader constructed presentation even for non-display fields.
+    // Keep its failure behavior for malformed source values without deriving
+    // any business field from that presentation object.
+    final unified = event.unifiedEvent;
+    final presentation = unified == null
+        ? null
+        : UnifiedEventPresentation.fromEvent(unified);
+    if (_presentationFields.contains(field)) {
+      return switch (field) {
+        'uiTitle' => presentation?.title,
+        'uiPrimaryText' => presentation?.primaryText,
+        'uiSecondaryText' => presentation?.secondaryText,
+        'uiCompactSecondaryText' => presentation?.compactSecondaryText,
+        'uiTimeText' => presentation?.timeText,
+        'uiBadgeLabel' => presentation?.intensityLabel,
+        'uiBadgeValue' => presentation?.intensityValue,
+        'uiApiTypeLabel' => presentation?.apiTypeLabel,
+        'uiNotificationBody' => presentation?.notificationBody,
+        _ => null,
+      };
+    }
+    return _nativeInputField(event, field);
+  }
+
+  Object? _nativeInputField(ObsAutomationInputEvent input, String? field) {
+    final cached = _obsNativeInputFields[input];
+    if (cached != null) return cached[field];
+    final event = input.unifiedEvent;
+    List<int>? text(String? value) => value?.codeUnits;
+    String? number(double? value) => value?.toString();
+    List<Object>? date(DateTime? value) => value == null
+        ? null
+        : [
+            value.year,
+            value.month,
+            value.day,
+            value.hour,
+            value.minute,
+            value.second,
+            value.millisecond,
+            value.microsecond,
+            value.isUtc,
+          ];
+    try {
+      final result = NativeObsAutomationPolicy.programRequest({
+        'op': 'projectObsInputFieldsV1',
+        'input': {
+          'kind': input.kind.name,
+          'occurredAt': date(input.occurredAt),
+          'unifiedPhase': input.unifiedPhase?.name,
+          'networkPhase': input.networkPhase?.name,
+          'stationPhase': input.stationPhase?.name,
+          'network': text(input.network),
+          'eventId': text(input.eventId),
+          'stationId': text(input.stationId),
+          'stationName': text(input.stationName),
+          'latitude': number(input.latitude),
+          'longitude': number(input.longitude),
+          'currentStationLevel': input.intensityLevel,
+          'previousStationLevel': input.previousIntensityLevel,
+          'currentStationRawIntensity': number(input.intensity),
+          'previousStationRawIntensity': number(input.previousIntensity),
+          'detectedStationCount': input.detectedStationCount,
+          'networkMaxRawIntensity': input.maxIntensity,
+          'tsunamiReceipt': input.tsunamiEvent != null,
+        },
+        'event': event == null
+            ? null
+            : {
+                'source': text(event.source),
+                'isEew': event.isEew,
+                'magnitude': number(event.magnitude),
+                'depth': number(event.depth),
+                'maxIntensity': text(event.maxIntensity),
+                'useShindo': event.useShindo,
+                'reportText': text(event.reportNumText),
+                'title': text(event.titleText),
+                'hypocenter': text(event.hypocenter),
+                'latitude': number(event.lat),
+                'longitude': number(event.lng),
+                'isFinal': event.isFinal,
+                'isCanceled': event.isCanceled,
+                'isWarn': event.isWarn,
+                'apiType': text(event.apiTypeLabel),
+                'originTime': date(event.originTime),
+                'reportTime': date(event.reportTime),
+                'ashfall': event.volcanoEvent?.hasAshfallForecast,
+                'rawSource': event.rawEvent?.source.name,
+                'rawTsunami': event.rawEvent?.isTsunamiWarning,
+                'rawReportNumber': event.rawEvent?.reportNumber,
+                'reviewType': text(event.rawEvent?.reviewType),
+                'infoTypeName': text(event.rawEvent?.infoTypeName),
+              },
+      });
+      if (result?['fields'] case final Map fields) {
+        Object? decode(Object? value) {
+          if (value case {'utf16': final List units}) {
+            return String.fromCharCodes(units.cast<int>());
+          }
+          if (value case {'double': final String number}) {
+            return double.parse(number);
+          }
+          return value;
+        }
+
+        final projection = <String, Object?>{
+          for (final row in fields.entries)
+            row.key as String: decode(row.value),
+        };
+        _obsNativeInputFields[input] = projection;
+        return projection[field];
+      }
+      throw StateError(
+        'Rust OBS input field projection capability unavailable',
+      );
+    } catch (error) {
+      onScalarConditionError?.call(error.toString());
+      return null;
+    }
+  }
+
+  Object? _readInputFieldDart(ObsAutomationInputEvent event, String? field) {
     final unified = event.unifiedEvent;
     final presentation = unified == null
         ? null
@@ -195,14 +422,111 @@ class ObsAutomationConditionEvaluator {
     return switch (kind) {
       'empty' => null,
       'inputField' => readInputField(event, value),
-      'variable' => context.valueVariables[value.trim()],
-      'expression' => _evaluateValueNode(
-        ObsAutomationValueNode.tryDecode(value),
-        event,
-        context,
-      ),
+      'variable' =>
+        useRustTemplates
+            ? _rustValueReference(value, context, mode: 'variable')
+            : context.valueVariables[value.trim()],
+      'expression' =>
+        useRustExpressionTree
+            ? _runExpressionTree(value, event, context)
+            : _evaluateValueNode(
+                ObsAutomationValueNode.tryDecode(value),
+                event,
+                context,
+              ),
       _ => _resolveVariableReferences(value, context),
     };
+  }
+
+  Object? _runExpressionTree(
+    String raw,
+    ObsAutomationInputEvent event,
+    ObsAutomationEvaluationContext context,
+  ) {
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(raw);
+    } on FormatException {
+      return null;
+    }
+    if (decoded is! Map<String, dynamic>) return null;
+    final maps = <Map<String, dynamic>>[decoded];
+    final wire = <Map<String, Object?>>[];
+    for (var i = 0; i < maps.length; i++) {
+      final row = maps[i];
+      final kind = row['kind'];
+      final args = row['arguments'];
+      final ids = <int?>[];
+      if (args is List) {
+        for (final child in args) {
+          if (child is Map<String, dynamic>) {
+            ids.add(maps.length);
+            maps.add(child);
+          } else {
+            ids.add(null);
+          }
+        }
+      }
+      wire.add({
+        'kind': kind is String ? kind.codeUnits : null,
+        'arguments': ids,
+      });
+    }
+    final List steps;
+    try {
+      final result = NativeObsAutomationPolicy.programRequest({
+        'op': 'planObsExpressionTreeV1',
+        'maps': wire,
+      });
+      steps =
+          result?['instructions'] as List? ??
+          (throw StateError('Rust OBS expression tree capability unavailable'));
+    } catch (error) {
+      onScalarConditionError?.call(error.toString());
+      return null;
+    }
+    final values = <Object?>[];
+    for (final step in steps.cast<Map>()) {
+      if (step['instruction'] == 'null') {
+        values.add(null);
+        continue;
+      }
+      final row = maps[step['node'] as int];
+      final value = row['value']?.toString() ?? '';
+      if (step['instruction'] == 'leaf') {
+        values.add(
+          resolveValueReference(
+            event,
+            kind: row['kind']?.toString() ?? 'literal',
+            value: value,
+            context: context,
+          ),
+        );
+        continue;
+      }
+      final count = step['arity'] as int;
+      final start = values.length - count;
+      final left = count > 0 ? values[start] : null;
+      final right = count > 1 ? values[start + 1] : null;
+      values.removeRange(start, values.length);
+      final options = row['options'];
+      final operator = options is Map && options.containsKey('operator')
+          ? options['operator']?.toString() ?? ''
+          : null;
+      values.add(
+        value == 'comparison'
+            ? _tryCompareDynamic(left, right, operator ?? 'equals')
+            : _rustExpressionOperation(
+                ObsAutomationValueNode.operation(
+                  value,
+                  options: {if (operator != null) 'operator': operator},
+                ),
+                left,
+                right,
+              ),
+      );
+    }
+    return values.singleOrNull;
   }
 
   Object? _evaluateValueNode(
@@ -228,6 +552,16 @@ class ObsAutomationConditionEvaluator {
         .toList(growable: false);
     Object? argument(int index) =>
         index < arguments.length ? arguments[index] : null;
+    if (node.value == 'comparison' && useRustDynamicComparison) {
+      return _tryCompareDynamic(
+        argument(0),
+        argument(1),
+        node.options['operator'] ?? 'equals',
+      );
+    }
+    if (useRustExpressionOps && node.value != 'comparison') {
+      return _rustExpressionOperation(node, argument(0), argument(1));
+    }
     final leftNumber = _dynamicNumber(argument(0));
     final rightNumber = _dynamicNumber(argument(1));
 
@@ -250,7 +584,7 @@ class ObsAutomationConditionEvaluator {
         argument(0) == null || argument(1) == null
             ? null
             : argument(0).toString().contains(argument(1).toString()),
-      'comparison' => _compareDynamic(
+      'comparison' => _tryCompareDynamic(
         argument(0),
         argument(1),
         node.options['operator'] ?? 'equals',
@@ -263,6 +597,60 @@ class ObsAutomationConditionEvaluator {
       'not' => _negate(_dynamicBool(argument(0))),
       _ => null,
     };
+  }
+
+  static Object? _operandWire(Object? value) => value == null
+      ? null
+      : {
+          'text': value.toString().codeUnits,
+          if (value is num) 'number': value.toDouble().toString(),
+          if (value is bool) 'boolean': value,
+        };
+
+  Object? _rustExpressionOperation(
+    ObsAutomationValueNode node,
+    Object? left,
+    Object? right,
+  ) {
+    final request = <String, dynamic>{
+      'op': 'evalObsExpressionOperationV1',
+      'operation': node.value.codeUnits,
+      'operator': node.options['operator']?.codeUnits,
+      'left': _operandWire(left),
+      'right': _operandWire(right),
+    };
+    Object? evaluate() {
+      try {
+        final result = NativeObsAutomationPolicy.programRequest(request);
+        if (result == null || !result.containsKey('value')) {
+          throw StateError(
+            'Rust OBS expression operation capability unavailable',
+          );
+        }
+        return result['value'];
+      } catch (error) {
+        onScalarConditionError?.call(error.toString());
+        return null;
+      }
+    }
+
+    var result = evaluate();
+    final random = randomForTest ?? _random;
+    if (result case {'drawIntBelow': final int bound}) {
+      // VM RNG only, keeping its integer limit/error unchanged.
+      request['drawInt'] = random.nextInt(bound);
+      result = evaluate();
+    } else if (result case {'drawUnit': true}) {
+      request['drawUnit'] = random.nextDouble().toString();
+      result = evaluate();
+    }
+    if (result case {'error': final String error})
+      throw UnsupportedError(error);
+    if (result case {'double': final String value}) return double.parse(value);
+    if (result case {'text': final List value}) {
+      return String.fromCharCodes(value.cast<int>());
+    }
+    return result;
   }
 
   Object? _evaluateArithmetic(String operator, double? left, double? right) {
@@ -282,9 +670,10 @@ class ObsAutomationConditionEvaluator {
     final upper = math.max(first, second);
     if (lower == upper) return lower;
     if (lower == lower.roundToDouble() && upper == upper.roundToDouble()) {
-      return lower.toInt() + _random.nextInt(upper.toInt() - lower.toInt() + 1);
+      return lower.toInt() +
+          (randomForTest ?? _random).nextInt(upper.toInt() - lower.toInt() + 1);
     }
-    return lower + _random.nextDouble() * (upper - lower);
+    return lower + (randomForTest ?? _random).nextDouble() * (upper - lower);
   }
 
   Object? _evaluateMath(String operator, double? value) {
@@ -329,6 +718,16 @@ class ObsAutomationConditionEvaluator {
   }
 
   bool _matchesInput(ObsAutomationBlock block, ObsAutomationInputEvent event) {
+    if (useRustStationConditions &&
+        (block.type == ObsAutomationBlockType.stationChange ||
+            block.type == ObsAutomationBlockType.networkDetection)) {
+      return _rustStationCondition(
+        block.type,
+        event,
+        block.parameters['network'],
+        '',
+      );
+    }
     switch (block.type) {
       case ObsAutomationBlockType.unifiedEvent:
         return event.kind == ObsAutomationInputKind.unifiedEvent;
@@ -350,6 +749,74 @@ class ObsAutomationConditionEvaluator {
   ) {
     final operator = block.parameters['operator'] ?? 'equals';
     final expected = block.parameters['value'] ?? '';
+    if (useRustStationConditions) {
+      switch (block.type) {
+        case ObsAutomationBlockType.unifiedPhase:
+        case ObsAutomationBlockType.networkPhase:
+        case ObsAutomationBlockType.stationPhase:
+        case ObsAutomationBlockType.networkMaxIntensity:
+        case ObsAutomationBlockType.stationId:
+        case ObsAutomationBlockType.stationName:
+        case ObsAutomationBlockType.currentStationIntensity:
+        case ObsAutomationBlockType.previousStationIntensity:
+        case ObsAutomationBlockType.estimatedIntensity:
+        case ObsAutomationBlockType.reportNumber:
+          return _rustStationCondition(block.type, event, expected, operator);
+        default:
+          break;
+      }
+    }
+    if (useRustClassification) {
+      switch (block.type) {
+        case ObsAutomationBlockType.eewAgency:
+        case ObsAutomationBlockType.informationAgency:
+        case ObsAutomationBlockType.informationReviewType:
+        case ObsAutomationBlockType.eventType:
+          return _rustClassificationCondition(
+            block.type,
+            event,
+            expected,
+            operator,
+          );
+        default:
+          break;
+      }
+    }
+    if (useRustScalarConditions) {
+      switch (block.type) {
+        case ObsAutomationBlockType.isEew:
+        case ObsAutomationBlockType.isInformation:
+          return _rustScalarCondition(
+            block.type,
+            event.unifiedEvent?.isEew,
+            expected,
+            operator,
+          );
+        case ObsAutomationBlockType.isFinal:
+          return _rustScalarCondition(
+            block.type,
+            event.unifiedEvent?.isFinal,
+            expected,
+            operator,
+          );
+        case ObsAutomationBlockType.magnitude:
+          return _rustScalarCondition(
+            block.type,
+            event.unifiedEvent?.magnitude,
+            expected,
+            operator,
+          );
+        case ObsAutomationBlockType.detectedStationCount:
+          return _rustScalarCondition(
+            block.type,
+            event.detectedStationCount?.toDouble(),
+            expected,
+            operator,
+          );
+        default:
+          break;
+      }
+    }
     switch (block.type) {
       case ObsAutomationBlockType.unifiedPhase:
         return _compareText(event.unifiedPhase?.name, expected, operator);
@@ -369,6 +836,9 @@ class ObsAutomationConditionEvaluator {
       case ObsAutomationBlockType.informationReviewType:
         return _compareText(_informationReviewType(event), expected, operator);
       case ObsAutomationBlockType.sameEarthquakeAsVariable:
+        if (useRustSameEarthquake) {
+          return _rustSameEarthquake(block, event, context);
+        }
         final variableName = block.parameters['variable']?.trim() ?? '触发事件';
         return _sameEarthquake(
           event,
@@ -429,6 +899,27 @@ class ObsAutomationConditionEvaluator {
       case ObsAutomationBlockType.eventType:
         return _compareText(_eventType(event), expected, operator);
       case ObsAutomationBlockType.source:
+        if (useRustSourceSelector) {
+          var malformedAlias = false;
+          try {
+            final result = NativeObsAutomationPolicy.programRequest({
+              'op': 'sourceSelectorV1',
+              'source': event.unifiedEvent?.source.codeUnits,
+              'expected': expected.codeUnits,
+              'operator': operator.codeUnits,
+              'isJmaLpgm': event.unifiedEvent?.isJmaLpgm == true,
+            });
+            if (result?['matches'] case final bool value) return value;
+            malformedAlias = result?['malformedLegacyAlias'] == true;
+            if (!malformedAlias)
+              throw StateError(
+                'Rust OBS source selector capability unavailable',
+              );
+          } catch (error) {
+            onScalarConditionError?.call(error.toString());
+            return false;
+          }
+        }
         if (expected.trim().toLowerCase() == 'jmalpgm') {
           return NativeObsAutomationPolicy.sourceMatches(
             event.unifiedEvent?.source,
@@ -483,6 +974,80 @@ class ObsAutomationConditionEvaluator {
         );
       default:
         return false;
+    }
+  }
+
+  bool _rustStationCondition(
+    ObsAutomationBlockType type,
+    ObsAutomationInputEvent input,
+    String? expected,
+    String operator,
+  ) {
+    final event = input.unifiedEvent;
+    try {
+      final result = NativeObsAutomationPolicy.programRequest({
+        'op': 'evaluateObsStationConditionV1',
+        'kind': type.name,
+        'expected': expected?.codeUnits,
+        'operator': operator.codeUnits,
+        'input': {
+          'kind': input.kind.name,
+          'network': input.network?.codeUnits,
+          'unifiedPhase': input.unifiedPhase?.name,
+          'networkPhase': input.networkPhase?.name,
+          'stationPhase': input.stationPhase?.name,
+          'stationId': input.stationId?.codeUnits,
+          'stationName': input.stationName?.codeUnits,
+          'networkMaxIntensity': input.maxIntensity,
+          'currentStationLevel': input.intensityLevel,
+          'previousStationLevel': input.previousIntensityLevel,
+          'maxIntensity': event?.maxIntensity.codeUnits,
+          'useShindo': event?.useShindo,
+          'rawReportNumber': event?.rawEvent?.reportNumber,
+          'reportText': event?.reportNumText.codeUnits,
+        },
+      });
+      if (result?['matches'] case final bool value) return value;
+      throw StateError('Rust OBS station condition capability unavailable');
+    } catch (error) {
+      onScalarConditionError?.call(error.toString());
+      return false;
+    }
+  }
+
+  bool _rustClassificationCondition(
+    ObsAutomationBlockType type,
+    ObsAutomationInputEvent input,
+    String expected,
+    String operator,
+  ) {
+    final event = input.unifiedEvent;
+    try {
+      final result = NativeObsAutomationPolicy.programRequest({
+        'op': 'evaluateObsClassificationV1',
+        'kind': type.name,
+        'expected': expected.codeUnits,
+        'operator': operator.codeUnits,
+        'tsunamiReceipt': input.tsunamiEvent != null,
+        'event': event == null
+            ? null
+            : {
+                'source': event.source.codeUnits,
+                'isEew': event.isEew,
+                'ashfall': event.volcanoEvent?.hasAshfallForecast,
+                'rawSource': event.rawEvent?.source.name,
+                'rawTsunami': event.rawEvent?.isTsunamiWarning,
+                'reviewType': event.rawEvent?.reviewType?.codeUnits,
+                'infoTypeName': event.rawEvent?.infoTypeName?.codeUnits,
+                'reportText': event.reportNumText.codeUnits,
+                'title': event.titleText.codeUnits,
+              },
+      });
+      if (result?['matches'] case final bool value) return value;
+      throw StateError('Rust OBS event classification unavailable');
+    } catch (error) {
+      onScalarConditionError?.call(error.toString());
+      return false;
     }
   }
 
@@ -593,6 +1158,72 @@ class ObsAutomationConditionEvaluator {
     if (raw.contains('reviewed') || raw.contains('正式')) return 'reviewed';
     if (raw.contains('automatic') || raw.contains('自动')) return 'automatic';
     return null;
+  }
+
+  bool _rustSameEarthquake(
+    ObsAutomationBlock block,
+    ObsAutomationInputEvent current,
+    ObsAutomationEvaluationContext context,
+  ) {
+    const op = 'evaluateObsSameEarthquakeV1';
+    Map<String, dynamic>? request(Map<String, dynamic> fields) {
+      try {
+        final response = NativeObsAutomationPolicy.programRequest({
+          'op': op,
+          ...fields,
+        });
+        if (response != null) return response;
+        throw StateError('Rust OBS same-earthquake capability unavailable');
+      } catch (error) {
+        onScalarConditionError?.call(error.toString());
+        return null;
+      }
+    }
+
+    Map<String, Object?>? wire(UnifiedQuakeData? event) {
+      final t = event?.originTime;
+      if (t == null) return null;
+      return {
+        'wall': [
+          t.year,
+          t.month,
+          t.day,
+          t.hour,
+          t.minute,
+          t.second,
+          t.millisecond,
+          t.microsecond,
+        ],
+        'zoneHours': event!.timeZone,
+        'latitude': event.lat?.toString(),
+        'longitude': event.lng?.toString(),
+      };
+    }
+
+    final variable = request({
+      'variable': block.parameters['variable']?.codeUnits,
+    });
+    if (variable?['variable'] case final List units) {
+      final saved =
+          context.eventVariables[String.fromCharCodes(units.cast<int>())];
+      if (current.unifiedEvent == null || saved?.unifiedEvent == null)
+        return false;
+      final result = request({
+        'left': wire(current.unifiedEvent),
+        'right': wire(saved?.unifiedEvent),
+        'maxSeconds': block.parameters['maxSeconds']?.codeUnits,
+        'maxDistanceKm': block.parameters['maxDistanceKm']?.codeUnits,
+      });
+      if (result?['matches'] case final bool matches) return matches;
+      if (result?['invalidUtcUs'] case final int invalid) {
+        DateTime.fromMicrosecondsSinceEpoch(invalid, isUtc: true);
+      }
+      if (result == null) return false;
+    } else if (variable == null) {
+      return false;
+    }
+    onScalarConditionError?.call('Rust OBS same-earthquake invalid response');
+    return false;
   }
 
   bool _sameEarthquake(
@@ -746,7 +1377,31 @@ class ObsAutomationConditionEvaluator {
     };
   }
 
-  bool _compareDynamic(Object? actual, Object? expected, String operator) {
+  bool _compareDynamic(Object? actual, Object? expected, String operator) =>
+      _tryCompareDynamic(actual, expected, operator) ?? false;
+
+  bool? _tryCompareDynamic(Object? actual, Object? expected, String operator) {
+    if (!useRustDynamicComparison) {
+      return _compareDynamicDart(actual, expected, operator);
+    }
+    try {
+      final result = NativeObsAutomationPolicy.programRequest({
+        'op': 'compareDynamicValuesV1',
+        'left': _operandWire(actual),
+        'right': _operandWire(expected),
+        'operator': operator.codeUnits,
+      });
+      if (result?['matches'] case final bool matches) return matches;
+      throw StateError('Rust OBS dynamic comparison capability unavailable');
+    } catch (error) {
+      onScalarConditionError?.call(error.toString());
+      // Conditions do not match. Expression comparisons have no value rather
+      // than substituting a synthetic boolean for an unavailable evaluator.
+      return null;
+    }
+  }
+
+  bool _compareDynamicDart(Object? actual, Object? expected, String operator) {
     if (actual == null || expected == null) return false;
     final leftNumber = actual is num
         ? actual.toDouble()
@@ -779,6 +1434,9 @@ class ObsAutomationConditionEvaluator {
     String raw,
     ObsAutomationEvaluationContext context,
   ) {
+    if (useRustTemplates) {
+      return _rustValueReference(raw, context, mode: 'literal');
+    }
     final exact = RegExp(r'^\{\{([^{}]+)\}\}$').firstMatch(raw.trim());
     if (exact != null) {
       return context.valueVariables[exact.group(1)?.trim() ?? ''];
@@ -787,6 +1445,77 @@ class ObsAutomationConditionEvaluator {
       final name = match.group(1)?.trim() ?? '';
       return context.valueVariables[name]?.toString() ?? match.group(0)!;
     });
+  }
+
+  String resolveActionTemplate(
+    ObsAutomationInputEvent event,
+    String raw,
+    ObsAutomationEvaluationContext context,
+  ) {
+    if (useRustTemplates) {
+      return _rustValueReference(raw, context, mode: 'action', event: event)
+          as String;
+    }
+    return raw.replaceAllMapped(RegExp(r'\{\{([^{}]+)\}\}'), (match) {
+      final name = match.group(1)?.trim() ?? '';
+      final replacement = context.valueVariables.containsKey(name)
+          ? context.valueVariables[name]
+          : readInputField(event, name);
+      return replacement?.toString() ?? match.group(0)!;
+    });
+  }
+
+  Object? _rustValueReference(
+    String raw,
+    ObsAutomationEvaluationContext context, {
+    required String mode,
+    ObsAutomationInputEvent? event,
+  }) {
+    // An ordinary string with no opening token has no reference semantics.
+    if (mode != 'variable' && !raw.contains('{{')) return raw;
+    final entries = context.valueVariables.entries.toList(growable: false);
+    try {
+      final source = raw.codeUnits;
+      final plan = NativeObsAutomationPolicy.programRequest({
+        'op': 'planObsReferencesV1',
+        'source': source,
+        'mode': mode,
+        'names': [for (final entry in entries) entry.key.codeUnits],
+      });
+      if (plan?['kind'] == 'value') {
+        return switch (plan!['index']) {
+          final int index => entries[index].value,
+          _ => null,
+        };
+      }
+      if (plan?['slots'] case final List slots) {
+        final values = <List<int>?>[
+          for (final slot in slots)
+            switch (slot) {
+              {'index': final int index} =>
+                entries[index].value?.toString().codeUnits,
+              {'field': final List units} => readInputField(
+                event!,
+                String.fromCharCodes(units.cast<int>()),
+              )?.toString().codeUnits,
+              _ => null,
+            },
+        ];
+        final rendered = NativeObsAutomationPolicy.programRequest({
+          'op': 'renderObsReferencesV1',
+          'source': source,
+          'values': values,
+        });
+        if (rendered?['text'] case final List units) {
+          return String.fromCharCodes(units.cast<int>());
+        }
+      }
+      throw StateError('Rust OBS template capability unavailable');
+    } catch (error) {
+      onScalarConditionError?.call(error.toString());
+      if (mode == 'action') rethrow;
+      return null;
+    }
   }
 
   bool _isInput(ObsAutomationBlockType type) => const {

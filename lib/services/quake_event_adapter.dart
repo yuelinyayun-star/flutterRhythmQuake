@@ -5,8 +5,14 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import '../models/source_payload.dart';
 import '../models/jma_lpgm_bulletin.dart';
 import 'native_jma_eew.dart';
+import 'sources/native_icl_product_stub.dart'
+    if (dart.library.io) 'sources/native_icl_product_io.dart';
 import '../models/unified_quake_data.dart';
 import 'sources/jma_lpgm_api_adapter.dart';
+import 'sources/native_jma_cmt_list.dart'
+    if (dart.library.io) 'sources/native_jma_cmt_list_io.dart';
+import 'sources/wolfx_policy_portable.dart'
+    if (dart.library.io) 'sources/wolfx_policy_io.dart' as wolfx;
 import '../models/usgs_shakemap.dart';
 import '../models/usgs_dyfi.dart';
 import '../models/cmt_moment_tensor.dart';
@@ -141,6 +147,7 @@ class QuakeEventAdapter {
   static UnifiedQuakeData? convertChinaEewIcl(
     Map<String, dynamic> raw, {
     bool isSnapshot = false,
+    bool nativeProduct = false,
   }) {
     final id = _stringValue(raw['eventId']);
     final revision = _parseInt(raw['updates']);
@@ -148,12 +155,10 @@ class QuakeEventAdapter {
     final lng = _catalogNumber(raw['longitude']);
     final magnitude = _catalogNumber(raw['magnitude']);
     final originTime = _parseTime(raw['shockTime'] ?? raw['startAt'], 8);
-    if (id == null ||
-        revision == null ||
-        revision < 1 ||
-        !hasCatalogCoordinates(lat, lng) ||
-        magnitude == null ||
-        originTime == null) {
+    if (id == null || revision == null || magnitude == null || originTime == null ||
+        !(nativeProduct
+            ? NativeIclProduct.admit(revision, lat, lng, 7)
+            : revision >= 1 && hasCatalogCoordinates(lat, lng))) {
       return null;
     }
     final depth = _catalogNumber(raw['depth']) ?? -1.0;
@@ -162,6 +167,7 @@ class QuakeEventAdapter {
       magnitude: magnitude,
       depth: depth,
       allowEstimate: !isSnapshot,
+      nativeProduct: nativeProduct,
     );
     final intensityText = intensity.value?.toStringAsFixed(1) ?? '-';
     return UnifiedQuakeData(
@@ -186,7 +192,9 @@ class QuakeEventAdapter {
       depthText: _formatDepthText(depth, 8),
       lat: lat,
       lng: lng,
-      isWarn: intensity.value != null && intensity.value! >= 6.5,
+      isWarn: nativeProduct
+          ? NativeIclProduct.intensity(2, intensity.value, null) == 1
+          : intensity.value != null && intensity.value! >= 6.5,
       apiTypeLabel: 'China_EEW_ICL',
       isSnapshot: isSnapshot,
       useSourceTimeForExpiry: true,
@@ -197,18 +205,24 @@ class QuakeEventAdapter {
 
   /// Dedicated ICL socket. Accept only the fields used by KA's ICL EEW
   /// contract; unknown frames remain visible in DEBUG, not as alerts.
-  static UnifiedQuakeData? convertJianIcl(Map<String, dynamic> frame) {
+  static UnifiedQuakeData? convertJianIcl(
+    Map<String, dynamic> frame, {bool nativeProduct = false}
+  ) {
     final type = frame['type']?.toString();
-    final sourceFrame = type == 'all'
+    final kind = nativeProduct ? NativeIclProduct.kind(type) : 0;
+    final snapshot = nativeProduct ? kind == 2 : type == 'all';
+    final sourceFrame = snapshot
         ? frame['source：icl'] ?? frame['source:icl']
         : frame;
     if (sourceFrame is! Map) return null;
-    if (type != null &&
-        type.isNotEmpty &&
-        type != 'icl' &&
-        type != 'iclEew' &&
-        type != 'update' &&
-        type != 'all') {
+    if (nativeProduct
+        ? kind == 0
+        : type != null &&
+          type.isNotEmpty &&
+          type != 'icl' &&
+          type != 'iclEew' &&
+          type != 'update' &&
+          type != 'all') {
       return null;
     }
     final body = sourceFrame['Data'] ?? sourceFrame['data'] ?? sourceFrame;
@@ -220,13 +234,10 @@ class QuakeEventAdapter {
     final lng = _catalogNumber(raw['longitude']);
     final magnitude = _catalogNumber(raw['magnitude']);
     final originTime = _parseTime(raw['shockTime'] ?? raw['startAt'], 8);
-    if (id == null ||
-        id.isEmpty ||
-        revision == null ||
-        revision < 1 ||
-        !hasCatalogCoordinates(lat, lng) ||
-        magnitude == null ||
-        originTime == null) {
+    if (id == null || id.isEmpty || revision == null || magnitude == null || originTime == null ||
+        !(nativeProduct
+            ? NativeIclProduct.admit(revision, lat, lng, 7)
+            : revision >= 1 && hasCatalogCoordinates(lat, lng))) {
       return null;
     }
     final depth = _catalogNumber(raw['depth']) ?? -1.0;
@@ -234,7 +245,8 @@ class QuakeEventAdapter {
       raw,
       magnitude: magnitude,
       depth: depth,
-      allowEstimate: type != 'all',
+      allowEstimate: !snapshot,
+      nativeProduct: nativeProduct,
     );
     final intensityText = intensity.value?.toStringAsFixed(1) ?? '-';
     final location =
@@ -259,9 +271,11 @@ class QuakeEventAdapter {
       depthText: _formatDepthText(depth, 8),
       lat: lat,
       lng: lng,
-      isWarn: intensity.value != null && intensity.value! >= 6.5,
+      isWarn: nativeProduct
+          ? NativeIclProduct.intensity(2, intensity.value, null) == 1
+          : intensity.value != null && intensity.value! >= 6.5,
       apiTypeLabel: 'Jian_ICL',
-      isSnapshot: type == 'all',
+      isSnapshot: snapshot,
       useSourceTimeForExpiry: true,
       arrivedAt: DateTime.now(),
       sourcePayload: snapshotSourcePayload(raw),
@@ -273,17 +287,27 @@ class QuakeEventAdapter {
     required double magnitude,
     required double depth,
     required bool allowEstimate,
+    bool nativeProduct = false,
   }) {
     var value = parseReportedIntensity(raw['epiIntensity']);
     if (value == null && raw['counties'] is List) {
       for (final county in (raw['counties'] as List).whereType<Map>()) {
         final candidate = parseReportedIntensity(county['intensity']);
-        if (candidate != null && (value == null || candidate > value)) {
+        if (candidate == null) continue;
+        if (nativeProduct) {
+          value = NativeIclProduct.intensity(0, value, candidate);
+        } else if (value == null || candidate > value) {
           value = candidate;
         }
       }
     }
     if (value != null) return (value: value, estimated: false);
+    if (nativeProduct) {
+      final estimate = allowEstimate
+          ? NativeIclProduct.intensity(1, magnitude, depth)
+          : null;
+      return (value: estimate, estimated: estimate != null);
+    }
     if (!allowEstimate ||
         !magnitude.isFinite ||
         magnitude <= 0 ||
@@ -304,30 +328,74 @@ class QuakeEventAdapter {
     Map<String, dynamic> raw, {
     bool isHistory = false,
     bool isSnapshot = false,
+    Map<String, dynamic> Function()? projectCatalogClocks,
+    Map<String, dynamic> Function()? projectCatalogValues,
+    Map<String, dynamic> Function()? projectCatalogIdentity,
+    Map<String, dynamic> Function(double, double, bool)? projectCatalogMaxIntensity,
+    String Function(double?, double?)? projectCatalogLocation,
+    List<String> Function(bool)? projectKmaReportedAreas,
   }) {
     final source = jianEarthquakeSources[type];
-    if (source == null || raw['isTraining'] == true) return null;
-    final id = _stringValue(raw['id']);
+    if (source == null) return null;
+    final identity = projectCatalogIdentity?.call();
+    if (identity != null && !identity.containsKey('accepted')) {
+      throw StateError('Native JIAN catalog identity DTO incomplete');
+    }
+    if (identity == null ? raw['isTraining'] == true : identity['accepted'] != true) return null;
+    final id = identity == null
+        ? _stringValue(raw['id'])
+        : String.fromCharCodes((identity['id'] as List).cast<int>());
     if (id == null || id.isEmpty) return null;
     final eew = jianEewTypes.contains(type);
     final japanese = type == 'jma' || type == 'jma-eew';
     final korean = type == 'kma' || type == 'kma-eew';
-    final useShindo = japanese || type == 'cwa' || type == 'cwa-eew';
+    final legacyUseShindo = japanese || type == 'cwa' || type == 'cwa-eew';
     final zone = japanese || korean ? 9 : 8;
-    final originTime = _parseTime(raw['originTime'], zone);
-    final reportTime = _parseTime(raw['reportTime'], zone);
-    final canceled = raw['isCancel'] == true || raw['infoType'] == '取消';
-    final magnitude = raw['magnitudeUnknown'] == true
-        ? -1.0
-        : (_catalogNumber(raw['magnitude']) ?? -1.0);
-    var depth = _catalogNumber(raw['depth']) ?? -1.0;
-    if (type == 'kma' && depth == 0) depth = -1;
-    final lat = _catalogNumber(raw['latitude']);
-    final lng = _catalogNumber(raw['longitude']);
-    final hasLocation =
-        raw['hypocenterUnknown'] != true && hasCatalogCoordinates(lat, lng);
-    final originalLocation = _stringValue(raw['placeName']) ?? '';
-    final location = korean
+    final clocks = projectCatalogClocks?.call();
+    if (clocks != null &&
+        (!clocks.containsKey('originTime') || !clocks.containsKey('reportTime'))) {
+      throw StateError('Native JIAN catalog time DTO incomplete');
+    }
+    final originTime = clocks == null
+        ? _parseTime(raw['originTime'], zone)
+        : _materializeWhewsClock(clocks['originTime']);
+    final reportTime = clocks == null
+        ? _parseTime(raw['reportTime'], zone)
+        : _materializeWhewsClock(clocks['reportTime']);
+    final canceled = identity == null
+        ? raw['isCancel'] == true || raw['infoType'] == '取消'
+        : identity['canceled'] as bool;
+    final double magnitude, depth;
+    final double? lat, lng;
+    final bool hasLocation;
+    final values = projectCatalogValues?.call();
+    if (values == null) {
+      magnitude = raw['magnitudeUnknown'] == true
+          ? -1.0
+          : (_catalogNumber(raw['magnitude']) ?? -1.0);
+      final legacyDepth = _catalogNumber(raw['depth']) ?? -1.0;
+      depth = type == 'kma' && legacyDepth == 0 ? -1.0 : legacyDepth;
+      lat = _catalogNumber(raw['latitude']);
+      lng = _catalogNumber(raw['longitude']);
+      hasLocation =
+          raw['hypocenterUnknown'] != true && hasCatalogCoordinates(lat, lng);
+    } else {
+      if (!const ['magnitude', 'depth', 'latitude', 'longitude', 'hasLocation']
+          .every(values.containsKey)) {
+        throw StateError('Native JIAN catalog value DTO incomplete');
+      }
+      magnitude = (values['magnitude'] as num).toDouble();
+      depth = (values['depth'] as num).toDouble();
+      lat = (values['latitude'] as num?)?.toDouble();
+      lng = (values['longitude'] as num?)?.toDouble();
+      hasLocation = values['hasLocation'] as bool;
+    }
+    final String location;
+    if (projectCatalogLocation != null) {
+      location = projectCatalogLocation(lat, lng);
+    } else {
+      final originalLocation = _stringValue(raw['placeName']) ?? '';
+      location = korean
         ? (_stringValue(raw['placename_zh']) ??
               kmaDisplayLocation(originalLocation, lat, lng))
         : type == 'cwa'
@@ -335,21 +403,34 @@ class QuakeEventAdapter {
         : japanese
         ? originalLocation
         : catalogDisplayLocation(originalLocation, lat, lng);
-    final intensityValue = raw['intensity'] ?? raw['maxMMI'];
-    final reportedIntensity =
-        parseReportedIntensity(intensityValue) ??
-        (eew && !useShindo ? parseReportedIntensity(raw['maxMMI']) : null);
-    final intensity = useShindo
-        ? _normalizeJmaShindo(_stringValue(intensityValue))
-        : reportedIntensity?.toString() ??
-              (eew ? '-' : _whewsFallbackIntensity(magnitude, depth));
-    final serial = type == 'kma-eew'
+    }
+    final intensityProjection = projectCatalogMaxIntensity?.call(magnitude, depth, canceled);
+    final bool useShindo;
+    final String intensity, intensityClass;
+    if (intensityProjection == null) {
+      useShindo = legacyUseShindo;
+      final intensityValue = raw['intensity'] ?? raw['maxMMI'];
+      final reportedIntensity =
+          parseReportedIntensity(intensityValue) ??
+          (eew && !useShindo ? parseReportedIntensity(raw['maxMMI']) : null);
+      final legacyIntensity = useShindo
+          ? _normalizeJmaShindo(_stringValue(intensityValue))
+          : reportedIntensity?.toString() ??
+                (eew ? '-' : _whewsFallbackIntensity(magnitude, depth));
+      intensity = canceled ? '-' : legacyIntensity;
+      intensityClass = _setClassName(legacyIntensity, useShindo, canceled);
+    } else {
+      useShindo = intensityProjection['useShindo'] as bool;
+      intensity = String.fromCharCodes((intensityProjection['label'] as List).cast<int>());
+      intensityClass = intensityProjection['class'] as String;
+    }
+    final serial = identity != null ? null : type == 'kma-eew'
         ? _positiveReportNumber(raw['number']) ??
               _positiveReportNumber(raw['serial'])
         : _parseInt(raw['serial'] ?? raw['number']);
-    final review = _stringValue(raw['infoTypeName']) ?? '';
+    final review = identity == null ? (_stringValue(raw['infoTypeName']) ?? '') : '';
     final sourceType = jianSourceType(source)!;
-    final title = switch (type) {
+    final title = (identity?['title'] as String?) ?? switch (type) {
       'jma-eew' =>
         '緊急地震速報（${canceled
             ? 'キャンセル'
@@ -392,7 +473,9 @@ class QuakeEventAdapter {
       isEew: eew,
       timeZone: zone,
       titleText: title,
-      reportNumText: type == 'cenc'
+      reportNumText: identity != null
+          ? String.fromCharCodes((identity['badge'] as List).cast<int>())
+          : type == 'cenc'
           ? review
           : type == 'jma'
           ? _whewsJmaReportText(
@@ -403,11 +486,10 @@ class QuakeEventAdapter {
           ? (eew ? '' : whewsCatalogReportText(raw))
           : '第$serial報${raw['isFinal'] == true ? '（最終）' : ''}',
       useShindo: useShindo,
-      maxIntensity: canceled ? '-' : intensity,
-      className: canceled
-          ? 'dark-gray'
-          : _setClassName(intensity, useShindo, false),
-      hypocenter: raw['hypocenterUnknown'] == true ? '' : location,
+      maxIntensity: intensity,
+      className: intensityClass,
+      hypocenter: projectCatalogLocation == null && raw['hypocenterUnknown'] == true
+          ? '' : location,
       originTime: originTime,
       reportTime: reportTime,
       magnitude: magnitude,
@@ -415,8 +497,8 @@ class QuakeEventAdapter {
       depthText: _formatDepthText(depth, zone, japanese: japanese),
       lat: hasLocation ? lat : null,
       lng: hasLocation ? lng : null,
-      isWarn: raw['isWarn'] == true,
-      isFinal: raw['isFinal'] == true,
+      isWarn: (identity?['warn'] as bool?) ?? (raw['isWarn'] == true),
+      isFinal: (identity?['final'] as bool?) ?? (raw['isFinal'] == true),
       isCanceled: canceled,
       isAssumption: type == 'jma-eew'
           ? NativeJmaEew.isPlum(
@@ -433,11 +515,11 @@ class QuakeEventAdapter {
           : areas.isEmpty
           ? ''
           : jsonEncode(areas),
-      reportedMaxIntensityAreas: type == 'kma-eew' && !canceled
-          ? UnifiedQuakeData.parseReportedMaxIntensityAreas(
-              raw['maxIntensityArea'],
-            )
-          : const [],
+      reportedMaxIntensityAreas: projectKmaReportedAreas != null
+          ? projectKmaReportedAreas(canceled)
+          : type == 'kma-eew' && !canceled
+            ? UnifiedQuakeData.parseReportedMaxIntensityAreas(raw['maxIntensityArea'])
+            : const [],
       apiTypeLabel: 'Jian Project',
       isJmaLpgm: observedLpgm != null,
       jmaLpgmBulletin: observedLpgm,
@@ -445,7 +527,9 @@ class QuakeEventAdapter {
       isSnapshot: isSnapshot,
       // Jian SA exposes number=1 for every revision, not an increasing sequence.
       // Preserve that display number while accepting ordered live body changes.
-      hasReportSequence: serial != null && type != 'sa',
+      hasReportSequence: identity == null
+          ? serial != null && type != 'sa'
+          : identity['hasSequence'] as bool,
       useSourceTimeForExpiry: true,
       sourcePayload: snapshotSourcePayload(raw),
     );
@@ -526,8 +610,14 @@ class QuakeEventAdapter {
   static UnifiedQuakeData? convert(
     String source,
     Map<String, dynamic> data,
-    int origin,
-  ) {
+    int origin, {
+    String? p2pWarnArea,
+    (String, String)? p2pMaximum,
+    (String, double, double, double?, double?)? p2pQuakeFields,
+    (String, DateTime?, DateTime?)? p2pClock,
+    String? p2pTitle,
+    bool? jmaCmtCandidateForTest,
+  }) {
     final payload = snapshotSourcePayload(data);
     final UnifiedQuakeData? result;
     switch (source) {
@@ -556,7 +646,17 @@ class QuakeEventAdapter {
         result = _sa(source, data, origin);
         break;
       case 'jmaEqlist':
-        result = _jmaEqlist(source, data, origin);
+        result = origin == _originP2p &&
+                (p2pWarnArea != null || p2pMaximum != null || p2pQuakeFields != null || p2pClock != null || p2pTitle != null)
+            ? _p2pJmaEqlist(
+                source, data,
+                p2pWarnArea: p2pWarnArea,
+                p2pMaximum: p2pMaximum,
+                p2pQuakeFields: p2pQuakeFields,
+                p2pClock: p2pClock,
+                p2pTitle: p2pTitle,
+              )
+            : _jmaEqlist(source, data, origin);
         break;
       case 'cwaEqlist':
         result = _cwaEqlist(source, data, origin);
@@ -616,7 +716,10 @@ class QuakeEventAdapter {
         result = _usgsCmt(source, data, origin);
         break;
       case 'jmaCmt':
-        result = _jmaCmt(source, data, origin);
+        final selected = jmaCmtCandidateForTest ?? NativeJmaCmtList.selectedByBuild;
+        result = selected && NativeJmaCmtList.supported
+            ? _nativeJmaCmt(source, data, origin)
+            : _jmaCmt(source, data, origin);
         break;
       case 'fnetCmt':
         result = _fnetCmt(source, data, origin);
@@ -652,6 +755,776 @@ class QuakeEventAdapter {
     return _convertWhews(source, raw)?.copyWith(sourcePayload: payload);
   }
 
+  /// Materialize the Rust WHEWS JMA DTO without reinterpreting the wire.
+  /// Local DateTime construction stays here for the original OS wall clock.
+  static UnifiedQuakeData materializeWhewsJmaReport(
+    Map<String, dynamic> projection,
+    Map<String, dynamic> original,
+  ) {
+    final kind = projection['kind'];
+    if (kind == 'invalidString') {
+      // Preserve the old runtime cast and exception type for a malformed DTO.
+      final old = original[projection['field']] as String?;
+      throw StateError('Native WHEWS JMA string validation disagreed: $old');
+    }
+    final zone = projection['timeZone'] as int;
+    _requireWhewsCatalogClock(projection);
+
+    String text(String key) =>
+        String.fromCharCodes((projection[key] as List).cast<int>());
+    double number(String key) {
+      final value = projection[key];
+      return value is num ? value.toDouble() : double.parse(value as String);
+    }
+
+    final originTime = _materializeWhewsClock(projection['originTime']);
+    final reportTime = _materializeWhewsClock(projection['reportTime']);
+    if (kind == 'invalidDepth') {
+      // The old depth label attempted the conversion after both timestamps.
+      final old = number('depth').toInt();
+      throw StateError('Native WHEWS JMA depth validation disagreed: $old');
+    }
+    return UnifiedQuakeData(
+      source: projection['source'] as String,
+      origin: projection['origin'] as int,
+      eventId: text('eventId'),
+      isEew: projection['isEew'] as bool,
+      timeZone: zone,
+      titleText: text('titleText'),
+      reportNumText: text('reportNumText'),
+      useShindo: projection['useShindo'] as bool,
+      maxIntensity: text('maxIntensity'),
+      className: projection['className'] as String,
+      hypocenter: text('hypocenter'),
+      originTime: originTime,
+      reportTime: reportTime,
+      magnitude: number('magnitude'),
+      depth: number('depth'),
+      depthText: projection['depthText'] as String,
+      lat: projection['lat'] == null ? null : number('lat'),
+      lng: projection['lng'] == null ? null : number('lng'),
+      isWarn: projection['isWarn'] as bool,
+      isFinal: projection['isFinal'] as bool,
+      isCanceled: projection['isCanceled'] as bool,
+      isAssumption: projection['isAssumption'] as bool,
+      apiTypeLabel: projection['apiTypeLabel'] as String,
+      sourcePayload: snapshotSourcePayload(original),
+    );
+  }
+
+  /// System calendar and lexical float formatting remain the old host
+  /// presentation operations. The place callback executes the Rust FE lookup.
+  static UnifiedQuakeData materializeWhewsKmaReport(
+    Map<String, dynamic> projection,
+    Map<String, dynamic> original, {
+    required String Function(double, double, String) lookupPlace,
+  }) {
+    final zone = projection['timeZone'] as int;
+    _requireWhewsCatalogClock(projection);
+
+    String units(Object? value) => String.fromCharCodes((value as List).cast<int>());
+    double number(String key) {
+      final value = projection[key];
+      return value is num ? value.toDouble() : double.parse(value as String);
+    }
+
+    final originTime = _materializeWhewsClock(projection['originTime']);
+    final reportTime = _materializeWhewsClock(projection['reportTime']);
+    final latitude = number('lat');
+    final longitude = number('lng');
+    final fallback = units(projection['hypocenter']);
+    final place = projection['mapLocation'] == true
+        ? lookupPlace(latitude, longitude, fallback)
+        : fallback;
+    if (projection['kind'] == 'invalidDepth') {
+      // The old place lookup starts before formatting depth.
+      final old = number('depth').toInt();
+      throw StateError('Native WHEWS KMA depth validation disagreed: $old');
+    }
+    final rawLabel = projection['reportedLabel'];
+    final intensity = (projection['intensity'] as num?)?.toDouble();
+    return UnifiedQuakeData(
+      source: projection['source'] as String,
+      origin: projection['origin'] as int,
+      eventId: units(projection['eventId']),
+      isEew: projection['isEew'] as bool,
+      timeZone: zone,
+      titleText: projection['titleText'] as String,
+      reportNumText: projection['reportNumText'] as String,
+      useShindo: projection['useShindo'] as bool,
+      maxIntensity: rawLabel == null ? intensity?.toString() ?? '-' : units(rawLabel),
+      className: projection['className'] as String,
+      hypocenter: place,
+      originTime: originTime,
+      reportTime: reportTime,
+      magnitude: number('magnitude'),
+      depth: number('depth'),
+      depthText: projection['depthText'] as String,
+      lat: latitude,
+      lng: longitude,
+      isWarn: projection['isWarn'] as bool,
+      isFinal: projection['isFinal'] as bool,
+      isCanceled: projection['isCanceled'] as bool,
+      isAssumption: projection['isAssumption'] as bool,
+      reportedMaxIntensityAreas: List.unmodifiable(
+        (projection['areas'] as List).map(units),
+      ),
+      apiTypeLabel: projection['apiTypeLabel'] as String,
+      sourcePayload: snapshotSourcePayload(original),
+    );
+  }
+
+  /// WHEWS-only projection. Preserve OS-local date construction and the
+  /// lexical warning-area JSON (including source map order) from the old DTO.
+  static UnifiedQuakeData materializeWhewsCwaReport(
+    Map<String, dynamic> projection,
+    Map<String, dynamic> original,
+  ) {
+    final kind = projection['kind'];
+    if (kind == 'invalidString') {
+      final old = original[projection['field']] as String?;
+      throw StateError('Native WHEWS CWA string validation disagreed: $old');
+    }
+    final zone = projection['timeZone'] as int;
+    _requireWhewsCatalogClock(projection);
+
+    String units(String key) =>
+        String.fromCharCodes((projection[key] as List).cast<int>());
+    double? number(String key) {
+      final value = projection[key];
+      if (value == null) return null;
+      return value is num ? value.toDouble() : double.parse(value as String);
+    }
+
+    final originTime = _materializeWhewsClock(projection['originTime']);
+    final reportTime = _materializeWhewsClock(projection['reportTime']);
+    if (kind == 'invalidDepth') {
+      final old = number('depth')!.toInt();
+      throw StateError('Native WHEWS CWA depth validation disagreed: $old');
+    }
+
+    final area = switch (projection['warnAreaType']) {
+      'text' => original['warnArea'] as String,
+      'list' => jsonEncode(original['warnArea'] as List),
+      _ => '',
+    };
+    return UnifiedQuakeData(
+      source: projection['source'] as String,
+      origin: projection['origin'] as int,
+      isEew: projection['isEew'] as bool,
+      eventId: units('eventId'),
+      timeZone: zone,
+      apiTypeLabel: projection['apiTypeLabel'] as String,
+      titleText: projection['titleText'] as String,
+      reportNumText: units('reportNumText'),
+      useShindo: projection['useShindo'] as bool,
+      maxIntensity: units('maxIntensity'),
+      className: projection['className'] as String,
+      hypocenter: units('hypocenter'),
+      originTime: originTime,
+      reportTime: reportTime,
+      magnitude: number('magnitude')!,
+      depth: number('depth')!,
+      depthText: projection['depthText'] as String,
+      lat: number('lat'),
+      lng: number('lng'),
+      warnArea: area,
+      isWarn: projection['isWarn'] as bool,
+      isFinal: projection['isFinal'] as bool,
+      isCanceled: projection['isCanceled'] as bool,
+      isAssumption: projection['isAssumption'] as bool,
+      sourcePayload: snapshotSourcePayload(original),
+    );
+  }
+
+  static UnifiedQuakeData materializeWhewsCeaReport(
+    Map<String, dynamic> projection,
+    Map<String, dynamic> original,
+  ) => _materializeWhewsMmiReport(projection, original, 'CEA');
+
+  static UnifiedQuakeData materializeWhewsSaReport(
+    Map<String, dynamic> projection,
+    Map<String, dynamic> original,
+  ) => _materializeWhewsMmiReport(projection, original, 'ShakeAlert');
+
+  /// Retain the legacy local clock constructor and lexical intensity format.
+  static UnifiedQuakeData _materializeWhewsMmiReport(
+    Map<String, dynamic> projection,
+    Map<String, dynamic> original,
+    String feed,
+  ) {
+    final kind = projection['kind'];
+    if (kind == 'invalidUpdates') {
+      // ShakeAlert's legacy sequence attempted toInt before parsing clocks.
+      final old = (original[projection['field']] as double).toInt();
+      throw StateError('Native WHEWS $feed sequence validation disagreed: $old');
+    }
+    if (kind == 'invalidString') {
+      final old = original[projection['field']] as String?;
+      throw StateError('Native WHEWS $feed string validation disagreed: $old');
+    }
+    final zone = projection['timeZone'] as int;
+    _requireWhewsCatalogClock(projection);
+
+    final originTime = _materializeWhewsClock(projection['originTime']);
+    final reportTime = _materializeWhewsClock(projection['reportTime']);
+    String units(String key) =>
+        String.fromCharCodes((projection[key] as List).cast<int>());
+    double number(String key) {
+      final value = projection[key];
+      return value is num ? value.toDouble() : double.parse(value as String);
+    }
+
+    if (kind == 'invalidDepth') {
+      final old = number('depth').toInt();
+      throw StateError('Native WHEWS $feed depth validation disagreed: $old');
+    }
+    final intensity = (projection['intensity'] as num?)?.toDouble();
+    return UnifiedQuakeData(
+      source: projection['source'] as String,
+      origin: projection['origin'] as int,
+      eventId: units('eventId'),
+      isEew: projection['isEew'] as bool,
+      timeZone: zone,
+      titleText: projection['titleText'] as String,
+      reportNumText: units('reportNumText'),
+      useShindo: projection['useShindo'] as bool,
+      maxIntensity: intensity?.toString() ?? '-',
+      className: projection['className'] as String,
+      hypocenter: units('hypocenter'),
+      originTime: originTime,
+      reportTime: reportTime,
+      magnitude: number('magnitude'),
+      depth: number('depth'),
+      depthText: projection['depthText'] as String,
+      lat: number('lat'),
+      lng: number('lng'),
+      isWarn: projection['isWarn'] as bool,
+      isFinal: projection['isFinal'] as bool,
+      isCanceled: projection['isCanceled'] as bool,
+      isAssumption: projection['isAssumption'] as bool,
+      apiTypeLabel: projection['apiTypeLabel'] as String,
+      sourcePayload: snapshotSourcePayload(original),
+    );
+  }
+
+
+
+  static UnifiedQuakeData materializeWhewsVolcano(
+    Map<String, dynamic> dto,
+    Map<String, dynamic> original,
+  ) {
+    String text(String key) => dto[key] as String;
+    double? number(String key) => dto[key] == null
+        ? null
+        : double.parse(dto[key].toString());
+    if (dto['invalidUpdates'] != null) {
+      final value = number('invalidUpdates')!.round();
+      throw StateError('Native WHEWS volcano revision cast differed: $value');
+    }
+    _requireWhewsCatalogClock(dto, ['reportTime', 'targetTime', 'windTime']);
+    final report = _materializeWhewsClock(dto['reportTime']);
+    final target = _materializeWhewsClock(dto['targetTime']);
+    final lat = number('latitude');
+    final lng = number('longitude');
+    final volcano = VolcanoEventData(
+      updates: dto['updates'] as int,
+      kindCode: text('kindCode'), kindName: text('kindName'),
+      infoKind: text('infoKind'), infoTypeName: text('infoTypeName'),
+      title: text('title'), volcanoName: text('volcanoName'),
+      volcanoCode: text('volcanoCode'), latitude: lat, longitude: lng,
+      elevation: number('elevation'), craterName: text('craterName'),
+      headline: text('headline'), activity: text('activity'),
+      prevention: text('prevention'), nextAdvisory: text('nextAdvisory'),
+      plumeDirection: text('plumeDirection'), plumeHeight: number('plumeHeight'),
+      plumeHeightSea: number('plumeHeightSea'), observation: text('observation'),
+      reportTime: report, targetTime: target, windTime: _materializeWhewsClock(dto['windTime']),
+      winds: List.unmodifiable((dto['winds'] as List).cast<Map>().map(VolcanoWindProfile.fromMap)),
+      publishingOffice: text('publishingOffice'),
+    );
+    final located = dto['located'] as bool;
+    return UnifiedQuakeData(
+      source: 'whews_va', origin: _originWhews, eventId: text('id'),
+      isEew: false, timeZone: 9, titleText: '日本气象厅火山情报',
+      reportNumText: text('reportNumText'), useShindo: false,
+      maxIntensity: '', className: text('className'),
+      hypocenter: text('displayLocation'),
+      originTime: target ?? report, reportTime: report,
+      magnitude: -1, depth: -1, lat: located ? lat : null, lng: located ? lng : null,
+      isCanceled: dto['canceled'] as bool, apiTypeLabel: 'WHEWS',
+      volcanoEvent: volcano, sourcePayload: snapshotSourcePayload(original),
+    );
+  }
+
+
+
+  static void _requireWhewsCatalogClock(
+    Map<String, dynamic> dto, [
+    List<String> keys = const ['originTime', 'reportTime'],
+  ]) {
+    if (!keys.every(dto.containsKey)) {
+      throw StateError('Native WHEWS catalog time DTO incomplete');
+    }
+  }
+
+  static DateTime? _materializeWhewsClock(Object? value) {
+    DateTime fromClock(DateTime clock) => DateTime(
+      clock.year, clock.month, clock.day, clock.hour, clock.minute,
+      clock.second, clock.millisecond, clock.microsecond,
+    );
+
+    if (value == null) return null;
+    final clock = value as Map<String, dynamic>;
+    final epoch = clock['epochMs'] as int?;
+    if (epoch != null) {
+      return fromClock(DateTime.fromMillisecondsSinceEpoch(
+        epoch, isUtc: true,
+      ).add(Duration(minutes: clock['sourceMinutes'] as int)));
+    }
+    final parts = (clock['civil'] as List).cast<int>();
+    final make = clock['normalizeUtc'] == true ? DateTime.utc : DateTime.new;
+    final date = make(parts[0], parts[1], parts[2], parts[3], parts[4],
+        parts[5], parts[6] ~/ 1000, parts[6] % 1000);
+    return clock['normalizeUtc'] == true ? fromClock(date) : date;
+  }
+
+  static UnifiedQuakeData materializeWhewsGenericCatalog(
+    String source,
+    Map<String, dynamic> dto,
+    Map<String, dynamic> original,
+  ) {
+    if (!(dto.containsKey('originTime') && dto.containsKey('reportTime'))) {
+      throw StateError('Native WHEWS generic catalog time DTO incomplete');
+    }
+
+    final depth = (dto['depth'] as num).toDouble();
+    final lat = (dto['lat'] as num?)?.toDouble();
+    final lng = (dto['lng'] as num?)?.toDouble();
+    final located = dto['located'] as bool;
+    final rawIntensity = original['maxIntensity'] ?? original['epiIntensity'];
+    final reportedRange = parseReportedIntensity(rawIntensity) == null
+        ? parseReportedIntensityRange(rawIntensity)
+        : null;
+    final maxIntensity = reportedRange?.text ?? (dto['maxIntensity'] as String);
+    final className = reportedRange != null
+        ? _intensityToClassName(reportedRange.upper, useShindo: false)
+        : dto['className'] as String;
+    return UnifiedQuakeData(
+      source: 'whews_$source',
+      origin: _originWhews,
+      eventId: dto['eventId'] as String,
+      isEew: false,
+      timeZone: 8,
+      titleText:
+          dto['title'] as String? ??
+          '${whewsCatalogSources['whews_$source']!.displayName}地震信息',
+      reportNumText: dto['reportNumText'] as String,
+      useShindo: false,
+      maxIntensity: maxIntensity,
+      className: className,
+      hypocenter: catalogDisplayLocation(dto['location'] as String, lat, lng),
+      originTime: _materializeWhewsClock(dto['originTime']),
+      reportTime:
+          _materializeWhewsClock(dto['reportTime']) ??
+          _parseFirstValidTime(
+            [original['updateTime'], original['createTime'], original['reportTime']],
+            8,
+          ),
+      magnitude: (dto['magnitude'] as num).toDouble(),
+      depth: depth,
+      depthText: _formatDepthText(depth, 8),
+      lat: located ? lat : null,
+      lng: located ? lng : null,
+      isCanceled: dto['canceled'] as bool,
+      apiTypeLabel: 'WHEWS',
+      sourcePayload: snapshotSourcePayload(original),
+    );
+  }
+
+  static UnifiedQuakeData materializeWhewsSpecializedCatalog(
+    Map<String, dynamic> dto,
+    Map<String, dynamic> original,
+  ) {
+    double number(String key) {
+      final val = dto[key];
+      return val is num ? val.toDouble() : double.parse(val as String);
+    }
+
+    if (dto['invalidIntensity'] != null) {
+      final value = number('invalidIntensity').round();
+      throw StateError('Native WHEWS specialized intensity cast differed: $value');
+    }
+    if (!(dto.containsKey('originTime') && dto.containsKey('reportTime'))) {
+      throw StateError('Native WHEWS specialized catalog time DTO incomplete');
+    }
+    final depth = number('depth');
+    return UnifiedQuakeData(
+      source: dto['source'] as String,
+      origin: _originWhews,
+      eventId: dto['eventId'] as String,
+      isEew: false,
+      timeZone: 8,
+      titleText: dto['title'] as String,
+      reportNumText: '',
+      useShindo: false,
+      maxIntensity: dto['maxIntensity'] as String,
+      className: dto['className'] as String,
+      hypocenter: dto['location'] as String,
+      originTime: _materializeWhewsClock(dto['originTime']),
+      reportTime:
+          _materializeWhewsClock(dto['reportTime']) ??
+          _parseFirstValidTime(
+            [original['createTime'], original['updateTime'], original['reportTime']],
+            8,
+          ),
+      magnitude: number('magnitude'),
+      depth: depth,
+      depthText: _formatDepthText(depth, 8, japanese: false),
+      lat: number('lat'),
+      lng: number('lng'),
+      useSourceTimeForExpiry: false,
+      apiTypeLabel: 'WHEWS',
+      sourcePayload: snapshotSourcePayload(original),
+    );
+  }
+
+  static UnifiedQuakeData materializeWhewsEarlyEstCatalog(
+    Map<String, dynamic> dto,
+    Map<String, dynamic> original,
+  ) {
+    _requireWhewsCatalogClock(dto);
+    final depth = (dto['depth'] as num).toDouble();
+    final lat = (dto['lat'] as num?)?.toDouble();
+    final lng = (dto['lng'] as num?)?.toDouble();
+    final located = dto['located'] as bool;
+    return UnifiedQuakeData(
+      source: 'earlyEst',
+      origin: _originWhews,
+      eventId: dto['eventId'] as String,
+      isEew: false,
+      timeZone: 8,
+      titleText: '${QuakeSourceType.earlyEst.displayName}地震信息',
+      reportNumText: dto['reportNumText'] as String,
+      hasReportSequence: dto['hasReportSequence'] as bool,
+      useShindo: false,
+      maxIntensity: dto['maxIntensity'] as String,
+      className: dto['className'] as String,
+      hypocenter: catalogDisplayLocation(dto['location'] as String, lat, lng),
+      originTime: _materializeWhewsClock(dto['originTime']),
+      reportTime:
+          _materializeWhewsClock(dto['reportTime']) ??
+          _parseFirstValidTime(
+            [original['updateTime'], original['createTime'], original['reportTime']],
+            8,
+          ),
+      magnitude: (dto['magnitude'] as num).toDouble(),
+      depth: depth,
+      depthText: _formatDepthText(depth, 8),
+      lat: located ? lat : null,
+      lng: located ? lng : null,
+      apiTypeLabel: 'WHEWS',
+      useSourceTimeForExpiry: true,
+      sourcePayload: snapshotSourcePayload(original),
+    );
+  }
+
+  static UnifiedQuakeData materializeWhewsJmaCatalog(
+    Map<String, dynamic> dto,
+    Map<String, dynamic> original,
+  ) {
+    _requireWhewsCatalogClock(dto);
+    final reportTime = _materializeWhewsClock(dto['reportTime']);
+    final depth = (dto['depth'] as num).toDouble();
+    final observed = (dto['observed'] as List).cast<List>();
+    return UnifiedQuakeData(
+      source: 'jmaEqlist',
+      origin: _originWhews,
+      eventId: dto['eventId'] as String,
+      isEew: false,
+      timeZone: 9,
+      titleText: dto['title'] as String,
+      reportNumText: dto['status'] as String,
+      useShindo: true,
+      maxIntensity: dto['maxIntensity'] as String,
+      className: dto['className'] as String,
+      hypocenter: dto['hypocenter'] as String,
+      originTime: _materializeWhewsClock(dto['originTime']),
+      reportTime: reportTime,
+      magnitude: (dto['magnitude'] as num).toDouble(),
+      depth: depth,
+      depthText: _formatDepthText(depth, 9),
+      lat: (dto['lat'] as num?)?.toDouble(),
+      lng: (dto['lng'] as num?)?.toDouble(),
+      isCanceled: dto['cancel'] as bool,
+      warnArea: observed.isEmpty ? '' : jsonEncode([
+        for (final row in observed) {
+          'name': row[0], 'intensity': row[1], 'className': row[2],
+        }
+      ]),
+      apiTypeLabel: 'WHEWS',
+      sourcePayload: snapshotSourcePayload(original),
+    );
+  }
+
+  static void requireNativeCencDirectoryIdentityAbi() {
+    final owner = wolfx.openCatalogue() ??
+        (throw StateError('Native CENC directory identity unavailable'));
+    try {
+      owner.cencEventId(const {}, null, 0, 0);
+    } on ArgumentError catch (error) {
+      throw StateError('Required native CENC directory identity ABI unavailable: $error');
+    } finally {
+      owner.close();
+    }
+  }
+
+  static UnifiedQuakeData materializeWhewsCencCatalog(
+    Map<String, dynamic> dto,
+    Map<String, dynamic> original,
+  ) {
+    String text(String key) =>
+        String.fromCharCodes((dto[key] as List).cast<int>());
+    double number(String key) {
+      final value = dto[key];
+      return value is num ? value.toDouble() : double.parse(value as String);
+    }
+
+    if (dto['invalidIntensity'] != null) {
+      final value = number('invalidIntensity').round();
+      throw StateError('Native WHEWS CENC intensity cast differed: $value');
+    }
+    if (dto['invalidReview'] case final String key) {
+      final value = original[key] as String?;
+      throw StateError('Native WHEWS CENC review cast differed: $value');
+    }
+    if (dto['invalidTimeArgument'] case final String key) {
+      final value = original[key] as String?;
+      throw StateError('Native WHEWS CENC time cast differed: $value');
+    }
+    if (!(dto.containsKey('originTime') && dto.containsKey('reportTime'))) {
+      throw StateError('Native WHEWS CENC catalog time DTO incomplete');
+    }
+    final zone = dto['timeZone'] as int;
+    final originTime = _materializeWhewsClock(dto['originTime']);
+    final rawReportTime = _materializeWhewsClock(dto['reportTime']);
+    final fallbackReportTime = _parseFirstValidTime(
+      [
+        original['createTime'],
+        original['updateTime'],
+        original['reportTime'],
+        original['ReportTime'],
+      ],
+      zone,
+    );
+    final reportTime =
+        (rawReportTime == null ||
+            (originTime != null &&
+                rawReportTime == originTime &&
+                fallbackReportTime != null &&
+                fallbackReportTime != originTime))
+        ? fallbackReportTime
+        : rawReportTime;
+    final lat = number('lat');
+    final lng = number('lng');
+    final depth = number('depth');
+    final nativeId = text('eventId');
+    final idInput = {
+      ...original,
+      'eventId': original['eventId'] ?? original['id'],
+      'originTime': original['originTime'] ?? original['shockTime'],
+      'location': original['location'] ?? original['placeName'],
+      'magnitude': original['magnitude'] ?? original['mag'],
+    };
+    final String id;
+    if (nativeId.isNotEmpty) {
+      id = nativeId;
+    } else {
+      final owner = wolfx.openCatalogue() ??
+          (throw StateError('Native CENC directory identity unavailable'));
+      try {
+        id = owner.cencEventId(idInput, originTime, lat, lng);
+      } finally {
+        owner.close();
+      }
+    }
+    return UnifiedQuakeData(
+      source: dto['source'] as String,
+      origin: dto['origin'] as int,
+      timeZone: zone,
+      eventId: id,
+      isEew: false,
+      useShindo: false,
+      reportNumText: dto['reportNumText'] as String,
+      titleText: dto['titleText'] as String,
+      apiTypeLabel: 'WHEWS',
+      maxIntensity: text('maxIntensity'),
+      className: dto['className'] as String,
+      hypocenter: text('hypocenter'),
+      originTime: originTime,
+      reportTime: reportTime,
+      magnitude: number('magnitude'),
+      depth: depth,
+      depthText: _formatDepthText(depth, zone),
+      lat: lat,
+      lng: lng,
+      sourcePayload: snapshotSourcePayload(original),
+    );
+  }
+
+  static UnifiedQuakeData materializeWhewsKmaCatalog(
+    Map<String, dynamic> dto,
+    Map<String, dynamic> original, {
+    required String Function(double, double, String) lookupPlace,
+  }) {
+    final kind = dto['kind'];
+    double number(String key) {
+      final value = dto[key];
+      return value is num ? value.toDouble() : double.parse(value as String);
+    }
+    if (kind == 'invalidIntensity') {
+      final old = number('intensityLevel').round();
+      throw StateError('Native WHEWS KMA catalog intensity cast differed: $old');
+    }
+    if (kind == 'invalidReview') {
+      final old = original[dto['field']] as String?;
+      throw StateError('Native WHEWS KMA catalog review cast differed: $old');
+    }
+    final zone = dto['timeZone'] as int;
+    String units(String key) =>
+        String.fromCharCodes((dto[key] as List).cast<int>());
+    final lat = number('lat');
+    final lng = number('lng');
+    final place = units('hypocenter');
+    final location =
+        dto['mapLocation'] == true ? lookupPlace(lat, lng, place) : place;
+    final depth = number('depth');
+    if (kind == 'invalidDepth') {
+      final old = depth.toInt();
+      throw StateError('Native WHEWS KMA catalog depth cast differed: $old');
+    }
+    if (!(dto.containsKey('originTime') && dto.containsKey('reportTime'))) {
+      throw StateError('Native WHEWS KMA catalog time DTO incomplete');
+    }
+    return UnifiedQuakeData(
+      source: dto['source'] as String,
+      origin: dto['origin'] as int,
+      timeZone: zone,
+      eventId: units('eventId'),
+      isEew: dto['isEew'] as bool,
+      useShindo: dto['useShindo'] as bool,
+      reportNumText: '',
+      titleText: dto['titleText'] as String,
+      apiTypeLabel: dto['apiTypeLabel'] as String,
+      maxIntensity: units('maxIntensity'),
+      className: dto['className'] as String,
+      hypocenter: location,
+      originTime: _materializeWhewsClock(dto['originTime']),
+      reportTime:
+          _materializeWhewsClock(dto['reportTime']) ??
+          _parseFirstValidTime(
+            [original['createTime'], original['updateTime'], original['reportTime']],
+            8,
+          ),
+      magnitude: number('magnitude'),
+      depth: depth,
+      depthText: dto['depthText'] as String,
+      lat: lat,
+      lng: lng,
+      sourcePayload: snapshotSourcePayload(original),
+    );
+  }
+
+  static UnifiedQuakeData materializeWhewsUsgsCatalog(
+    Map<String, dynamic> dto,
+    Map<String, dynamic> original,
+  ) => _materializeWhewsCatalog(dto, original, cwa: false);
+
+  static UnifiedQuakeData materializeWhewsCwaCatalog(
+    Map<String, dynamic> dto,
+    Map<String, dynamic> original,
+  ) => _materializeWhewsCatalog(dto, original, cwa: true);
+
+  static UnifiedQuakeData _materializeWhewsCatalog(
+    Map<String, dynamic> dto,
+    Map<String, dynamic> original,
+    {required bool cwa}
+  ) {
+    final kind = dto['kind'];
+    if (kind == 'invalidReview') {
+      final old = original[dto['field']] as String?;
+      throw StateError('Native WHEWS USGS review cast differed: $old');
+    }
+    if (kind == 'invalidTime') {
+      final old = original[dto['field']] as String?;
+      throw StateError('Native WHEWS catalog time cast differed: $old');
+    }
+    if (!(dto.containsKey('originTime') && dto.containsKey('reportTime'))) {
+      throw StateError('Native WHEWS catalog time DTO incomplete');
+    }
+    final zone = dto['timeZone'] as int;
+    final originTime = _materializeWhewsClock(dto['originTime']);
+    final rawReportTime = _materializeWhewsClock(dto['reportTime']);
+    final fallbackReportTime = _parseFirstValidTime(
+      [
+        original['createTime'],
+        original['updateTime'],
+        original['reportTime'],
+        original['ReportTime'],
+      ],
+      zone,
+    );
+    final reportTime =
+        (rawReportTime == null ||
+            (originTime != null &&
+                rawReportTime == originTime &&
+                fallbackReportTime != null &&
+                fallbackReportTime != originTime))
+        ? fallbackReportTime
+        : rawReportTime;
+    String units(String key) => String.fromCharCodes((dto[key] as List).cast<int>());
+    double number(String key) {
+      final value = dto[key];
+      return value is num ? value.toDouble() : double.parse(value as String);
+    }
+    final depth = number('depth');
+    if (kind == 'invalidDepth') {
+      final old = depth.toInt();
+      throw StateError('Native WHEWS catalog depth cast differed: $old');
+    }
+    // Native has chosen all observed rows and their order. Only write the
+    // legacy public JSON keys in their fixed lexical order here.
+    final observed = (dto['observed'] as List?)?.cast<List>() ?? const [];
+    return UnifiedQuakeData(
+      source: dto['source'] as String,
+      origin: dto['origin'] as int,
+      timeZone: zone,
+      eventId: units('eventId'),
+      isEew: dto['isEew'] as bool,
+      useShindo: dto['useShindo'] as bool,
+      reportNumText: '',
+      warnArea: observed.isEmpty ? '' : jsonEncode([
+        for (final row in observed) {
+          'name': row[0], 'intensity': row[1], 'rank': row[2], 'kind': row[3],
+        },
+      ]),
+      titleText: dto['titleText'] as String,
+      apiTypeLabel: dto['apiTypeLabel'] as String,
+      maxIntensity: units('maxIntensity'),
+      className: dto['className'] as String,
+      hypocenter: units('hypocenter'),
+      originTime: originTime,
+      reportTime: reportTime,
+      magnitude: number('magnitude'),
+      depth: depth,
+      depthText: dto['depthText'] as String,
+      lat: number('lat'),
+      lng: number('lng'),
+      sourcePayload: snapshotSourcePayload(original),
+    );
+  }
+
+
+
   static UnifiedQuakeData? _convertWhews(
     String source,
     Map<String, dynamic> raw,
@@ -660,7 +1533,7 @@ class QuakeEventAdapter {
     final sourceKey = source.trim().toLowerCase().replaceAll('-', '_');
     data['eventId'] ??= data['id'];
     data['originTime'] ??= data['shockTime'];
-    data['reportTime'] ??= data['updateTime'] ?? data['createTime'];
+    data['reportTime'] = _firstValidTimeCandidate([data['reportTime'], data['updateTime'], data['createTime']], 8);
     data['location'] ??= data['placeName'];
     data['latitude'] ??= data['lat'];
     data['longitude'] ??= data['lng'];
@@ -1151,12 +2024,16 @@ class QuakeEventAdapter {
         _catalogNumber(data['depth']) ?? _catalogNumber(data['depthKm']) ?? -1;
     final magnitude =
         _catalogNumber(data['magnitude']) ?? _catalogNumber(data['mag']) ?? -1;
-    final reportedIntensity = parseReportedIntensity(data['maxIntensity']);
+    final explicitIntensity = data['maxIntensity'] ?? data['epiIntensity'];
+    final reportedIntensity = parseReportedIntensity(explicitIntensity);
+    final reportedRange = reportedIntensity == null
+        ? parseReportedIntensityRange(explicitIntensity)
+        : null;
     final maxIntensity = reportedIntensity != null && reportedIntensity > 0
         ? (reportedIntensity == reportedIntensity.roundToDouble()
               ? reportedIntensity.toInt().toString()
               : reportedIntensity.toString())
-        : _whewsFallbackIntensity(magnitude, depth);
+        : (reportedRange?.text ?? _whewsFallbackIntensity(magnitude, depth));
     final lat = _catalogNumber(data['latitude']) ?? _catalogNumber(data['lat']);
     final lng =
         _catalogNumber(data['longitude']) ?? _catalogNumber(data['lng']);
@@ -2108,63 +2985,33 @@ class QuakeEventAdapter {
 
   static UnifiedQuakeData? _p2pJmaEqlist(
     String source,
-    Map<String, dynamic> data,
-  ) {
+    Map<String, dynamic> data, {
+    String? p2pWarnArea,
+    (String, String)? p2pMaximum,
+    (String, double, double, double?, double?)? p2pQuakeFields,
+    (String, DateTime?, DateTime?)? p2pClock,
+    String? p2pTitle,
+  }) {
     final issue = data['issue'] as Map<String, dynamic>?;
     final earthquake = data['earthquake'] as Map<String, dynamic>?;
     if (issue == null) return null;
 
-    final rawHypocenter = earthquake?['hypocenter'];
-    final hypocenter = rawHypocenter is Map
-        ? Map<String, dynamic>.from(rawHypocenter)
-        : null;
-    final hypocenterName = hypocenter?['name']?.toString().trim() ?? '';
-    final hasHypocenterName =
-        hypocenterName.isNotEmpty && !_isInvestigatingText(hypocenterName);
-    final rawLat = _parseDouble(hypocenter?['latitude']);
-    final rawLng = _parseDouble(hypocenter?['longitude']);
-    final hasMapLocation =
-        hasHypocenterName && _hasValidJmaCoordinates(rawLat, rawLng);
     final issueType = issue['type'] as String? ?? '';
     final isScalePrompt = issueType == 'ScalePrompt';
-    final isDestination = issueType == 'Destination';
-
-    final useShindo = true;
-    String hypocent;
-    double mag;
-    String maxIntensityStr;
-
-    if (isScalePrompt) {
-      hypocent = hasHypocenterName ? hypocenterName : '';
-      mag = hasHypocenterName ? _validMagnitude(hypocenter?['magnitude']) : -1;
-      final maxScale = _parseInt(earthquake?['maxScale']);
-      maxIntensityStr = _p2pMaxScaleToShindo(maxScale);
-      if (maxIntensityStr == '不明') {
+    final (hypocent, mag, depth, lat, lng) = p2pQuakeFields ??
+        _legacyP2pQuakeFields(earthquake?['hypocenter'], isScalePrompt);
+    String? maxIntensityStr;
+    if (p2pMaximum == null) {
+      maxIntensityStr = _p2pMaxScaleToShindo(_parseInt(earthquake?['maxScale']));
+      if (isScalePrompt && maxIntensityStr == '不明') {
         maxIntensityStr = _extractScalePromptShindo(data);
       }
-    } else if (isDestination) {
-      hypocent = hasHypocenterName ? hypocenterName : '';
-      mag = _validMagnitude(hypocenter?['magnitude']);
-      final maxScale = _parseInt(earthquake?['maxScale']);
-      maxIntensityStr = _p2pMaxScaleToShindo(maxScale);
-    } else {
-      hypocent = hasHypocenterName ? hypocenterName : '';
-      mag = _validMagnitude(hypocenter?['magnitude']);
-      final maxScale = _parseInt(earthquake?['maxScale']);
-      maxIntensityStr = _p2pMaxScaleToShindo(maxScale);
     }
 
-    final timeStr = earthquake?['time'] as String? ?? issue['time'] as String?;
-    final eventId =
-        (earthquake?['time'] as String?)?.replaceAll('/', '-').trim() ??
-        '${issue['eventId'] ?? data['_id'] ?? ''}';
+    final (eventId, originTime, reportTime) = p2pClock ??
+        _legacyP2pClock(earthquake?['time'] as String?, issue, data['_id']);
 
-    final warnArea = _parseP2pPoints(data);
-    final double depth = hasHypocenterName
-        ? _parseJmaDepth(hypocenter?['depth'])
-        : -1;
-    final double? lat = hasMapLocation ? rawLat : null;
-    final double? lng = hasMapLocation ? rawLng : null;
+    final warnArea = p2pWarnArea ?? _parseP2pPoints(data);
 
     return UnifiedQuakeData(
       source: source,
@@ -2172,14 +3019,14 @@ class QuakeEventAdapter {
       eventId: eventId,
       isEew: false,
       timeZone: 9,
-      titleText: _p2pTitleText(issueType, data),
+      titleText: p2pTitle ?? _p2pTitleText(issueType, data),
       reportNumText: '',
-      useShindo: useShindo,
-      maxIntensity: _normalizeJmaShindo(maxIntensityStr),
-      className: _setClassName(maxIntensityStr, useShindo, false),
+      useShindo: true,
+      maxIntensity: p2pMaximum?.$1 ?? _normalizeJmaShindo(maxIntensityStr),
+      className: p2pMaximum?.$2 ?? _setClassName(maxIntensityStr, true, false),
       hypocenter: hypocent,
-      originTime: _parseTime(timeStr, 9),
-      reportTime: _parseTime(issue['time'] as String?, 9),
+      originTime: originTime,
+      reportTime: reportTime,
       magnitude: mag,
       depth: depth,
       depthText: _formatDepthText(depth, 9),
@@ -2187,6 +3034,40 @@ class QuakeEventAdapter {
       lng: lng,
       warnArea: warnArea,
     );
+  }
+
+
+  static (String, double, double, double?, double?) _legacyP2pQuakeFields(
+    Object? rawHypocenter,
+    bool isScalePrompt,
+  ) {
+    final hypocenter = rawHypocenter is Map
+        ? Map<String, dynamic>.from(rawHypocenter)
+        : null;
+    final name = hypocenter?['name']?.toString().trim() ?? '';
+    final hasName = name.isNotEmpty && !_isInvestigatingText(name);
+    final rawLat = _parseDouble(hypocenter?['latitude']);
+    final rawLng = _parseDouble(hypocenter?['longitude']);
+    final hasLocation = hasName && _hasValidJmaCoordinates(rawLat, rawLng);
+    return (
+      hasName ? name : '',
+      isScalePrompt && !hasName ? -1.0 : _validMagnitude(hypocenter?['magnitude']),
+      hasName ? _parseJmaDepth(hypocenter?['depth']) : -1,
+      hasLocation ? rawLat : null,
+      hasLocation ? rawLng : null,
+    );
+  }
+
+
+  static (String, DateTime?, DateTime?) _legacyP2pClock(
+    String? earthquakeClock,
+    Map<String, dynamic> issue,
+    Object? outerId,
+  ) {
+    final issueClock = issue['time'] as String?;
+    final id = earthquakeClock?.replaceAll('/', '-').trim() ??
+        '${issue['eventId'] ?? outerId ?? ''}';
+    return (id, _parseTime(earthquakeClock ?? issueClock, 9), _parseTime(issueClock, 9));
   }
 
   static String _parseP2pPoints(Map<String, dynamic> data) {
@@ -2396,13 +3277,12 @@ class QuakeEventAdapter {
     );
     final lat = _parseDouble(data['latitude'] ?? data['Latitude']) ?? 0;
     final lng = _parseDouble(data['longitude'] ?? data['Longitude']) ?? 0;
-    final reportTime = _parseTime(
-      (origin == 0
-              ? data['ReportTime']
-              : data['createTime'] ?? data['updateTime'] ?? data['ReportTime'])
-          as String?,
-      8,
-    );
+    final reportTime = origin == 0
+        ? _parseTime(data['ReportTime'] as String?, 8)
+        : _parseFirstValidTime(
+            [data['createTime'], data['updateTime'], data['ReportTime']],
+            8,
+          );
 
     String maxIntensityStr;
     String className;
@@ -2936,6 +3816,61 @@ class QuakeEventAdapter {
   /// 数据来源：気象庁 CMT 解リスト（HTML 表格，由 [JmaCmtService]
   /// 轮询并解析为 Map）。仅人工复核（精査後），翌日以后发布。
   /// 包含断层面参数、Mw 矩震级等字段。列表页无矩心深度（留空）。
+  // Only the independent JMA CMT direct-catalogue candidate uses this
+  // projection. The shared host models are constructed from Rust-selected facts.
+  static UnifiedQuakeData _nativeJmaCmt(
+    String source, Map<String, dynamic> raw, int origin,
+  ) {
+    final clockText = raw['originTime'] as String?;
+    final p = NativeJmaCmtList.product({...raw, 'originTime': clockText});
+    final depth = p['depth'] as double;
+    if (p['legacyBadDepth'] == true) depth.toInt(); // Preserve the old error.
+    DateTime? materializeClock(Object? wire) {
+      if (wire is! Map || wire['civil'] is! List) return null;
+      final c = (wire['civil'] as List).cast<int>();
+      if (wire['normalizeUtc'] != true) {
+        return DateTime(c[0], c[1], c[2], c[3], c[4], c[5], c[6] ~/ 1000, c[6] % 1000);
+      }
+      final normalized = DateTime.utc(c[0], c[1], c[2], c[3], c[4], c[5], c[6] ~/ 1000, c[6] % 1000);
+      return DateTime(
+        normalized.year, normalized.month, normalized.day, normalized.hour,
+        normalized.minute, normalized.second, normalized.millisecond, normalized.microsecond,
+      );
+    }
+    final n = (p['tensorNed'] as List?)?.cast<double>();
+    final m = p['metadata'] as Map<String, dynamic>?;
+    final rawTensor = m?['rawMomentTensor'] as Map?;
+    return UnifiedQuakeData(
+      source: source, origin: origin, eventId: p['eventId'] as String,
+      isEew: p['isEew'] as bool, timeZone: p['timeZone'] as int,
+      titleText: p['titleText'] as String, reportNumText: p['reportNumText'] as String,
+      useShindo: p['useShindo'] as bool, maxIntensity: p['maxIntensity'] as String,
+      className: p['className'] as String, hypocenter: p['hypocenter'] as String,
+      originTime: materializeClock(p['clock']), magnitude: p['magnitude'] as double,
+      depth: depth, depthText: p['depthText'] as String, lat: p['latitude'] as double,
+      lng: p['longitude'] as double, nodalPlane1: p['nodalPlane1'] as String?,
+      nodalPlane2: p['nodalPlane2'] as String?, centroidDepth: p['centroidDepth'] as double?,
+      momentTensor: n == null ? null : CmtMomentTensor(
+        mnn: n[0], mee: n[1], mdd: n[2], mne: n[3], mnd: n[4], med: n[5],
+      ),
+      cmtMetadata: m == null ? null : CmtSolutionMetadata(
+        centroidTime: m['centroidTime'] as String?,
+        centroidLatitude: m['centroidLatitude'] as double?,
+        centroidLongitude: m['centroidLongitude'] as double?,
+        scalarMoment: m['scalarMoment'] as String?,
+        scalarMomentExponent: m['scalarMomentExponent'] as int?,
+        scalarMomentUnit: m['scalarMomentUnit'] as String?,
+        varianceReduction: m['varianceReduction'] as double?,
+        stationCount: m['stationCount'] as int?,
+        nonDoubleCoupleRatio: m['nonDoubleCoupleRatio'] as double?,
+        doubleCoupleRatio: m['doubleCoupleRatio'] as double?,
+        rawMomentTensor: rawTensor == null ? null : Map<String, String>.unmodifiable(rawTensor),
+        momentTensorConvention: m['momentTensorConvention'] as String?,
+      ),
+    );
+  }
+
+
   static UnifiedQuakeData? _jmaCmt(
     String source,
     Map<String, dynamic> data,
@@ -3099,8 +4034,9 @@ class QuakeEventAdapter {
     final originTimeText = _stringValue(
       data['originTime'] ?? data['shockTime'] ?? data['time'],
     );
-    final reportTimeText = _stringValue(
-      data['createTime'] ?? data['updateTime'] ?? data['reportTime'],
+    final reportTime = _parseFirstValidTime(
+      [data['createTime'], data['updateTime'], data['reportTime']],
+      timeZone,
     );
 
     String maxIntensityStr;
@@ -3115,8 +4051,10 @@ class QuakeEventAdapter {
       maxIntensityStr = intensityRaw.toStringAsFixed(1);
       className = _setClassName(maxIntensityStr, false, false);
     } else {
-      final calcIntensity = _calcIntensity(magnitude, depth);
-      maxIntensityStr = calcIntensity > 0
+      final calcIntensity = source == 'emsc'
+          ? _calcEmscFallbackIntensity(magnitude, depth)
+          : _calcIntensity(magnitude, depth);
+      maxIntensityStr = calcIntensity != null && calcIntensity > 0
           ? calcIntensity.toStringAsFixed(1)
           : '-';
       className = _setClassName(maxIntensityStr, false, false);
@@ -3135,7 +4073,7 @@ class QuakeEventAdapter {
       className: className,
       hypocenter: location,
       originTime: _parseTime(originTimeText, timeZone),
-      reportTime: _parseTime(reportTimeText, timeZone),
+      reportTime: reportTime,
       magnitude: magnitude,
       depth: depth,
       depthText: _formatDepthText(depth, timeZone, japanese: false),
@@ -3165,7 +4103,9 @@ class QuakeEventAdapter {
       return _intensityToClassName(num, useShindo: true);
     }
 
-    final val = _parseIntensityValue(intensityStr);
+    final val =
+        _parseIntensityValue(intensityStr) ??
+        parseReportedIntensityRange(intensityStr)?.upper;
     if (val == null) return 'gray';
     return _intensityToClassName(val, useShindo: false);
   }
@@ -3326,6 +4266,31 @@ class QuakeEventAdapter {
     return '';
   }
 
+  static DateTime? _parseFirstValidTime(
+    Iterable<dynamic> candidates,
+    int timeZone,
+  ) {
+    for (final candidate in candidates) {
+      if (candidate == null) continue;
+      if (candidate is String && candidate.trim().isEmpty) continue;
+      final parsed = _parseTime(candidate, timeZone);
+      if (parsed != null) return parsed;
+    }
+    return null;
+  }
+
+  static dynamic _firstValidTimeCandidate(
+    Iterable<dynamic> candidates,
+    int timeZone,
+  ) {
+    for (final candidate in candidates) {
+      if (candidate == null) continue;
+      if (candidate is String && candidate.trim().isEmpty) continue;
+      if (_parseTime(candidate, timeZone) != null) return candidate;
+    }
+    return null;
+  }
+
   static double? _parseDouble(dynamic value) {
     if (value == null) return null;
     if (value is double) return value;
@@ -3377,6 +4342,29 @@ class QuakeEventAdapter {
             intensity <= 12
         ? intensity
         : null;
+  }
+
+  /// Parses an explicitly reported intensity range such as "6-6.5" or "5-5.5"
+  /// (e.g. GSRAS original reports) so it is preserved verbatim instead of
+  /// being overwritten by a local CSIS estimate.
+  static ({String text, double upper})? parseReportedIntensityRange(
+    dynamic value,
+  ) {
+    if (value == null) return null;
+    final text = value.toString().trim();
+    if (text.isEmpty) return null;
+    final match = RegExp(
+      r'^([^\s\-–—~～]+)\s*[\-–—~～]\s*([^\s\-–—~～]+)$',
+    ).firstMatch(text);
+    if (match == null) return null;
+    final lowStr = match.group(1)!;
+    final highStr = match.group(2)!;
+    final low = parseReportedIntensity(lowStr);
+    final high = parseReportedIntensity(highStr);
+    if (low == null || high == null || low <= 0 || high <= 0 || low > high) {
+      return null;
+    }
+    return (text: '$lowStr-$highStr', upper: high);
   }
 
   // Only the new WHEWS EEW contract uses these aliases. Keep FAN/Wolfx intact.
@@ -3526,6 +4514,33 @@ class QuakeEventAdapter {
     return '深度: ${depth.toInt()}km';
   }
 
+  // EMSC display is projected before this fallback, but a zero or missing
+  // projected value still reaches the legacy estimate. Keep the same series
+  // for converging inputs without letting it hold the source callback open.
+  static int? _calcEmscFallbackIntensity(double magnitude, double depth) {
+    if (!magnitude.isFinite || !depth.isFinite || magnitude <= 0 || depth < 0) {
+      return null;
+    }
+    final x = depth + 7;
+    final term = (x - 1) / (x + 1);
+    final termSquared = term * term;
+    if (!termSquared.isFinite || termSquared >= 1) return null;
+    var sum = 0.0;
+    var current = term;
+    var n = 1;
+    // This caps computational work, not the accepted physical depth.
+    const iterationBudget = 16384;
+    for (var i = 0; i < iterationBudget && current.abs() > 1e-10; i++) {
+      sum += current / n;
+      current *= termSquared;
+      n += 2;
+    }
+    if (!current.isFinite || current.abs() > 1e-10) return null;
+    final log10Depth = (2 * sum) / _ln(10);
+    final value = 0.92 + 1.63 * magnitude - 3.49 * log10Depth;
+    return value.isFinite ? value.clamp(0, 12).round() : null;
+  }
+
   static int _calcIntensity(double magnitude, double depth) {
     if (magnitude <= 0 || depth < 0) return 0;
     final val = 0.92 + 1.63 * magnitude - 3.49 * _log10(depth + 7);
@@ -3566,6 +4581,18 @@ class QuakeEventAdapter {
   // ═══════════════════════════════════════════════════════════════════════════
 
   static List<QuakeMessage> convertWolfxJmaEqlist(Map<String, dynamic> data) {
+    final catalogue = wolfx.openCatalogue();
+    try {
+      return _wolfxJmaRows(data, catalogue);
+    } finally {
+      catalogue?.close();
+    }
+  }
+
+  static List<QuakeMessage> _wolfxJmaRows(
+    Map<String, dynamic> data,
+    wolfx.WolfxCatalogue? catalogue,
+  ) {
     final items = <QuakeMessage>[];
     final keys = data.keys.where((k) => k.startsWith('No'));
     for (final key in keys) {
@@ -3575,9 +4602,15 @@ class QuakeEventAdapter {
           entry['depth']?.toString().replaceAll('km', '').trim() ?? '';
       final depthVal = _parseDouble(depthRaw) ?? -1;
       final shindo = entry['shindo'] as String?;
-      if (_isUnknownJmaShindo(shindo)) continue;
       final location = '${entry['location'] ?? ''}'.trim();
-      if (_isInvestigatingText(location)) continue;
+      final String? normalized;
+      if (catalogue != null) {
+        normalized = catalogue.shindo(shindo, location);
+        if (normalized == null) continue;
+      } else {
+        if (_isUnknownJmaShindo(shindo) || _isInvestigatingText(location)) continue;
+        normalized = _normalizeJmaShindo(shindo);
+      }
       final timeFull = (entry['time_full'] ?? entry['time']) as String?;
       items.add(
         QuakeMessage(
@@ -3589,7 +4622,7 @@ class QuakeEventAdapter {
           longitude: _parseDouble(entry['longitude']) ?? 0,
           depth: depthVal,
           originTime: _parseTime(timeFull, 9) ?? DateTime.now(),
-          jmaShindo: _normalizeJmaShindo(shindo),
+          jmaShindo: normalized,
           isHistory: true,
           isTest: false,
           isInfoEvent: true,
@@ -3601,6 +4634,21 @@ class QuakeEventAdapter {
   }
 
   static List<QuakeMessage> convertWolfxCencEqlist(Map<String, dynamic> data) {
+    final catalogue = wolfx.openCatalogue();
+    try {
+      return _wolfxCencRows(data, catalogue);
+    } finally {
+      catalogue?.close();
+    }
+  }
+
+  static List<QuakeMessage> _wolfxCencRows(
+    Map<String, dynamic> data,
+    wolfx.WolfxCatalogue? catalogue,
+  ) {
+    final eventIdFor = catalogue == null
+        ? _cencInfoEventId
+        : catalogue.cencEventId;
     final items = <QuakeMessage>[];
     final keys = data.keys.where((k) => k.startsWith('No'));
     for (final key in keys) {
@@ -3614,13 +4662,15 @@ class QuakeEventAdapter {
       final depth = _parseDouble(entry['depth'] ?? entry['Depth']) ?? -1;
       final rawType =
           entry['type']?.toString() ?? entry['reviewType']?.toString() ?? '';
-      final reviewType = rawType == '正式测定'
-          ? 'reviewed'
-          : (rawType == '自动测定' ? 'automatic' : rawType);
+      final review = catalogue?.review(rawType) ?? switch (rawType) {
+        '正式测定' || 'reviewed' => (type: 'reviewed', label: '正式测定'),
+        '自动测定' => (type: 'automatic', label: '自动测定'),
+        _ => (type: rawType, label: '自动测定'),
+      };
       items.add(
         QuakeMessage(
           source: QuakeSourceType.cenc,
-          eventId: _cencInfoEventId(
+          eventId: eventIdFor(
             entry,
             _parseTime((entry['originTime'] ?? entry['time']) as String?, 8),
             _parseDouble(entry['latitude'] ?? entry['Latitude']) ?? 0,
@@ -3642,8 +4692,8 @@ class QuakeEventAdapter {
           isHistory: true,
           isTest: false,
           isInfoEvent: true,
-          infoTypeName: reviewType == 'reviewed' ? '正式测定' : '自动测定',
-          reviewType: reviewType,
+          infoTypeName: review.label,
+          reviewType: review.type,
           reportTime: _parseTime(entry['ReportTime'] as String?, 8),
           timeZone: 8,
           apiTypeLabel: 'Wolfx',
