@@ -1,0 +1,356 @@
+diff --git a/lib/services/native_camera_focus_portable.dart b/lib/services/native_camera_focus_portable.dart
+index ce088c4..40f22e8 100644
+--- a/lib/services/native_camera_focus_portable.dart
++++ b/lib/services/native_camera_focus_portable.dart
+@@ -78,7 +78,36 @@ abstract final class NativeCameraFocus {
+ 
+     switch (v['op']) {
+       case 'eewInformationFocus':
+-        final sources = (v['eewSources'] as List).toSet();
++        final eews = (v['eews'] as List).cast<Map>();
++        // Same constants and gate as camera_focus.rs eew_information_focus.
++        const maxOriginGapUs = 60000000;
++        const maxDistanceKm = 150.0;
++        (double, double)? coordinates(Map m) {
++          final lat = m['lat'], lng = m['lng'];
++          if (lat is! num || lng is! num) return null;
++          final la = lat.toDouble(), ln = lng.toDouble();
++          if (!la.isFinite || !ln.isFinite || la.abs() > 90) return null;
++          return (la, ln);
++        }
++
++        double greatCircleKm((double, double) a, (double, double) b) {
++          const r = 6371.0;
++          final p1 = a.$1 * math.pi / 180, p2 = b.$1 * math.pi / 180;
++          final dp = (b.$1 - a.$1) * math.pi / 180;
++          final dl = (b.$2 - a.$2) * math.pi / 180;
++          final h = math.pow(math.sin(dp / 2), 2) +
++              math.cos(p1) * math.cos(p2) * math.pow(math.sin(dl / 2), 2);
++          return 2 * r * math.asin(math.min(1.0, math.sqrt(h)));
++        }
++
++        bool sameEarthquake(Map report, Map eew) {
++          final a = report['originUs'], b = eew['originUs'];
++          if (a is! int || b is! int) return false;
++          if ((a - b).abs() > maxOriginGapUs) return false;
++          final ra = coordinates(report), eb = coordinates(eew);
++          return ra == null || eb == null || greatCircleKm(ra, eb) <= maxDistanceKm;
++        }
++
+         Map? selected;
+         int? bestTime;
+         for (final report in (v['reports'] as List).cast<Map>()) {
+@@ -98,7 +127,11 @@ abstract final class NativeCameraFocus {
+             'usgsEqlist' => const ['sa'],
+             _ => const <String>[],
+           };
+-          if (!paired.any(sources.contains)) continue;
++          if (!eews.any(
++            (eew) => paired.contains(eew['source']) && sameEarthquake(report, eew),
++          )) {
++            continue;
++          }
+           final time = report['time'] as int?;
+           if (selected == null ||
+               (time != null && (bestTime == null || time > bestTime))) {
+diff --git a/lib/widgets/map/eew_information_focus.dart b/lib/widgets/map/eew_information_focus.dart
+index 96f75b8..0e0df94 100644
+--- a/lib/widgets/map/eew_information_focus.dart
++++ b/lib/widgets/map/eew_information_focus.dart
+@@ -1,18 +1,31 @@
++import '../../core/utils/quake_time.dart';
+ import '../../models/unified_quake_data.dart';
+ import '../../services/native_camera_focus.dart';
+ 
+ /// Sends the original bulletin identifiers and the existing normalized review
+ /// state to the camera policy. List indices refer to the published snapshot.
++/// Origin instants and epicenters let the policy admit only information about
++/// the same earthquake as a paired live EEW (no event-ID comparison).
+ ({int index, Duration hold})? selectEewInformationFocus(
+   List<UnifiedQuakeData> events,
+   List<int> changedInformation,
+ ) {
+   if (changedInformation.isEmpty) return null;
+-  final eewSources = {
++  int? originUs(UnifiedQuakeData event) => event.originTime == null
++      ? null
++      : QuakeTime.unifiedInstantUtc(event).microsecondsSinceEpoch;
++
++  final eews = [
+     for (final event in events)
+-      if (event.isEew && !event.isCanceled) event.source,
+-  };
+-  if (eewSources.isEmpty) return null;
++      if (event.isEew && !event.isCanceled)
++        {
++          'source': event.source,
++          'originUs': originUs(event),
++          'lat': event.lat,
++          'lng': event.lng,
++        },
++  ];
++  if (eews.isEmpty) return null;
+ 
+   Map<String, Object?> describe(int index) {
+     final event = events[index];
+@@ -32,12 +45,15 @@ import '../../services/native_camera_focus.dart';
+       'isJmaLpgm': event.isJmaLpgm,
+       'time': (event.arrivedAt ?? event.reportTime ?? event.originTime)
+           ?.microsecondsSinceEpoch,
++      'originUs': originUs(event),
++      'lat': event.lat,
++      'lng': event.lng,
+     };
+   }
+ 
+   final result = NativeCameraFocus.prepare({
+     'op': 'eewInformationFocus',
+-    'eewSources': eewSources.toList(),
++    'eews': eews,
+     'reports': changedInformation.map(describe).toList(),
+   }) as Map?;
+   return result == null
+diff --git a/native/station_core/src/camera_focus.rs b/native/station_core/src/camera_focus.rs
+index 85ebf39..4641f73 100644
+--- a/native/station_core/src/camera_focus.rs
++++ b/native/station_core/src/camera_focus.rs
+@@ -16,8 +16,63 @@ fn number(v: &Value, k: &str) -> Result<f64, String> {
+         .ok_or_else(|| format!("Invalid {k}"))
+ }
+ 
++/// Maximum gap between an information report's origin instant and a paired
++/// live EEW's origin instant for the report to count as the same earthquake.
++const EEW_INFORMATION_MAX_ORIGIN_GAP_US: i64 = 60_000_000;
++/// Maximum epicentral distance between the report and the paired EEW when both
++/// carry coordinates. Early EEW epicenters may be displaced, so this is loose.
++const EEW_INFORMATION_MAX_DISTANCE_KM: f64 = 150.;
++
++fn eew_information_pairs(source: &str) -> Option<&'static [&'static str]> {
++    Some(match source {
++        "jmaEqlist" | "p2pJmaEqlist" => &["jmaEew"],
++        "cwaEqlist" => &["cwaEew"],
++        "kmaEqlist" => &["kmaEew"],
++        "cencEqlist" => &["ceaEew", "scEew", "cqEew", "fjEew"],
++        "usgsEqlist" => &["sa"],
++        _ => return None,
++    })
++}
++
++fn finite(v: &Value, k: &str) -> Option<f64> {
++    v[k].as_f64().filter(|x| x.is_finite())
++}
++
++fn coordinates(v: &Value) -> Option<(f64, f64)> {
++    let lat = finite(v, "lat").filter(|x| x.abs() <= 90.)?;
++    let lng = finite(v, "lng")?;
++    Some((lat, lng))
++}
++
++fn great_circle_km((lat1, lng1): (f64, f64), (lat2, lng2): (f64, f64)) -> f64 {
++    const EARTH_RADIUS_KM: f64 = 6371.;
++    let (p1, p2) = (lat1.to_radians(), lat2.to_radians());
++    let dp = (lat2 - lat1).to_radians();
++    let dl = (lng2 - lng1).to_radians();
++    let a = (dp / 2.).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.).sin().powi(2);
++    2. * EARTH_RADIUS_KM * a.sqrt().min(1.).asin()
++}
++
++/// Same-earthquake gate without event-ID comparison (API prefixes differ):
++/// both origin instants are required and must be close; the distance check
++/// applies only when both sides carry coordinates (JMA ScalePrompt has none).
++fn same_earthquake(report: &Value, eew: &Value) -> bool {
++    let (Some(report_origin), Some(eew_origin)) =
++        (report["originUs"].as_i64(), eew["originUs"].as_i64())
++    else {
++        return false;
++    };
++    if (report_origin - eew_origin).abs() > EEW_INFORMATION_MAX_ORIGIN_GAP_US {
++        return false;
++    }
++    match (coordinates(report), coordinates(eew)) {
++        (Some(a), Some(b)) => great_circle_km(a, b) <= EEW_INFORMATION_MAX_DISTANCE_KM,
++        _ => true,
++    }
++}
++
+ fn eew_information_focus(v: &Value) -> Result<Value, String> {
+-    let sources = v["eewSources"].as_array().ok_or("Invalid EEW sources")?;
++    let eews = v["eews"].as_array().ok_or("Invalid live EEWs")?;
+     let reports = v["reports"].as_array().ok_or("Invalid information reports")?;
+     let mut best: Option<(Option<i64>, &Value, u32)> = None;
+     for report in reports {
+@@ -25,17 +80,12 @@ fn eew_information_focus(v: &Value) -> Result<Value, String> {
+             continue;
+         }
+         let source = s(report, "source");
+-        let paired: &[&str] = match source {
+-            "jmaEqlist" | "p2pJmaEqlist" => &["jmaEew"],
+-            "cwaEqlist" => &["cwaEew"],
+-            "kmaEqlist" => &["kmaEew"],
+-            "cencEqlist" => &["ceaEew", "scEew", "cqEew", "fjEew"],
+-            "usgsEqlist" => &["sa"],
+-            _ => continue,
++        let Some(paired) = eew_information_pairs(source) else {
++            continue;
+         };
+-        if !sources
++        if !eews
+             .iter()
+-            .any(|eew| eew.as_str().is_some_and(|id| paired.contains(&id)))
++            .any(|eew| paired.contains(&s(eew, "source")) && same_earthquake(report, eew))
+         {
+             continue;
+         }
+@@ -328,6 +378,67 @@ pub unsafe extern "C" fn rq_camera_geometry_prepare(
+ 
+ #[cfg(test)]
+ mod tests {
++    fn eew(source: &str, origin_s: i64, lat: f64, lng: f64) -> Value {
++        json!({"source":source,"originUs":origin_s*1_000_000,"lat":lat,"lng":lng})
++    }
++    fn report(index: i64, source: &str, origin_s: Option<i64>, at: Option<(f64, f64)>) -> Value {
++        let mut r = json!({"index":index,"source":source,"time":index,
++            "canceled":false,"isJmaLpgm":false,"review":"reviewed"});
++        if let Some(o) = origin_s { r["originUs"] = json!(o * 1_000_000); }
++        if let Some((lat, lng)) = at { r["lat"] = json!(lat); r["lng"] = json!(lng); }
++        r
++    }
++    fn pick(eews: Vec<Value>, reports: Vec<Value>) -> Value {
++        eew_information_focus(&json!({"eews":eews,"reports":reports})).unwrap()
++    }
++
++    #[test]
++    fn information_needs_a_paired_live_eew_of_the_same_earthquake() {
++        let cea = eew("ceaEew", 1000, 30.5, 103.0);
++        // Same quake: 20 s origin gap, ~30 km apart.
++        assert_eq!(pick(vec![cea.clone()], vec![report(1,"cencEqlist",Some(1020),Some((30.7,103.2)))])["index"], 1);
++        // Unpaired source never passes, even for the same quake.
++        assert!(pick(vec![cea.clone()], vec![report(1,"usgsEqlist",Some(1000),Some((30.5,103.0)))]).is_null());
++        // Another region at the same time (Xinjiang).
++        assert!(pick(vec![cea.clone()], vec![report(1,"cencEqlist",Some(1005),Some((41.0,83.0)))]).is_null());
++        // Revision of an older earthquake in the same place.
++        assert!(pick(vec![cea.clone()], vec![report(1,"cencEqlist",Some(1000-3600),Some((30.5,103.0)))]).is_null());
++        // Missing origin on either side is not admitted.
++        assert!(pick(vec![cea.clone()], vec![report(1,"cencEqlist",None,Some((30.5,103.0)))]).is_null());
++        assert!(pick(vec![json!({"source":"ceaEew","lat":30.5,"lng":103.0})],
++            vec![report(1,"cencEqlist",Some(1000),Some((30.5,103.0)))]).is_null());
++    }
++
++    #[test]
++    fn gate_boundaries_and_reports_without_coordinates() {
++        let jma = eew("jmaEew", 5000, 37.5, 137.2);
++        // JMA ScalePrompt carries no epicenter: time alone decides.
++        assert_eq!(pick(vec![jma.clone()], vec![report(2,"p2pJmaEqlist",Some(5060),None)])["index"], 2);
++        assert!(pick(vec![jma.clone()], vec![report(2,"p2pJmaEqlist",Some(5061),None)]).is_null());
++        // Foreign earthquake information during a domestic EEW.
++        assert!(pick(vec![jma.clone()], vec![report(2,"jmaEqlist",Some(5000),Some((-20.0,-70.0)))]).is_null());
++        // ~149 km passes, ~151 km does not (1 degree latitude = 111.19 km).
++        assert_eq!(pick(vec![jma.clone()], vec![report(3,"jmaEqlist",Some(5000),Some((37.5+149.0/111.195,137.2)))])["index"], 3);
++        assert!(pick(vec![jma.clone()], vec![report(3,"jmaEqlist",Some(5000),Some((37.5+151.0/111.195,137.2)))]).is_null());
++    }
++
++    #[test]
++    fn several_live_eews_and_latest_report_wins() {
++        let eews = vec![eew("sa", 100, 34.0, -118.0), eew("cwaEew", 200, 23.8, 121.6)];
++        let picked = pick(eews.clone(), vec![
++            report(1,"usgsEqlist",Some(110),Some((34.1,-118.1))),
++            report(4,"cwaEqlist",Some(205),Some((23.9,121.5))),
++            // Alaska during ShakeAlert: rejected despite being the latest.
++            report(9,"usgsEqlist",Some(100),Some((61.0,-150.0))),
++        ]);
++        assert_eq!(picked["index"], 4);
++        assert_eq!(picked["holdMs"], 6500);
++        let auto = pick(eews, vec![{
++            let mut r = report(5,"usgsEqlist",Some(100),Some((34.0,-118.0)));
++            r["review"] = json!("automatic"); r }]);
++        assert_eq!(auto["holdMs"], 3000);
++    }
++
+     #[test]
+     fn continuous_geometry_keeps_original_points_and_rejects_bad_coordinates() {
+         let coordinates = [51.707,178.854,49.867,176.083,53.483,181.883,
+diff --git a/test/handoff/eew_information_gate_test.dart b/test/handoff/eew_information_gate_test.dart
+new file mode 100644
+index 0000000..3f3e381
+--- /dev/null
++++ b/test/handoff/eew_information_gate_test.dart
+@@ -0,0 +1,79 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:flutterrhythmquake/services/native_camera_focus_portable.dart';
++
++// Same cases as camera_focus.rs eew_information_focus tests.
++Map<String, Object?> eew(String source, int originS, double lat, double lng) =>
++    {'source': source, 'originUs': originS * 1000000, 'lat': lat, 'lng': lng};
++
++Map<String, Object?> report(
++  int index,
++  String source,
++  int? originS, [
++  (double, double)? at,
++  String review = 'reviewed',
++]) => {
++  'index': index,
++  'source': source,
++  'time': index,
++  'canceled': false,
++  'isJmaLpgm': false,
++  'review': review,
++  'originUs': originS == null ? null : originS * 1000000,
++  'lat': at?.$1,
++  'lng': at?.$2,
++};
++
++Map? pick(List<Map> eews, List<Map> reports) =>
++    NativeCameraFocus.prepare({
++          'op': 'eewInformationFocus',
++          'eews': eews,
++          'reports': reports,
++        })
++        as Map?;
++
++void main() {
++  test('information needs a paired live EEW of the same earthquake', () {
++    final cea = eew('ceaEew', 1000, 30.5, 103.0);
++    expect(pick([cea], [report(1, 'cencEqlist', 1020, (30.7, 103.2))])?['index'], 1);
++    expect(pick([cea], [report(1, 'usgsEqlist', 1000, (30.5, 103.0))]), isNull);
++    expect(pick([cea], [report(1, 'cencEqlist', 1005, (41.0, 83.0))]), isNull);
++    expect(pick([cea], [report(1, 'cencEqlist', 1000 - 3600, (30.5, 103.0))]), isNull);
++    expect(pick([cea], [report(1, 'cencEqlist', null, (30.5, 103.0))]), isNull);
++    expect(
++      pick([
++        {'source': 'ceaEew', 'lat': 30.5, 'lng': 103.0},
++      ], [report(1, 'cencEqlist', 1000, (30.5, 103.0))]),
++      isNull,
++    );
++  });
++
++  test('gate boundaries and reports without coordinates', () {
++    final jma = eew('jmaEew', 5000, 37.5, 137.2);
++    expect(pick([jma], [report(2, 'p2pJmaEqlist', 5060)])?['index'], 2);
++    expect(pick([jma], [report(2, 'p2pJmaEqlist', 5061)]), isNull);
++    expect(pick([jma], [report(2, 'jmaEqlist', 5000, (-20.0, -70.0))]), isNull);
++    expect(
++      pick([jma], [report(3, 'jmaEqlist', 5000, (37.5 + 149 / 111.195, 137.2))])?['index'],
++      3,
++    );
++    expect(
++      pick([jma], [report(3, 'jmaEqlist', 5000, (37.5 + 151 / 111.195, 137.2))]),
++      isNull,
++    );
++  });
++
++  test('several live EEWs and latest report wins', () {
++    final eews = [eew('sa', 100, 34.0, -118.0), eew('cwaEew', 200, 23.8, 121.6)];
++    final picked = pick(eews, [
++      report(1, 'usgsEqlist', 110, (34.1, -118.1)),
++      report(4, 'cwaEqlist', 205, (23.9, 121.5)),
++      report(9, 'usgsEqlist', 100, (61.0, -150.0)),
++    ]);
++    expect(picked?['index'], 4);
++    expect(picked?['holdMs'], 6500);
++    expect(
++      pick(eews, [report(5, 'usgsEqlist', 100, (34.0, -118.0), 'automatic')])?['holdMs'],
++      3000,
++    );
++  });
++}

@@ -1,0 +1,146 @@
+diff --git a/lib/models/eew_display_duration.dart b/lib/models/eew_display_duration.dart
+index b604973..136f320 100644
+--- a/lib/models/eew_display_duration.dart
++++ b/lib/models/eew_display_duration.dart
+@@ -1,9 +1,20 @@
+ import 'unified_quake_data.dart';
+ 
++/// Mirrors unified_event_policy.rs duration() for EEW.
++const eewCanceledDisplaySeconds = 180;
++const eewDeepMinDisplaySeconds = 400;
++const eewDeepDepthKm = 150.0;
++
+ Duration eewDisplayDuration(UnifiedQuakeData event) {
+-  if (event.isCanceled) return const Duration(seconds: 20);
++  if (event.isCanceled) {
++    return const Duration(seconds: eewCanceledDisplaySeconds);
++  }
+   final minimum = event.isWarn ? 6 : 3;
++  final seconds =
++      (event.magnitude > minimum ? event.magnitude : minimum).ceil() * 60;
+   return Duration(
+-    minutes: (event.magnitude > minimum ? event.magnitude : minimum).ceil(),
++    seconds: event.depth >= eewDeepDepthKm && seconds < eewDeepMinDisplaySeconds
++        ? eewDeepMinDisplaySeconds
++        : seconds,
+   );
+ }
+diff --git a/lib/providers/quake_provider.dart b/lib/providers/quake_provider.dart
+index 64abcfd..e99ae72 100644
+--- a/lib/providers/quake_provider.dart
++++ b/lib/providers/quake_provider.dart
+@@ -182,17 +182,20 @@ class ActiveWarning {
+     estimatedIntensity = newIntensity;
+   }
+ 
+-  /// 获取过期时间（秒）
+-  ///
+-  /// 参考 kanameishi 的过期策略：
+-  /// - 取消报：20秒
++  /// 获取过期时间（秒），与 unified_event_policy.rs timeout() 一致：
++  /// - 取消报：180 秒
+   /// - 警报级 (isWarn)：max(震级, 6) * 60 秒
+   /// - 普通：max(震级, 3) * 60 秒
++  /// - 深度 >= 150 km：至少 400 秒
+   int get timeoutSeconds {
+-    if (event.isCanceled) return 20;
++    if (event.isCanceled) return eewCanceledDisplaySeconds;
+     final mag = event.magnitude;
+-    if (event.isWarn) return ((mag > 6 ? mag : 6) * 60).ceil();
+-    return ((mag > 3 ? mag : 3) * 60).ceil();
++    final seconds = event.isWarn
++        ? ((mag > 6 ? mag : 6) * 60).ceil()
++        : ((mag > 3 ? mag : 3) * 60).ceil();
++    return event.depth >= eewDeepDepthKm && seconds < eewDeepMinDisplaySeconds
++        ? eewDeepMinDisplaySeconds
++        : seconds;
+   }
+ }
+ 
+diff --git a/native/station_core/src/unified_event_policy.rs b/native/station_core/src/unified_event_policy.rs
+index 48b75ef..41a027e 100644
+--- a/native/station_core/src/unified_event_policy.rs
++++ b/native/station_core/src/unified_event_policy.rs
+@@ -1683,11 +1683,29 @@ pub fn observed_revision(a: &Value, bv: &Value) -> bool {
+         })
+     })
+ }
++/// A cancelled EEW stays visible long enough to be noticed (EQMonitor uses
++/// the same 180 s); measured from its arrival, as before.
++pub const EEW_CANCELED_DISPLAY_SECONDS: i64 = 180;
++/// Deep earthquakes are felt over wide areas: keep their EEW at least this long.
++pub const EEW_DEEP_MIN_DISPLAY_SECONDS: i64 = 400;
++pub const EEW_DEEP_DEPTH_KM: f64 = 150.0;
++
++fn eew_deep_floor(e: &Value, seconds: i64) -> i64 {
++    if n(e, "depth") >= EEW_DEEP_DEPTH_KM {
++        seconds.max(EEW_DEEP_MIN_DISPLAY_SECONDS)
++    } else {
++        seconds
++    }
++}
++
+ pub fn timeout(e: &Value) -> i64 {
+     if b(e, "isCanceled") {
+-        20
++        EEW_CANCELED_DISPLAY_SECONDS
+     } else {
+-        (n(e, "magnitude").max(if b(e, "isWarn") { 6.0 } else { 3.0 }) * 60.0).ceil() as i64
++        eew_deep_floor(
++            e,
++            (n(e, "magnitude").max(if b(e, "isWarn") { 6.0 } else { 3.0 }) * 60.0).ceil() as i64,
++        )
+     }
+ }
+ pub fn duration(e: &Value) -> i64 {
+@@ -1701,12 +1719,15 @@ pub fn duration(e: &Value) -> i64 {
+         60
+     } else if b(e, "isEew") {
+         if b(e, "isCanceled") {
+-            20
++            EEW_CANCELED_DISPLAY_SECONDS
+         } else {
+-            n(e, "magnitude")
+-                .max(if b(e, "isWarn") { 6.0 } else { 3.0 })
+-                .ceil() as i64
+-                * 60
++            eew_deep_floor(
++                e,
++                n(e, "magnitude")
++                    .max(if b(e, "isWarn") { 6.0 } else { 3.0 })
++                    .ceil() as i64
++                    * 60,
++            )
+         }
+     } else {
+         let m = n(e, "magnitude");
+@@ -1812,3 +1833,29 @@ pub fn remaining(
+     }
+     total - elapsed(e, now, source_now, offset, show_stale)
+ }
++
++#[cfg(test)]
++mod eew_lifetime_tests {
++    use super::*;
++    use serde_json::json;
++
++    #[test]
++    fn canceled_and_deep_eew_lifetimes() {
++        let base = |m: f64, depth: f64, warn: bool, canceled: bool| {
++            json!({"isEew":true,"magnitude":m,"depth":depth,"isWarn":warn,"isCanceled":canceled})
++        };
++        // Unchanged magnitude scaling for shallow events.
++        assert_eq!(timeout(&base(5.0, 10.0, false, false)), 300);
++        assert_eq!(duration(&base(5.0, 10.0, false, false)), 300);
++        assert_eq!(timeout(&base(7.2, 30.0, true, false)), 432);
++        assert_eq!(duration(&base(7.2, 30.0, true, false)), 480);
++        // Cancelled: 180 s from arrival (was 20 s).
++        assert_eq!(timeout(&base(5.0, 10.0, false, true)), 180);
++        assert_eq!(duration(&base(5.0, 10.0, false, true)), 180);
++        // Deep (>= 150 km): at least 400 s; larger magnitude scaling still wins.
++        assert_eq!(timeout(&base(4.0, 150.0, false, false)), 400);
++        assert_eq!(duration(&base(4.0, 400.0, false, false)), 400);
++        assert_eq!(timeout(&base(4.0, 149.9, false, false)), 240);
++        assert_eq!(timeout(&base(7.5, 500.0, true, false)), 450);
++    }
++}
