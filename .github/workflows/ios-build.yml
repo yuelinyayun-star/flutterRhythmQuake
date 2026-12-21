@@ -34,7 +34,11 @@ jobs:
             https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
       - name: Resolve dependencies
-        run: flutter pub get
+        # pubspec.lock records the pub.flutter-io.cn mirror. Point it at pub.dev
+        # (same packages and hashes) so the locked versions are kept exactly.
+        run: |
+          sed -i.bak 's#https://pub.flutter-io.cn#https://pub.dev#' pubspec.lock
+          flutter pub get --enforce-lockfile
       - name: Build iOS (no codesign)
         run: flutter build ios --release --no-codesign --dart-define=RQ_EDITION=public
       - name: Save unsigned Runner.app
