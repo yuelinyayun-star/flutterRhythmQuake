@@ -37,12 +37,7 @@ import '../widgets/ui/volcano_sidebar_panel.dart';
 import '../widgets/ui/local_eew_sidebar_panel.dart';
 import '../widgets/ui/ui_runtime_flags.dart';
 import '../widgets/ui/ui_scale.dart';
-import '../mobile/shell/alert_tab_linker.dart';
-import '../mobile/shell/mobile_shell.dart';
-import '../mobile/live/live_overlay.dart';
-import '../mobile/reports/report_actions.dart';
-import '../mobile/reports/reports_page.dart';
-import '../mobile/state/mobile_feed_scope.dart';
+import '../widgets/ui/mobile_sections.dart';
 import '../widgets/ui/mobile_weather_home.dart';
 import '../widgets/ui/desktop_weather_home.dart';
 import '../widgets/ui/weather_home_bento.dart';
@@ -105,8 +100,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
   final ValueNotifier<bool> _historyDrawerOpen = ValueNotifier(false);
   bool _showInfoDrawer = true;
   bool _cmaWeatherLayoutEnabled = false;
-  MobileTab _mobileTab = MobileTab.live;
-  final MobileShellController _mobileShell = MobileShellController();
+  MobileSection _mobileSection = MobileSection.seismic;
   bool _mobileWeatherMapOpen = false;
   bool _desktopWeatherOpen = false;
   final _weatherPlayback = WeatherPlaybackController();
@@ -115,7 +109,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
   MapViewport _mobileMapViewport = MapViewport.seismic;
   // The desktop top bar needs current weather even with its right panel closed.
   bool get _weatherVisible =>
-      _cmaWeatherLayoutEnabled || _mobileTab == MobileTab.weather;
+      _cmaWeatherLayoutEnabled || _mobileSection == MobileSection.weather;
   bool _sideInfoSettingLoaded = false;
   bool _sideInfoAutoShowBeta = true;
   bool get _tsunamiSidebarVisible =>
@@ -359,9 +353,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
           ? _mobileMapViewport
           : MapViewport.weather,
       visible:
-          !UiScale.isPhone(context) ||
-          _mobileTab == MobileTab.live ||
-          _mobileTab == MobileTab.weather,
+          !UiScale.isPhone(context) || _mobileSection != MobileSection.settings,
     );
   }
 
@@ -417,7 +409,6 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
 
   @override
   void dispose() {
-    _mobileShell.dispose();
     _advisoryLifecycle?.dispose();
     RuntimeRenderingProbe.unbind(this);
     UiRuntimeFlags.tsunamiSidebarVisibleNotifier.removeListener(
@@ -515,6 +506,8 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
               ),
             ),
 
+            if (isPhone && _mobileSection == MobileSection.seismic)
+              const SourceDashboard(mobile: true),
 
             // 2. 顶部状态栏
             if (desktopSeismic)
@@ -605,7 +598,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
               ),
 
             if (desktopSeismic ||
-                isPhone && _mobileTab == MobileTab.live)
+                isPhone && _mobileSection == MobileSection.seismic)
               const _NiedHypCurveOverlay(),
 
             // 6. 功能按钮
@@ -625,7 +618,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
             if (isPhone)
               Positioned.fill(
                 child: Offstage(
-                  offstage: _mobileTab != MobileTab.live,
+                  offstage: _mobileSection != MobileSection.seismic,
                   child: Stack(children: _buildPhoneOverlays(context)),
                 ),
               ),
@@ -645,37 +638,27 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
     return Stack(
       children: [
         if (isPhone)
-          MobileFeedScope(
-            builder: (context) => AlertTabLinker(
-              controller: _mobileShell,
-              child: MobileShell(
-                controller: _mobileShell,
-                reportsBadge: context.read<ReportFeedModel>().unread,
-                live: mapPage,
-                reportsBuilder: (_) => ReportsPage(
-                  actions: MobileReportActions.app(_mobileShell),
-                ),
-                weather: _buildPhoneWeather(context),
-                weatherMapVisible: _mobileWeatherMapOpen,
-                onWeatherMapBack: () =>
-                    setState(() => _mobileWeatherMapOpen = false),
-                onTabChanged: (tab) {
-                  setState(() {
-                    _mobileTab = tab;
-                    _mobileWeatherMapOpen = false;
-                    if (tab == MobileTab.live || tab == MobileTab.weather) {
-                      _mobileMapViewport = tab == MobileTab.weather
-                          ? MapViewport.weather
-                          : MapViewport.seismic;
-                    }
-                  });
-                  _syncMobileMapViewport();
-                  _syncLocalWeatherActivity();
-                },
-                settingsBuilder: (onBack) =>
-                    SettingsPage(onBack: onBack, contentTopInset: 8),
-              ),
-            ),
+          MobileSectionHost(
+            seismic: mapPage,
+            weather: _buildPhoneWeather(context),
+            weatherMapVisible: _mobileWeatherMapOpen,
+            onWeatherMapBack: () =>
+                setState(() => _mobileWeatherMapOpen = false),
+            onSectionChanged: (section) {
+              setState(() {
+                _mobileSection = section;
+                _mobileWeatherMapOpen = false;
+                if (section != MobileSection.settings) {
+                  _mobileMapViewport = section == MobileSection.weather
+                      ? MapViewport.weather
+                      : MapViewport.seismic;
+                }
+              });
+              _syncMobileMapViewport();
+              _syncLocalWeatherActivity();
+            },
+            settingsBuilder: (onBack) =>
+                SettingsPage(onBack: onBack, contentTopInset: 66),
           )
         else
           // Only the two separate 8px right panels join this group.
@@ -710,16 +693,30 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
   }
 
   List<Widget> _buildPhoneOverlays(BuildContext context) {
-    final provider = context.read<QuakeProvider>();
     return [
       Positioned.fill(
-        child: LiveOverlay(
-          stations: ValueListenableBuilder<StationSummaryData>(
-            valueListenable: _stationDataNotifier,
-            builder: (context, data, _) =>
-                StationDashboard(data: data, phoneMode: true),
+        child: MobileSeismicOverlays(
+          stations: Tooltip(
+            message: '数据源状态',
+            child: GestureDetector(
+              onTap: () => showDialog<void>(
+                context: context,
+                builder: (context) => Dialog(
+                  backgroundColor: const Color(0xDD141416),
+                  child: SizedBox(
+                    height: MediaQuery.sizeOf(context).height * .6,
+                    child: _buildPhoneStatusTab(context, (v) => v),
+                  ),
+                ),
+              ),
+              child: ValueListenableBuilder<StationSummaryData>(
+                valueListenable: _stationDataNotifier,
+                builder: (context, data, _) =>
+                    StationDashboard(data: data, phoneMode: true),
+              ),
+            ),
           ),
-          infoPanel: ValueListenableBuilder<StationSummaryData>(
+          sidebar: ValueListenableBuilder<StationSummaryData>(
             valueListenable: _stationDataNotifier,
             builder: (context, data, _) =>
                 ValueListenableBuilder<JmaLpgmBulletin?>(
@@ -731,23 +728,14 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
                       ),
                 ),
           ),
-          onOpenSources: () => showDialog<void>(
-            context: context,
-            builder: (context) => Dialog(
-              backgroundColor: const Color(0xDD141416),
-              child: SizedBox(
-                height: MediaQuery.sizeOf(context).height * .6,
-                child: _buildPhoneStatusTab(context, (v) => v),
-              ),
+          events: AlertModule(
+            layoutBuilder: (content, strip) => MobileEventListLayout(
+              alert: content,
+              divider: strip,
+              list: const EqlistPanel(embedded: true),
+              actions: _buildPhoneActions(context),
             ),
           ),
-          onRecenter: () =>
-              context.read<MapStateProvider>().moveToSystemDefaultView(),
-          onOpenHistory: () => _scaffoldKey.currentState?.openDrawer(),
-          sourceRevision: provider.sourceStatusListenable,
-          connectedSources: () => provider.sourceStatuses.values
-              .where((status) => status == SourceStatus.connected)
-              .length,
         ),
       ),
     ];
@@ -857,7 +845,7 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
           );
         return MobileWeatherHome(
           minuteRain: minuteRain,
-          sectionTopInset: 8,
+          sectionTopInset: MobileSectionHost.contentTopInset,
           state: china ? state : const ChinaWeatherHourlyState(),
           mapVisible: _mobileWeatherMapOpen,
           mapOverlay: map,
@@ -920,6 +908,65 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
                 ),
         );
       },
+    );
+  }
+
+  Widget _buildPhoneActions(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _buildPhoneActionButton(
+          context,
+          icon: Icons.my_location,
+          tooltip: '回到中心',
+          onPressed: () =>
+              context.read<MapStateProvider>().moveToSystemDefaultView(),
+        ),
+        const SizedBox(width: 7),
+        _buildPhoneActionButton(
+          context,
+          icon: Icons.history,
+          tooltip: '查看历史',
+          onPressed: () => _scaffoldKey.currentState?.openDrawer(),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildPhoneActionButton(
+    BuildContext context, {
+    required IconData icon,
+    required VoidCallback onPressed,
+    String? tooltip,
+    Color color = Colors.blueAccent,
+    double? buttonSize,
+    double? iconSize,
+  }) {
+    final scale = UiScale.phone(context);
+    double s(double value) => value * scale;
+    final resolvedButtonSize = buttonSize ?? s(36);
+    final resolvedIconSize = iconSize ?? s(20);
+    return Tooltip(
+      message: tooltip ?? '',
+      child: RepaintBoundary(
+        child: ClipOval(
+          child: BackdropFilter(
+            filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+            child: Material(
+              color: const Color(0xD01A1A1A),
+              shape: const CircleBorder(),
+              child: InkWell(
+                onTap: onPressed,
+                customBorder: const CircleBorder(),
+                child: SizedBox.square(
+                  dimension: resolvedButtonSize,
+                  child: Icon(icon, color: color, size: resolvedIconSize),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 
