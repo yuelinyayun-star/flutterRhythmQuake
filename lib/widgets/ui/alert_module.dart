@@ -179,7 +179,9 @@ class _AlertModuleState extends State<AlertModule> {
             final focusedInfo =
                 followEew && provider.mobileEewDisplayEvent?.isEew == false;
             final pageIndicator =
-                !focusedInfo && pageItemCount > _unifiedPageSize
+                !widget.informationOnly &&
+                    !focusedInfo &&
+                    pageItemCount > _unifiedPageSize
                 ? '${_unifiedPageIndex + 1}/${_unifiedPageCount(pageItemCount)}'
                 : null;
             if (widget.layoutBuilder != null) {
@@ -210,6 +212,12 @@ class _AlertModuleState extends State<AlertModule> {
       Object.hashAll(unifiedEvents.map((event) => event.hashCode)),
       provider.currentUnifiedIndex,
       provider.mobileCameraDisplayEvent?.hashCode,
+      widget.informationOnly
+          ? Object.hash(
+              provider.historyInfoDisplayEvent?.hashCode,
+              identityHashCode(provider.selectedInformationMapEvent),
+            )
+          : 0,
       Object.hashAll(provider.cameraSourceDisplayKeys),
       _unifiedPageSize,
       provider.currentEvent?.hashCode,
@@ -275,10 +283,34 @@ class _AlertModuleState extends State<AlertModule> {
     );
   }
 
+  /// The earthquake the phone information view has selected (layer C,
+  /// written to the map selection by SeismicFeed). Never an EEW: the
+  /// information view must not follow the live camera.
+  UnifiedQuakeData? _selectedInformation(QuakeProvider provider) {
+    final selected = provider.selectedInformationMapEvent;
+    if (selected != null && !selected.isEew) {
+      return provider.associatedJmaInformationFor(selected);
+    }
+    final row = provider.historyInfoDisplayEvent;
+    return row == null || row.isEew ? null : row;
+  }
+
   Widget _buildAlertContent(
     QuakeProvider provider,
     List<UnifiedQuakeData> sourceUnified,
   ) {
+    if (widget.informationOnly) {
+      _stopUnifiedPageTimer();
+      _syncFlashController(false);
+      final selected = _selectedInformation(provider);
+      if (selected == null) return _buildStandbyState(context, provider);
+      return SizedBox(
+        width: _s(420, context),
+        child: _buildCardColumn([
+          selected,
+        ], _compactUnifiedSlotHeight(context)),
+      );
+    }
     final hasUnified =
         _displayEvents(provider).isNotEmpty || sourceUnified.isNotEmpty;
 

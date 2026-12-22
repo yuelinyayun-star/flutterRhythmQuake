@@ -3844,7 +3844,10 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   ) {
     final scope = seismicMapScope.value;
     if (scope != null && scope.showsTsunami) return const [];
-    final selected = scope == null || scope.showsInformation
+    final selected = scope == null
+        ? provider.selectedInformationMapEvent
+        : scope.showsInformation &&
+              provider.selectedInformationMapEvent?.isEew == false
         ? provider.selectedInformationMapEvent
         : null;
     if (selected != null && InformationEventFillLayer.supports(selected)) {
