@@ -61,6 +61,12 @@ bool isForeignInformation(UnifiedQuakeData event) {
 
 InformationFragmentKind informationFragmentKind(UnifiedQuakeData event) {
   if (event.isCanceled) return InformationFragmentKind.cancel;
+  return informationContentKind(event);
+}
+
+/// The kind a telegram belongs to, ignoring cancellation: a cancel telegram
+/// cancels the fragments of this kind (KEVi, plan 5-1 #3).
+InformationFragmentKind informationContentKind(UnifiedQuakeData event) {
   if (event.isJmaLpgm) return InformationFragmentKind.lpgm;
   if (_jmaInformationSources.contains(event.source)) {
     final t = _jmaTelegram(event);
@@ -88,6 +94,20 @@ InformationFragmentKind informationFragmentKind(UnifiedQuakeData event) {
   return event.reviewType == 'automatic'
       ? InformationFragmentKind.preliminary
       : InformationFragmentKind.hypocenterAndIntensity;
+}
+
+/// 訂正報 (plan 5-1 #3): Wolfx `report.status == corrected`, P2P
+/// `issue.correct` other than None, or a title marked 訂正.
+bool isCorrectionInformation(UnifiedQuakeData event) {
+  final raw = event.sourcePayload;
+  final report = raw?['report'];
+  if (report is Map && report['status'] == 'corrected') return true;
+  final issue = raw?['issue'];
+  final correct = issue is Map ? issue['correct'] : null;
+  if (correct is String && correct.isNotEmpty && correct != 'None') {
+    return true;
+  }
+  return event.titleText.contains('訂正');
 }
 
 /// One earthquake in the information list: the list bucket and the
@@ -132,6 +152,9 @@ class InformationUpdateTracker {
   final _seenKeys = <InformationKey>{};
   bool _primed = false;
 
+  /// What the first call found: it feeds the event store, never selects.
+  List<UnifiedQuakeData> primed = const [];
+
   static String signature(UnifiedQuakeData event) {
     final time =
         event.reportTime ?? event.originTime ?? event.arrivedAt ?? DateTime(0);
@@ -164,6 +187,7 @@ class InformationUpdateTracker {
     if (!_primed) {
       _primed = true;
       _seenKeys.addAll(changed.map(informationKey));
+      primed = changed;
       return const [];
     }
     changed.sort((a, b) {
@@ -212,10 +236,15 @@ class SelectedEarthquake {
     return key != latest;
   }
 
-  /// Rule 2 (and rule 1 when the selected earthquake was cancelled).
-  bool apply(InformationUpdate update, {InformationKey? latest}) {
+  /// Rule 2, and rule 1 once every fragment of the selected earthquake is
+  /// cancelled ([eventCanceled]). A cancel never selects (KEVi).
+  bool apply(
+    InformationUpdate update, {
+    InformationKey? latest,
+    bool eventCanceled = false,
+  }) {
     if (update.kind == InformationFragmentKind.cancel) {
-      if (update.key != _key) return false;
+      if (update.key != _key || !eventCanceled) return false;
       _key = latest == update.key ? null : latest;
       _origin = _key == null ? null : SelectionOrigin.latest;
       return true;
@@ -258,9 +287,10 @@ bool isPairedWithLiveEew(
   Iterable<UnifiedQuakeData> liveEews, {
   Set<String> admittedSources = eewPairedInformationSourcesBeforeGate,
 }) {
-  if (!update.selects || update.kind == InformationFragmentKind.lpgm) {
-    return false;
-  }
+  // Plan 6-5 excludes only 遠地噴火 / その他 (kind `other`, never selects).
+  // 遠地地震 is excluded here only as the stand-in for the same-earthquake
+  // distance filter until Codex merges handoff patch 01.
+  if (!update.selects) return false;
   final source = update.event.source;
   if (!admittedSources.contains(source)) return false;
   if (isForeignInformation(update.event)) return false;
@@ -269,4 +299,145 @@ bool isPairedWithLiveEew(
         !eew.isCanceled &&
         (eewInformationPairs[eew.source]?.contains(source) ?? false),
   );
+}
+
+/// One telegram of an earthquake (plan 5-1 #2).
+class InformationFragment {
+  InformationFragment(this.kind, this.event);
+
+  /// Never [InformationFragmentKind.cancel].
+  final InformationFragmentKind kind;
+  final UnifiedQuakeData event;
+  bool canceled = false;
+  bool corrected = false;
+
+  bool get isValid => !canceled && !corrected;
+}
+
+/// An earthquake assembled from its fragments (KEVi's EarthquakeEvent).
+class EarthquakeInformationEvent {
+  EarthquakeInformationEvent(this.key);
+
+  final InformationKey key;
+  final fragments = <InformationFragment>[];
+  final _seen = <String>{};
+
+  Iterable<InformationFragment> get _valid => fragments.where((f) => f.isValid);
+
+  /// The whole earthquake is cancelled only when every fragment is.
+  bool get isCanceled =>
+      fragments.isNotEmpty && fragments.every((f) => f.canceled);
+
+  /// 速報: an intensity flash without hypocenter-and-intensity details yet.
+  bool get isPreliminary {
+    final kinds = _valid.map((f) => f.kind).toSet();
+    return kinds.contains(InformationFragmentKind.preliminary) &&
+        !kinds.contains(InformationFragmentKind.hypocenterAndIntensity);
+  }
+
+  /// 遠地: built from 遠地地震に関する情報.
+  bool get isForeign => _valid.any((f) => isForeignInformation(f.event));
+
+  /// The KEVi rule from 5-1 #5: an event with a hypocenter but no
+  /// intensity fragment is not kept in KEVi's history.
+  bool get hasIntensity => _valid.any(
+    (f) =>
+        f.kind == InformationFragmentKind.preliminary ||
+        f.kind == InformationFragmentKind.hypocenterAndIntensity,
+  );
+
+  /// Applies one telegram. Returns false for an exact duplicate.
+  bool add(UnifiedQuakeData event) {
+    final signature =
+        '${InformationUpdateTracker.signature(event)}:'
+        '${informationFragmentKind(event).name}';
+    if (!_seen.add(signature)) return false;
+    if (event.isCanceled) {
+      final kind = informationContentKind(event);
+      for (final f in fragments) {
+        if (f.kind == kind) f.canceled = true;
+      }
+      return true;
+    }
+    final kind = informationContentKind(event);
+    if (isCorrectionInformation(event)) {
+      for (final f in fragments.reversed) {
+        if (f.kind == kind && f.isValid) {
+          f.corrected = true;
+          break;
+        }
+      }
+    }
+    fragments.add(InformationFragment(kind, event));
+    return true;
+  }
+
+  /// The event content: each valid fragment applied in order (5-1 #4).
+  /// Tsunami bulletins may supply the hypocenter ([tsunamiHypocenter]).
+  UnifiedQuakeData? compose({
+    ({double lat, double lng, double? magnitude, double? depth, String name})?
+    tsunamiHypocenter,
+  }) {
+    final valid = _valid.toList();
+    if (valid.isEmpty) {
+      return fragments.isEmpty ? null : fragments.last.event;
+    }
+    var result = valid.last.event;
+    String? maxIntensity;
+    String? warnArea;
+    UnifiedQuakeData? hypocenter;
+    for (final f in valid) {
+      switch (f.kind) {
+        case InformationFragmentKind.preliminary:
+          maxIntensity = f.event.maxIntensity;
+          if (f.event.warnArea.isNotEmpty) warnArea = f.event.warnArea;
+        case InformationFragmentKind.hypocenter:
+        case InformationFragmentKind.hypocenterUpdate:
+          hypocenter = f.event;
+        case InformationFragmentKind.hypocenterAndIntensity:
+          hypocenter = f.event;
+          maxIntensity = f.event.maxIntensity;
+          if (f.event.warnArea.isNotEmpty) warnArea = f.event.warnArea;
+        case InformationFragmentKind.lpgm:
+        case InformationFragmentKind.cancel:
+        case InformationFragmentKind.other:
+          break;
+      }
+    }
+    final h = hypocenter;
+    final t = tsunamiHypocenter;
+    result = result.copyWith(
+      maxIntensity: maxIntensity,
+      warnArea: warnArea,
+      hypocenter: h?.hypocenter ?? (t?.name.isNotEmpty == true ? t!.name : null),
+      magnitude: h?.magnitude ?? t?.magnitude,
+      depth: h?.depth ?? t?.depth,
+      depthText: h?.depthText,
+      lat: h?.lat ?? t?.lat,
+      lng: h?.lng ?? t?.lng,
+      originTime: h?.originTime,
+      isCanceled: isCanceled,
+    );
+    return result;
+  }
+}
+
+/// Layer B's event store: every information telegram seen this session,
+/// merged per earthquake (KEVi). The list rows stay the existing
+/// `historyBySource` (plan 5-3); this store gives the selected earthquake
+/// its assembled content and cancel/correction state.
+class EarthquakeInformationStore {
+  final events = <InformationKey, EarthquakeInformationEvent>{};
+
+  EarthquakeInformationEvent apply(InformationUpdate update) {
+    final event = events.putIfAbsent(
+      update.key,
+      () => EarthquakeInformationEvent(update.key),
+    );
+    event.add(update.event);
+    return event;
+  }
+
+  EarthquakeInformationEvent? operator [](InformationKey? key) =>
+      key == null ? null : events[key];
 }

@@ -39,6 +39,8 @@ class AlertModule extends StatefulWidget {
     this.informationOnly = false,
     this.sourceEstimationOnly = false,
     this.showStandby = true,
+    this.informationEvent,
+    this.informationListenable,
   });
 
   final Widget Function(Widget content, Widget bottomStrip)? layoutBuilder;
@@ -55,6 +57,13 @@ class AlertModule extends StatefulWidget {
   /// card (or the weather alarm) when there is no source card. The live
   /// view turns it off while its EEW card is shown.
   final bool showStandby;
+
+  /// With [informationOnly]: the selected earthquake of the information
+  /// view (SeismicFeed layer C, KEVi rules), read at each build.
+  final UnifiedQuakeData? Function()? informationEvent;
+
+  /// Notifies when [informationEvent] may have changed.
+  final Listenable? informationListenable;
 
   @override
   State<AlertModule> createState() => _AlertModuleState();
@@ -142,6 +151,17 @@ class _AlertModuleState extends State<AlertModule> {
   }
 
   Widget _buildModule(BuildContext context) {
+    final listenable = widget.informationListenable;
+    if (listenable != null) {
+      return ListenableBuilder(
+        listenable: listenable,
+        builder: (context, _) => _buildProviderModule(context),
+      );
+    }
+    return _buildProviderModule(context);
+  }
+
+  Widget _buildProviderModule(BuildContext context) {
     return Selector<QuakeProvider, int>(
       selector: (context, provider) => _alertUiSignature(provider),
       builder: (context, signature, child) {
@@ -221,7 +241,7 @@ class _AlertModuleState extends State<AlertModule> {
       widget.informationOnly
           ? Object.hash(
               provider.historyInfoDisplayEvent?.hashCode,
-              identityHashCode(provider.selectedInformationMapEvent),
+              widget.informationEvent?.call()?.hashCode,
             )
           : 0,
       Object.hashAll(provider.cameraSourceDisplayKeys),
@@ -289,16 +309,11 @@ class _AlertModuleState extends State<AlertModule> {
     );
   }
 
-  /// The earthquake the phone information view has selected (layer C,
-  /// written to the map selection by SeismicFeed). Never an EEW: the
-  /// information view must not follow the live camera.
+  /// The earthquake the phone information view has selected (layer C).
+  /// Never an EEW, and never the desktop carousel focus.
   UnifiedQuakeData? _selectedInformation(QuakeProvider provider) {
-    final selected = provider.selectedInformationMapEvent;
-    if (selected != null && !selected.isEew) {
-      return provider.associatedJmaInformationFor(selected);
-    }
-    final row = provider.historyInfoDisplayEvent;
-    return row == null || row.isEew ? null : row;
+    final selected = widget.informationEvent?.call();
+    return selected == null || selected.isEew ? null : selected;
   }
 
   Widget _buildAlertContent(
@@ -309,7 +324,8 @@ class _AlertModuleState extends State<AlertModule> {
       _stopUnifiedPageTimer();
       _syncFlashController(false);
       final selected = _selectedInformation(provider);
-      if (selected == null) return _buildStandbyState(context, provider);
+      // No EEW placeholder here: "no active EEW" belongs to the live view.
+      if (selected == null) return const SizedBox.shrink();
       return SizedBox(
         width: _s(420, context),
         child: _buildCardColumn([

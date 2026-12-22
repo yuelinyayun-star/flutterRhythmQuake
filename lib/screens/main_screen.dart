@@ -742,10 +742,11 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
   }
 
   List<Widget> _buildPhoneOverlays(BuildContext context) {
+    final feed = _phoneSeismicFeed(context);
     return [
       Positioned.fill(
         child: MobileSeismicViews(
-          feed: _phoneSeismicFeed(context),
+          feed: feed,
           provider: context.read<QuakeProvider>(),
           stations: Tooltip(
             message: '数据源状态',
@@ -786,6 +787,8 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
           actions: _buildPhoneActions(context),
           information: AlertModule(
             informationOnly: true,
+            informationEvent: () => feed.selectedInformationEvent,
+            informationListenable: feed,
             layoutBuilder: (content, strip) => MobileEventListLayout(
               alert: content,
               divider: strip,
@@ -1189,13 +1192,16 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
       switch (view) {
         SeismicView.live =>
           key == _infoPageLocalEew || key == _infoPageNied || key == _infoPageSnet,
-        SeismicView.information =>
-          key == _infoPageCmt ||
-              key == _infoPageVolcano ||
-              key == _infoPageJmaLpgm ||
-              key == _infoPageJmaMegaquakeNankai ||
-              key == _infoPageJmaMegaquakeHokkaido,
-        SeismicView.tsunami => false,
+        // Plan section 8: CMT and LPGM belong to the selected earthquake;
+        // megaquake advisories and volcano bulletins are "other
+        // information" in ②'s list with their own detail page.
+        SeismicView.information => key == _infoPageCmt || key == _infoPageJmaLpgm,
+        SeismicView.tsunami =>
+          key == _infoPageJmaTsunami ||
+              key == _infoPageNmefcTsunami ||
+              key == _infoPagePtwcTsunami ||
+              key == _infoPageNtwcTsunami ||
+              key == _infoPageIncoisTsunami,
       };
 
   Widget _buildRightInfoDrawer({bool Function(String key)? include}) {

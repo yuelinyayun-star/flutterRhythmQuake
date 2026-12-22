@@ -57,7 +57,13 @@ class OtherInformationStrip extends StatelessWidget {
                 ),
               ),
               for (final item in list.take(maxRows))
-                OtherInformationTile(item: item, scale: scale),
+                OtherInformationTile(
+                  item: item,
+                  scale: scale,
+                  list: items is OtherInformationList
+                      ? items as OtherInformationList
+                      : null,
+                ),
               if (list.length > maxRows)
                 TextButton(
                   onPressed: () => Navigator.of(context).push<void>(
@@ -79,21 +85,42 @@ class OtherInformationStrip extends StatelessWidget {
 }
 
 class OtherInformationTile extends StatelessWidget {
-  const OtherInformationTile({super.key, required this.item, this.scale = 1});
+  const OtherInformationTile({
+    super.key,
+    required this.item,
+    this.scale = 1,
+    this.list,
+  });
 
   final OtherInformationItem item;
   final double scale;
 
+  /// Supplies the "new" mark; opening the detail clears it.
+  final OtherInformationList? list;
+
   @override
   Widget build(BuildContext context) {
+    final unseen = list?.unseen;
+    if (unseen == null) return _tile(context, false);
+    return ValueListenableBuilder<Set<String>>(
+      valueListenable: unseen,
+      builder: (context, set, _) =>
+          _tile(context, set.contains(item.signature)),
+    );
+  }
+
+  Widget _tile(BuildContext context, bool isNew) {
     final color = Color(item.color);
     return InkWell(
       key: ValueKey('other-information-${item.key}'),
-      onTap: () => Navigator.of(context).push<void>(
-        MaterialPageRoute(
-          builder: (_) => OtherInformationDetailPage(item: item),
-        ),
-      ),
+      onTap: () {
+        list?.markSeen(item);
+        Navigator.of(context).push<void>(
+          MaterialPageRoute(
+            builder: (_) => OtherInformationDetailPage(item: item),
+          ),
+        );
+      },
       child: Padding(
         padding: EdgeInsets.symmetric(
           horizontal: 10 * scale,
@@ -121,6 +148,25 @@ class OtherInformationTile extends StatelessWidget {
               ),
             ),
             SizedBox(width: 8 * scale),
+            if (isNew) ...[
+              Container(
+                key: const ValueKey('other-information-new'),
+                padding: EdgeInsets.symmetric(horizontal: 4 * scale),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFFF5252),
+                  borderRadius: BorderRadius.circular(3 * scale),
+                ),
+                child: Text(
+                  '新',
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 9 * scale,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+              SizedBox(width: 6 * scale),
+            ],
             Expanded(
               child: Text(
                 item.title,
@@ -252,7 +298,13 @@ class _OtherInformationAllPage extends StatelessWidget {
       valueListenable: items,
       builder: (context, list, _) => ListView(
         children: [
-          for (final item in list) OtherInformationTile(item: item),
+          for (final item in list)
+            OtherInformationTile(
+              item: item,
+              list: items is OtherInformationList
+                  ? items as OtherInformationList
+                  : null,
+            ),
         ],
       ),
     ),

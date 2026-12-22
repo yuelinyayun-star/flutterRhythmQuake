@@ -1,5 +1,6 @@
 import '../../state/seismic_view_settings_store.dart';
 import '../../state/seismic_view_controller.dart' show SeismicViewSettings;
+import '../../state/information_trigger.dart';
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui';
@@ -4253,8 +4254,104 @@ class _SettingsPageState extends State<SettingsPage>
         value: (s) => s.switchOnTsunamiUpdate,
         onChanged: (v) => SeismicViewSettingsStore.update(tsunami: v),
       ),
+      const _SettingsDivider(),
+      _buildInformationTriggerEntry(),
+      const _SettingsDivider(),
+      ..._buildSeismicViewTimes(),
     ];
   }
+
+  /// Plan 6-3: the switcher's times, editable.
+  List<Widget> _buildSeismicViewTimes() {
+    Widget row({
+      required String title,
+      required String subtitle,
+      required IconData icon,
+      required Duration Function(SeismicViewSettings s) value,
+      required List<int> seconds,
+      required String Function(int s) label,
+      required void Function(Duration d) onChanged,
+    }) => ValueListenableBuilder<SeismicViewSettings>(
+      valueListenable: SeismicViewSettingsStore.notifier,
+      builder: (context, settings, _) {
+        final current = value(settings).inSeconds;
+        return _buildSettingRow(
+          title: title,
+          subtitle: subtitle,
+          leading: icon,
+          control: Align(
+            alignment: Alignment.centerRight,
+            child: _buildDropdown<int>(
+              width: 110,
+              value: current,
+              options: [
+                for (final v in {...seconds, current}.toList()..sort())
+                  _SelectOption(v, label(v)),
+              ],
+              onChanged: (v) {
+                if (v != null) onChanged(Duration(seconds: v));
+              },
+            ),
+          ),
+        );
+      },
+    );
+    String secondsLabel(int v) => '$v 秒';
+    String minutesLabel(int v) =>
+        v % 60 == 0 ? '${v ~/ 60} 分钟' : '$v 秒';
+    return [
+      row(
+        title: '手动切换后保持',
+        subtitle: '期间只有预警新报、升级和海啸警报级能切走画面',
+        icon: Icons.pan_tool_alt_outlined,
+        value: (s) => s.manualHold,
+        seconds: const [30, 60, 120, 300],
+        label: secondsLabel,
+        onChanged: (d) => SeismicViewSettingsStore.update(manualHold: d),
+      ),
+      const _SettingsDivider(),
+      row(
+        title: '其他预警回到主卡',
+        subtitle: '左右滑到其他预警后，放着不动多久回到主卡',
+        icon: Icons.swipe_outlined,
+        value: (s) => s.returnToPrimary,
+        seconds: const [5, 8, 15, 30],
+        label: secondsLabel,
+        onChanged: (d) => SeismicViewSettingsStore.update(returnToPrimary: d),
+      ),
+      const _SettingsDivider(),
+      row(
+        title: '海啸解除后保留入口',
+        subtitle: '解除后「海啸」入口保留多久，用来查看已解除状态',
+        icon: Icons.waves_outlined,
+        value: (s) => s.tsunamiEntryAfterClear,
+        seconds: const [300, 600, 1800, 3600],
+        label: minutesLabel,
+        onChanged: (d) =>
+            SeismicViewSettingsStore.update(tsunamiEntryAfterClear: d),
+      ),
+    ];
+  }
+
+  Widget _buildInformationTriggerEntry() => _buildSettingRow(
+    title: '情报切换条件',
+    subtitle: '哪些情报类型、来源和震度会切到「情报」',
+    leading: Icons.tune,
+    control: Align(
+      alignment: Alignment.centerRight,
+      child: IconButton(
+        icon: const Icon(Icons.chevron_right, color: Colors.white70),
+        onPressed: () => Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => _InformationTriggerPage(
+              sources: context.read<QuakeProvider>().historyBySource.keys
+                  .toList(),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
 
   Widget _buildSideInfoAutoShowSwitch() {
     return _buildSettingRow(
@@ -5532,4 +5629,144 @@ class _BlurredPageBackgroundPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_BlurredPageBackgroundPainter old) => old.image != image;
+}
+
+/// Plan 5-1 #6, 5-2 and 5-3: the conditions under which new earthquake
+/// information switches the phone seismic section to the information view.
+/// Selection itself is never affected.
+class _InformationTriggerPage extends StatelessWidget {
+  const _InformationTriggerPage({required this.sources});
+
+  final List<String> sources;
+
+  static String _sourceName(String bucket) => switch (bucket) {
+    'jmaEqlist' => '日本气象厅',
+    'cwaEqlist' => '中央气象署',
+    'cencEqlist' => '中国地震台网',
+    'kmaEqlist' => '韩国气象厅',
+    'usgsEqlist' => '美国地质调查局',
+    'emscEqlist' => '欧洲地中海地震中心',
+    'fssnEqlist' => 'FSSN',
+    _ => bucket,
+  };
+
+  void _set(InformationTriggerSettings next) =>
+      SeismicViewSettingsStore.update(trigger: next);
+
+  @override
+  Widget build(BuildContext context) {
+    const text = TextStyle(color: Colors.white, fontSize: 14);
+    const sub = TextStyle(color: Colors.white60, fontSize: 12);
+    Widget header(String t) => Padding(
+      padding: const EdgeInsets.fromLTRB(16, 18, 16, 6),
+      child: Text(
+        t,
+        style: const TextStyle(
+          color: Colors.white70,
+          fontSize: 12,
+          fontWeight: FontWeight.bold,
+        ),
+      ),
+    );
+    return Scaffold(
+      backgroundColor: const Color(0xFF16191D),
+      appBar: AppBar(
+        backgroundColor: const Color(0xFF16191D),
+        foregroundColor: Colors.white,
+        title: const Text('情报切换条件', style: TextStyle(fontSize: 16)),
+      ),
+      body: ValueListenableBuilder<SeismicViewSettings>(
+        valueListenable: SeismicViewSettingsStore.notifier,
+        builder: (context, settings, _) {
+          final t = settings.information;
+          final buckets = {'jmaEqlist', ...sources}.toList();
+          return ListView(
+            children: [
+              const Padding(
+                padding: EdgeInsets.fromLTRB(16, 12, 16, 0),
+                child: Text(
+                  '新的情报总会被选中并画到「情报」的地图上；这里只决定要不要自动切过去。'
+                  '不满足条件时只在「情报」入口加提醒点。',
+                  style: sub,
+                ),
+              ),
+              header('情报类型'),
+              for (final kind in InformationTriggerKind.values)
+                SwitchListTile(
+                  title: Text(kind.label, style: text),
+                  value: !t.disabledKinds.contains(kind),
+                  onChanged: (on) => _set(
+                    t.copyWith(
+                      disabledKinds: on
+                          ? ({...t.disabledKinds}..remove(kind))
+                          : {...t.disabledKinds, kind},
+                    ),
+                  ),
+                ),
+              header('震度条件'),
+              SwitchListTile(
+                title: const Text('只在震度变化时', style: text),
+                subtitle: const Text('同一地震的最大震度和上一报相同时不切换', style: sub),
+                value: t.onlyOnIntensityChange,
+                onChanged: (v) => _set(t.copyWith(onlyOnIntensityChange: v)),
+              ),
+              SwitchListTile(
+                title: const Text('只在震度上升时', style: text),
+                subtitle: const Text('同一地震的最大震度没有上升时不切换', style: sub),
+                value: t.onlyOnIntensityRise,
+                onChanged: (v) => _set(t.copyWith(onlyOnIntensityRise: v)),
+              ),
+              header('来源与最大震度门槛（各来源用自己的震度尺度）'),
+              for (final bucket in buckets)
+                ListTile(
+                  title: Text(_sourceName(bucket), style: text),
+                  subtitle: Text(
+                    usesShindoScale(bucket) ? '震度' : '烈度 / MMI',
+                    style: sub,
+                  ),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      DropdownButton<String>(
+                        dropdownColor: const Color(0xFF23283D),
+                        style: text,
+                        value: t.minIntensity[bucket] ?? '',
+                        items: [
+                          const DropdownMenuItem(value: '', child: Text('不限')),
+                          for (final v
+                              in usesShindoScale(bucket)
+                                  ? shindoThresholds
+                                  : twelveLevelThresholds)
+                            DropdownMenuItem(value: v, child: Text('≥ $v')),
+                        ],
+                        onChanged: (v) {
+                          final next = {...t.minIntensity};
+                          if (v == null || v.isEmpty) {
+                            next.remove(bucket);
+                          } else {
+                            next[bucket] = v;
+                          }
+                          _set(t.copyWith(minIntensity: next));
+                        },
+                      ),
+                      Switch(
+                        value: !t.disabledSources.contains(bucket),
+                        onChanged: (on) => _set(
+                          t.copyWith(
+                            disabledSources: on
+                                ? ({...t.disabledSources}..remove(bucket))
+                                : {...t.disabledSources, bucket},
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              const SizedBox(height: 24),
+            ],
+          );
+        },
+      ),
+    );
+  }
 }

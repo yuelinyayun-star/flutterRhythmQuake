@@ -1,3 +1,4 @@
+import 'information_trigger.dart';
 import 'tsunami_state.dart';
 
 /// The three views inside the seismic section (plan section 3). Weather and
@@ -17,14 +18,17 @@ enum SeismicViewReason {
   holdExpired,
 }
 
-/// Per-trigger switches (plan rule 15). Defaults: all on.
+/// Per-trigger switches (plan rule 15), the information trigger conditions
+/// (plan 5-1 #6 / 5-2 / 5-3) and the times of plan 6-3. Defaults: all on.
 class SeismicViewSettings {
   const SeismicViewSettings({
     this.switchOnEewAnnounce = true,
     this.switchOnShakeDetect = true,
     this.switchOnInformationUpdate = true,
     this.switchOnTsunamiUpdate = true,
+    this.information = const InformationTriggerSettings(),
     this.manualHold = const Duration(seconds: 60),
+    this.returnToPrimary = const Duration(seconds: 8),
     this.tsunamiEntryAfterClear = const Duration(minutes: 10),
   });
 
@@ -32,25 +36,36 @@ class SeismicViewSettings {
   final bool switchOnShakeDetect;
   final bool switchOnInformationUpdate;
   final bool switchOnTsunamiUpdate;
+  final InformationTriggerSettings information;
 
   SeismicViewSettings copyWith({
     bool? switchOnEewAnnounce,
     bool? switchOnShakeDetect,
     bool? switchOnInformationUpdate,
     bool? switchOnTsunamiUpdate,
+    InformationTriggerSettings? information,
+    Duration? manualHold,
+    Duration? returnToPrimary,
+    Duration? tsunamiEntryAfterClear,
   }) => SeismicViewSettings(
     switchOnEewAnnounce: switchOnEewAnnounce ?? this.switchOnEewAnnounce,
     switchOnShakeDetect: switchOnShakeDetect ?? this.switchOnShakeDetect,
     switchOnInformationUpdate:
         switchOnInformationUpdate ?? this.switchOnInformationUpdate,
     switchOnTsunamiUpdate: switchOnTsunamiUpdate ?? this.switchOnTsunamiUpdate,
-    manualHold: manualHold,
-    tsunamiEntryAfterClear: tsunamiEntryAfterClear,
+    information: information ?? this.information,
+    manualHold: manualHold ?? this.manualHold,
+    returnToPrimary: returnToPrimary ?? this.returnToPrimary,
+    tsunamiEntryAfterClear:
+        tsunamiEntryAfterClear ?? this.tsunamiEntryAfterClear,
   );
 
   /// After a manual switch, only the highest priority (new or upgraded EEW,
   /// warning-level tsunami) may take the view away for this long.
   final Duration manualHold;
+
+  /// Other EEWs left alone this long return to the primary card (plan 2-3).
+  final Duration returnToPrimary;
 
   /// The tsunami view stays reachable this long after the last bulletin
   /// clears, so "cleared" can be seen.
@@ -163,6 +178,7 @@ class SeismicViewController {
   bool select(SeismicView view) {
     if (view == SeismicView.tsunami && !tsunamiAvailable) return false;
     _holdUntil = _clock().add(settings.manualHold);
+    _wasHolding = true;
     return _show(view, SeismicViewReason.user);
   }
 
@@ -170,6 +186,7 @@ class SeismicViewController {
   /// one became a warning or its local estimate rose.
   bool onAlerts({required bool hasNew, required bool hasUpgrade}) {
     if (!hasNew && !hasUpgrade) return false; // rule 3
+    _wasBusy = true;
     if (!settings.switchOnEewAnnounce) {
       if (_view != SeismicView.live) _badges.add(SeismicView.live);
       return false;
@@ -184,6 +201,7 @@ class SeismicViewController {
   /// Rules 5 and 6. [switches]: a new detection or a level increase at or
   /// above the threshold (see ShakeDetectionChange.switchesView).
   bool onShake({required bool switches, required SeismicWorld world}) {
+    _seeWorld(world);
     if (!switches || _view == SeismicView.live) return false;
     if (!settings.switchOnShakeDetect) {
       _badges.add(SeismicView.live);
@@ -197,13 +215,16 @@ class SeismicViewController {
   }
 
   /// Rules 7, 7b, 8, 9. Call only for fragments that select an earthquake.
-  /// [pairedWithLiveEew]: rule 7's pairing (plan 6-5).
+  /// [pairedWithLiveEew]: rule 7's pairing (plan 6-5). [triggerAllowed]:
+  /// the type / source / intensity conditions of plan 5-2 and 5-3.
   bool onInformation({
     required bool pairedWithLiveEew,
     required SeismicWorld world,
+    bool triggerAllowed = true,
   }) {
+    _seeWorld(world);
     if (_view == SeismicView.information) return false;
-    if (!settings.switchOnInformationUpdate) {
+    if (!settings.switchOnInformationUpdate || !triggerAllowed) {
       _badges.add(SeismicView.information);
       return false;
     }
@@ -227,6 +248,7 @@ class SeismicViewController {
 
   /// Rules 10 to 13.
   bool onTsunami(List<TsunamiChange> changes, SeismicWorld world) {
+    _seeWorld(world);
     _tsunamiActive = world.tsunamiActive;
     if (!world.tsunamiActive &&
         changes.any((c) => c.kind == TsunamiChangeKind.cleared)) {
@@ -259,15 +281,13 @@ class SeismicViewController {
       _holdUntil = null;
       return _show(SeismicView.tsunami, SeismicViewReason.tsunamiUpdate);
     }
-    // Rule 12: lower levels switch only from the information view.
+    // Rule 12: lower levels switch from the information view; in other
+    // views they wait (rule 14 applies the wait).
     if (_view == SeismicView.information && !isHolding) {
       return _show(SeismicView.tsunami, SeismicViewReason.tsunamiUpdate);
     }
-    if (world.alertsLive || world.shakeActive || isHolding) {
-      _wait(SeismicView.tsunami, SeismicViewReason.tsunamiUpdate);
-    } else {
-      _badges.add(SeismicView.tsunami);
-    }
+    _wait(SeismicView.tsunami, SeismicViewReason.tsunamiUpdate);
+    _badges.add(SeismicView.tsunami);
     return false;
   }
 
@@ -276,20 +296,41 @@ class SeismicViewController {
     if (_view != SeismicView.information) _badges.add(SeismicView.information);
   }
 
-  /// Rule 14, the end of a manual hold, and expiry of the tsunami entry.
-  /// Call when live EEWs / shake detection change and periodically.
+  bool _wasBusy = false;
+  bool _wasHolding = false;
+
+  void _seeWorld(SeismicWorld world) {
+    if (world.alertsLive || world.shakeActive) _wasBusy = true;
+  }
+
+  /// Rule 14 (EEWs and shake detection all ended while in the live view),
+  /// the end of a manual hold, and expiry of the tsunami entry. A waiting
+  /// view is applied only at those moments, never merely because nothing
+  /// is live. Call when live EEWs / shake detection change and periodically.
   bool tick(SeismicWorld world) {
+    final busy = world.alertsLive || world.shakeActive;
+    final holding = isHolding;
+    final ended = _wasBusy && !busy && _view == SeismicView.live;
+    final holdEnded = _wasHolding && !holding;
+    _wasBusy = busy;
+    _wasHolding = holding;
     _tsunamiActive = world.tsunamiActive;
     if (_pending == SeismicView.tsunami && !tsunamiAvailable) {
       _pending = null;
       _pendingReason = null;
     }
     if (_view == SeismicView.tsunami && !tsunamiAvailable) {
-      return _show(SeismicView.live, SeismicViewReason.holdExpired);
+      // The entry is gone: a waiting information view, else the live view.
+      return _show(
+        _pending == SeismicView.information && !busy
+            ? SeismicView.information
+            : SeismicView.live,
+        SeismicViewReason.holdExpired,
+      );
     }
     final pending = _pending;
-    if (pending == null || isHolding) return false;
-    if (world.alertsLive || world.shakeActive) return false;
+    if (pending == null || holding || busy) return false;
+    if (!ended && !holdEnded) return false;
     if (_view != SeismicView.live && pending == SeismicView.information) {
       // Waiting information only applies from the live view (rule 14);
       // from the tsunami view it waits for the bulletin to clear.

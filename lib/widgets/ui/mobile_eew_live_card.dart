@@ -7,6 +7,7 @@ import '../../providers/quake_provider.dart';
 import '../../services/location_service.dart';
 import '../../services/native_eew_shindo.dart';
 import '../../state/active_alerts.dart';
+import '../../state/seismic_map_scope.dart' show dimmedAlertKeys;
 import 'mobile_eew_card_host.dart' show mobileEewLocalIntensity;
 import 'mobile_eew_card_presentation.dart';
 
@@ -124,10 +125,13 @@ class _MobileEewLiveCardState extends State<MobileEewLiveCard> {
     super.dispose();
   }
 
+  Set<ActiveAlertKey> _dimmed = const {};
+
   @override
   Widget build(BuildContext context) {
     final alerts = widget.alerts.alerts;
     if (alerts.isEmpty) return const SizedBox.shrink();
+    _dimmed = dimmedAlertKeys(alerts);
     final wide = MediaQuery.sizeOf(context).width >= 640;
     return Center(
       child: ConstrainedBox(
@@ -161,7 +165,7 @@ class _MobileEewLiveCardState extends State<MobileEewLiveCard> {
       frame: frame,
       displayIndex: alert.displayIndex,
       otherCount: alert.isPrimary ? otherCount : 0,
-      dimmed: event.isFinal || event.isCanceled,
+      dimmed: _dimmed.contains(alert.key),
       seconds: widget.sCountdown(event),
     );
   }

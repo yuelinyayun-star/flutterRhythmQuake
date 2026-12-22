@@ -46,6 +46,9 @@ class MobileSeismicViews extends StatelessWidget {
       builder: (context, _) {
         final view = feed.view;
         final top = _switcherTop + _switcherHeight + 8;
+        final selectedTsunami = view == SeismicView.information
+            ? feed.selectedTsunami
+            : null;
         final body = switch (view) {
           SeismicView.live => MobileSeismicOverlays(
             key: const ValueKey('mobile-seismic-live'),
@@ -65,7 +68,7 @@ class MobileSeismicViews extends StatelessWidget {
             key: const ValueKey('mobile-seismic-tsunami'),
             topInset: top,
             stations: const SizedBox.shrink(),
-            sidebar: const SizedBox.shrink(),
+            sidebar: sidebarBuilder(SeismicView.tsunami),
             events: MobileTsunamiView(provider: provider),
           ),
         };
@@ -73,16 +76,16 @@ class MobileSeismicViews extends StatelessWidget {
           fit: StackFit.expand,
           children: [
             Positioned.fill(child: body),
-            // ② tsunami entry (plan section 4): while a bulletin is in
-            // force, the information view links to the tsunami view.
-            if (view == SeismicView.information && feed.tsunamiActive)
+            // ② tsunami entry (plan section 4): only when the selected
+            // earthquake itself has a bulletin in force.
+            if (view == SeismicView.information && selectedTsunami != null)
               Positioned(
                 top: MediaQuery.paddingOf(context).top + top,
                 left: 12,
                 child: MobileTsunamiHint(
-                  grade: feed.tsunamiGrade,
+                  grade: selectedTsunami.grade,
                   prominent: false,
-                  label: '查看海啸',
+                  label: '${tsunamiGradeLabel(selectedTsunami.grade)} · 查看海啸',
                   onTap: () => feed.selectView(SeismicView.tsunami),
                 ),
               ),
@@ -162,6 +165,7 @@ class _LiveEvents extends StatelessWidget {
           MobileEewLiveCard(
             alerts: feed.alerts,
             sCountdown: (event) => mobileEewSCountdown(provider, event),
+            returnToPrimary: feed.controller.settings.returnToPrimary,
           ),
         ],
       ],

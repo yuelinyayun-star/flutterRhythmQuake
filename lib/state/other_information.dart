@@ -94,6 +94,20 @@ class OtherInformationList extends ValueNotifier<List<OtherInformationItem>> {
     _megaquake.addListener(_sync);
     _quake.addListener(_onQuake);
     _sync();
+    _known.addAll(value.map((i) => i.signature));
+    _started = true;
+  }
+
+  bool _started = false;
+
+  /// Bulletins that arrived after start-up and were not opened yet: marked
+  /// new in the list (plan 5-2 / rule 17).
+  final unseen = ValueNotifier<Set<String>>(const {});
+  final _known = <String>{};
+
+  void markSeen(OtherInformationItem item) {
+    if (!unseen.value.contains(item.signature)) return;
+    unseen.value = {...unseen.value}..remove(item.signature);
   }
 
   final ValueListenable<List<JmaMegaquakeAdvisory>> _megaquake;
@@ -130,6 +144,13 @@ class OtherInformationList extends ValueNotifier<List<OtherInformationItem>> {
       return;
     }
     value = List.unmodifiable(next);
+    if (_started) {
+      final fresh = [
+        for (final i in next)
+          if (_known.add(i.signature)) i.signature,
+      ];
+      if (fresh.isNotEmpty) unseen.value = {...unseen.value, ...fresh};
+    }
   }
 
   static int _newestFirst(OtherInformationItem a, OtherInformationItem b) {
@@ -142,6 +163,7 @@ class OtherInformationList extends ValueNotifier<List<OtherInformationItem>> {
   void dispose() {
     _megaquake.removeListener(_sync);
     _quake.removeListener(_onQuake);
+    unseen.dispose();
     super.dispose();
   }
 }

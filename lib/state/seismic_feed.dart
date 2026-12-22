@@ -63,6 +63,16 @@ class SeismicFeed extends ChangeNotifier {
     _seenOther.addAll(otherInformation?.value.map((i) => i.signature) ?? []);
     _syncAlerts();
     _information.update(_quake.unifiedEvents);
+    for (final event in _information.primed) {
+      _store.apply(
+        InformationUpdate(
+          key: informationKey(event),
+          event: event,
+          kind: informationFragmentKind(event),
+          isNew: false,
+        ),
+      );
+    }
     _syncTsunami(notify: false);
     _syncShake(notify: false);
     controller.start(_world);
@@ -86,6 +96,8 @@ class SeismicFeed extends ChangeNotifier {
         for (final a in _alerts.snapshot.alerts)
           if (a.displayIndex != null) a.key: a.displayIndex!,
       },
+      selectedInformation: _selected.key,
+      dimmed: dimmedAlertKeys(_alerts.snapshot.alerts),
     );
   }
 
@@ -103,6 +115,7 @@ class SeismicFeed extends ChangeNotifier {
   final ActiveAlertsTracker _alerts;
   final _information = InformationUpdateTracker();
   final _selected = SelectedEarthquake();
+  final _store = EarthquakeInformationStore();
   final _tsunami = TsunamiTracker();
   final _shakeTracker = ShakeDetectionTracker();
   final _seenOther = <String>{};
@@ -122,6 +135,79 @@ class SeismicFeed extends ChangeNotifier {
   bool get tsunamiWarningProminent => controller.tsunamiWarningProminent;
   Iterable<TsunamiMessage> get tsunamiInForce => _tsunami.inForce;
   InformationKey? get selectedInformation => _selected.key;
+
+  /// The in-force tsunami bulletin of the selected earthquake: JMA by event
+  /// id, other agencies by origin time (within 2 minutes).
+  TsunamiMessage? get selectedTsunami {
+    final key = _selected.key;
+    if (key == null) return null;
+    final info = _store[key]?.compose() ?? _quake.historyInfoDisplayEvent;
+    for (final t in _tsunami.inForce) {
+      if (key.$1 == 'jmaEqlist' &&
+          t.eventId.isNotEmpty &&
+          catalogEventId('jmaEqlist', t.eventId) == key.$2) {
+        return t;
+      }
+      final a = info?.originTime, b = DateTime.tryParse(t.originTime);
+      if (a != null && b != null && a.difference(b).inSeconds.abs() <= 120) {
+        return t;
+      }
+    }
+    return null;
+  }
+
+  /// Layer C: the selected earthquake (plan 5-1 #4). The card is the
+  /// existing merged information card of that earthquake (multi-API merge
+  /// unchanged); the fragment store adds what that card cannot know:
+  /// cancellation of a fragment kind or of the whole earthquake, and a
+  /// hypocenter from a tsunami bulletin. Never an EEW.
+  UnifiedQuakeData? get selectedInformationEvent {
+    final key = _selected.key;
+    if (key == null) return null;
+    final stored = _store[key];
+    final t = selectedTsunami;
+    final tsunamiHypocenter =
+        t == null || t.epicenterLat == null || t.epicenterLng == null
+        ? null
+        : (
+            lat: t.epicenterLat!,
+            lng: t.epicenterLng!,
+            magnitude: t.magnitude,
+            depth: t.depth,
+            name: t.epicenterName,
+          );
+    final card = _quake.selectedInformationMapEvent;
+    final base = card != null && !card.isEew && informationKey(card) == key
+        ? card
+        : null;
+    if (base == null) {
+      // Ids of the live card and the list row can differ in form; the map
+      // selection the feed wrote is still this earthquake.
+      return stored?.compose(tsunamiHypocenter: tsunamiHypocenter) ??
+          (card != null && !card.isEew ? card : null);
+    }
+    if (stored != null && stored.fragments.any((f) => !f.isValid)) {
+      // A cancelled or corrected fragment: the merged card may still carry
+      // its content, so the fragments decide.
+      return stored.compose(tsunamiHypocenter: tsunamiHypocenter) ?? base;
+    }
+    if ((base.lat == null || base.lng == null) && tsunamiHypocenter != null) {
+      return base.copyWith(
+        lat: tsunamiHypocenter.lat,
+        lng: tsunamiHypocenter.lng,
+        magnitude: tsunamiHypocenter.magnitude,
+        depth: tsunamiHypocenter.depth,
+        hypocenter: tsunamiHypocenter.name.isEmpty
+            ? null
+            : tsunamiHypocenter.name,
+      );
+    }
+    return base;
+  }
+
+  /// Whether the selected earthquake is cancelled in full.
+  bool get selectedInformationCanceled =>
+      _store[_selected.key]?.isCanceled ?? false;
 
   SeismicWorld get _world => SeismicWorld(
     alertsLive: _alerts.snapshot.alerts.any((a) => !a.event.isCanceled),
@@ -168,12 +254,30 @@ class SeismicFeed extends ChangeNotifier {
     ];
     for (final update in _information.update(_quake.unifiedEvents)) {
       final latest = _latestKey();
-      if (_selected.apply(update, latest: latest)) changed = true;
+      final before = _store[update.key]?.compose()?.maxIntensity;
+      final event = _store.apply(update);
+      final after = event.compose()?.maxIntensity;
+      // Every new fragment selects its earthquake (KEVi); a cancel only
+      // moves the selection once the whole earthquake is cancelled.
+      if (_selected.apply(
+        update,
+        latest: latest,
+        eventCanceled: event.isCanceled,
+      )) {
+        changed = true;
+      }
       if (update.selects) {
         controller.onInformation(
           pairedWithLiveEew: isPairedWithLiveEew(update, live),
           world: world,
+          triggerAllowed: controller.settings.information.allows(
+            update,
+            before: before,
+            after: after,
+          ),
         );
+        changed = true;
+      } else if (update.kind == InformationFragmentKind.cancel) {
         changed = true;
       }
     }

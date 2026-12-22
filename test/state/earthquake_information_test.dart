@@ -1,5 +1,7 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutterrhythmquake/models/unified_quake_data.dart';
 import 'package:flutterrhythmquake/state/earthquake_information.dart';
+import 'package:flutterrhythmquake/state/information_trigger.dart';
 
 import 'state_test_events.dart';
 
@@ -138,10 +140,20 @@ void main() {
 
     test('cancellation of the selection falls back to the latest', () {
       final selected = SelectedEarthquake()..select(('jmaEqlist', 'c'));
+      // A cancel of one fragment kind keeps the earthquake (KEVi).
       expect(
         selected.apply(
           update('jmaEqlist', 'c', canceled: true),
           latest: ('jmaEqlist', 'a'),
+        ),
+        isFalse,
+      );
+      expect(selected.key, ('jmaEqlist', 'c'));
+      expect(
+        selected.apply(
+          update('jmaEqlist', 'c', canceled: true),
+          latest: ('jmaEqlist', 'a'),
+          eventCanceled: true,
         ),
         isTrue,
       );
@@ -193,6 +205,124 @@ void main() {
         ),
         isTrue,
       );
+    });
+  });
+
+  group('EarthquakeInformationStore (plan 5-1)', () {
+    InformationUpdate up(UnifiedQuakeData e) => InformationUpdate(
+      key: informationKey(e),
+      event: e,
+      kind: informationFragmentKind(e),
+      isNew: false,
+    );
+
+    test('fragments merge; 速報 until 震源・震度; duplicates ignored', () {
+      final store = EarthquakeInformationStore();
+      final flash = testInfo(
+        'p2pJmaEqlist',
+        'e1',
+        issueType: 'ScalePrompt',
+        maxIntensity: '5弱',
+        secondsAgo: 60,
+      );
+      final event = store.apply(up(flash));
+      expect(event.isPreliminary, isTrue);
+      expect(event.add(flash), isFalse);
+      store.apply(
+        up(
+          testInfo(
+            'p2pJmaEqlist',
+            'e1',
+            issueType: 'DetailScale',
+            maxIntensity: '5強',
+          ),
+        ),
+      );
+      expect(event.isPreliminary, isFalse);
+      expect(event.compose()!.maxIntensity, '5強');
+    });
+
+    test('cancel marks one kind; the event is cancelled only when all are', () {
+      final store = EarthquakeInformationStore();
+      final flash = testInfo('p2pJmaEqlist', 'e2', issueType: 'ScalePrompt');
+      final source = testInfo('p2pJmaEqlist', 'e2', issueType: 'Destination');
+      store.apply(up(flash));
+      final event = store.apply(up(source));
+      store.apply(
+        up(
+          testInfo(
+            'p2pJmaEqlist',
+            'e2',
+            issueType: 'Destination',
+            canceled: true,
+            secondsAgo: -1,
+          ),
+        ),
+      );
+      expect(event.isCanceled, isFalse);
+      expect(event.fragments.where((f) => f.canceled), hasLength(1));
+      store.apply(
+        up(
+          testInfo(
+            'p2pJmaEqlist',
+            'e2',
+            issueType: 'ScalePrompt',
+            canceled: true,
+            secondsAgo: -2,
+          ),
+        ),
+      );
+      expect(event.isCanceled, isTrue);
+    });
+  });
+
+  group('InformationTriggerSettings (plan 5-2 / 5-3)', () {
+    InformationUpdate up(String source, {String? issue, String max = '3'}) {
+      final e = testInfo(source, 'x', issueType: issue, maxIntensity: max);
+      return InformationUpdate(
+        key: informationKey(e),
+        event: e,
+        kind: informationFragmentKind(e),
+        isNew: true,
+      );
+    }
+
+    test('type, source and threshold', () {
+      const all = InformationTriggerSettings();
+      expect(all.allows(up('p2pJmaEqlist', issue: 'ScalePrompt')), isTrue);
+      final noFlash = all.copyWith(
+        disabledKinds: {InformationTriggerKind.preliminary},
+      );
+      expect(noFlash.allows(up('p2pJmaEqlist', issue: 'ScalePrompt')), isFalse);
+      final noCwa = all.copyWith(disabledSources: {'cwaEqlist'});
+      expect(noCwa.allows(up('cwaEqlist')), isFalse);
+      final min = all.copyWith(minIntensity: {'jmaEqlist': '5弱'});
+      expect(min.allows(up('p2pJmaEqlist', max: '4')), isFalse);
+      expect(min.allows(up('p2pJmaEqlist', max: '5-')), isTrue);
+      expect(min.allows(up('p2pJmaEqlist', max: '5強')), isTrue);
+    });
+
+    test('only on change / rise', () {
+      final rise = const InformationTriggerSettings().copyWith(
+        onlyOnIntensityRise: true,
+      );
+      expect(rise.allows(up('jmaEqlist'), before: '3', after: '3'), isFalse);
+      expect(rise.allows(up('jmaEqlist'), before: '3', after: '4'), isTrue);
+      expect(rise.allows(up('jmaEqlist'), before: null, after: '1'), isTrue);
+      final change = const InformationTriggerSettings().copyWith(
+        onlyOnIntensityChange: true,
+      );
+      expect(change.allows(up('jmaEqlist'), before: '4', after: '3'), isTrue);
+      expect(change.allows(up('jmaEqlist'), before: '4', after: '4'), isFalse);
+    });
+
+    test('intensity ranks', () {
+      expect(intensityRank('5弱'), 5.0);
+      expect(intensityRank('5-'), 5.0);
+      expect(intensityRank('6+'), 6.5);
+      expect(intensityRank('Ⅵ'), 6);
+      expect(intensityRank('VIII'), 8);
+      expect(intensityRank('-'), isNull);
     });
   });
 }

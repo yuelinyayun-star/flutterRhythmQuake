@@ -120,7 +120,12 @@ void main() {
       );
       expect(c.pending, SeismicView.information);
       expect(c.tick(tsunamiWarning), isFalse);
+      // Rule 13: clearing never switches; the tsunami view stays for the
+      // "cleared" display, then the waiting information view follows.
       c.onTsunami([change(TsunamiChangeKind.cleared, TsunamiGrade.none)], calm);
+      expect(c.tick(calm), isFalse);
+      expect(c.view, SeismicView.tsunami);
+      now = now.add(const Duration(minutes: 11));
       expect(c.tick(calm), isTrue);
       expect(c.view, SeismicView.information);
     },
@@ -173,7 +178,7 @@ void main() {
     );
   });
 
-  test('12: lower levels switch only from the information view', () {
+  test('12: lower levels switch from the information view, else wait', () {
     expect(
       c.onTsunami([
         change(TsunamiChangeKind.issued, TsunamiGrade.watch),
@@ -181,8 +186,11 @@ void main() {
       isFalse,
     );
     expect(c.view, SeismicView.live);
-    expect(c.pending, isNull);
+    expect(c.pending, SeismicView.tsunami);
     expect(c.badges, contains(SeismicView.tsunami));
+    // Nothing live ended, so the wait is not applied on its own.
+    expect(c.tick(tsunamiAdvisory), isFalse);
+    expect(c.view, SeismicView.live);
     c.onInformation(pairedWithLiveEew: false, world: tsunamiAdvisory);
     expect(c.view, SeismicView.information);
     expect(
