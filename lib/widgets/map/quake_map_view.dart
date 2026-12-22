@@ -137,6 +137,7 @@ import 'package:provider/provider.dart';
 import '../../providers/quake_provider.dart';
 import '../../providers/map_state_provider.dart';
 import '../../state/seismic_map_scope.dart';
+import '../../state/station_shake_detections.dart';
 import '../../state/seismic_view_controller.dart' show SeismicView;
 import '../../services/background_service.dart';
 import '../../services/weather_playback_controller.dart';
@@ -6049,8 +6050,28 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     _queueCameraPolicyRefresh();
   }
 
+  /// Phone only: share the station networks' detections with SeismicFeed.
+  void _publishStationShakeDetections() {
+    final focus = _stationDetectionFocus();
+    final next = <String, int>{};
+    for (final network in focus.sources) {
+      if (network == 'nied') continue;
+      final points = switch (network) {
+        'kma' => _kmaFocusPoints().length,
+        'trem' => _tremFocusStations().length,
+        'palert' => _pAlertDetectionGrid.centers.length,
+        _ => 1,
+      };
+      next[network] = points == 0 ? 1 : points;
+    }
+    if (!mapEquals(next, stationShakeDetections.value)) {
+      stationShakeDetections.value = Map.unmodifiable(next);
+    }
+  }
+
   void _queueCameraPolicyRefresh({bool force = false}) {
     if (!mounted) return;
+    if (seismicMapScope.value != null) _publishStationShakeDetections();
     _cameraPolicyForce = _cameraPolicyForce || force;
     if (!(_mapStateProvider?.isSeismicViewportVisible ?? true)) {
       _syncWaveAutoZoomTimer();

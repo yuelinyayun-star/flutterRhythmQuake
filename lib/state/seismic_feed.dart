@@ -13,6 +13,7 @@ import 'active_alerts.dart';
 import 'earthquake_information.dart';
 import 'other_information.dart';
 import 'seismic_map_scope.dart';
+import 'station_shake_detections.dart';
 import 'seismic_view_controller.dart';
 import 'shake_detection_state.dart';
 import 'tsunami_state.dart';
@@ -54,6 +55,7 @@ class SeismicFeed extends ChangeNotifier {
     _quake.historyListenable.addListener(_onHistory);
     _map.addListener(_onMap);
     _shake.addListener(_onShake);
+    stationShakeDetections.addListener(_onShake);
     otherInformation?.addListener(_onOther);
     _seenOther.addAll(otherInformation?.value.map((i) => i.signature) ?? []);
     _syncAlerts();
@@ -238,6 +240,14 @@ class SeismicFeed extends ChangeNotifier {
           level: shakeLevelForShindo(event.maxShindo),
           regions: event.stationRecords.length,
         ),
+      // Other networks report detection without a grade: a detection is at
+      // least KEVi's medium level; more detecting points widen the region.
+      for (final entry in stationShakeDetections.value.entries)
+        ShakeDetection(
+          id: 'network:${entry.key}',
+          level: ShakeLevel.medium,
+          regions: entry.value,
+        ),
     ]);
     if (!notify) return;
     final switches = changes.any((c) => c.switchesView(shakeThreshold));
@@ -333,6 +343,7 @@ class SeismicFeed extends ChangeNotifier {
     _quake.historyListenable.removeListener(_onHistory);
     _map.removeListener(_onMap);
     _shake.removeListener(_onShake);
+    stationShakeDetections.removeListener(_onShake);
     otherInformation?.removeListener(_onOther);
     super.dispose();
   }

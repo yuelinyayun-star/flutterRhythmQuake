@@ -37,6 +37,7 @@ class AlertModule extends StatefulWidget {
     super.key,
     this.layoutBuilder,
     this.informationOnly = false,
+    this.sourceEstimationOnly = false,
   });
 
   final Widget Function(Widget content, Widget bottomStrip)? layoutBuilder;
@@ -44,6 +45,10 @@ class AlertModule extends StatefulWidget {
   /// Phone information view: earthquake information cards only, no EEW,
   /// source estimation or legacy EEW card. Desktop keeps the default.
   final bool informationOnly;
+
+  /// Phone live view: only the station source-estimation (shake detection)
+  /// cards; nothing when there is none. Desktop keeps the default.
+  final bool sourceEstimationOnly;
 
   @override
   State<AlertModule> createState() => _AlertModuleState();
@@ -283,6 +288,10 @@ class _AlertModuleState extends State<AlertModule> {
     }
 
     _stopUnifiedPageTimer();
+    if (widget.sourceEstimationOnly) {
+      _syncFlashController(false);
+      return const SizedBox.shrink();
+    }
 
     final event = widget.informationOnly ? null : provider.currentEvent;
     final warningCount = provider.activeWarningCount;
@@ -402,7 +411,9 @@ class _AlertModuleState extends State<AlertModule> {
   }
 
   List<UnifiedQuakeData> _displayEvents(QuakeProvider provider) =>
-      widget.informationOnly
+      widget.sourceEstimationOnly
+      ? const []
+      : widget.informationOnly
       ? [
           for (final event in provider.unifiedDisplayEvents)
             if (!event.isEew) event,

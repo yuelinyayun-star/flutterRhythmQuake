@@ -7,6 +7,7 @@ import '../../models/tsunami_message.dart';
 import '../../providers/quake_provider.dart';
 import '../../state/seismic_feed.dart';
 import '../../state/seismic_view_controller.dart';
+import 'alert_module.dart';
 import 'jma_tsunami_list_card.dart';
 import 'mobile_eew_live_card.dart';
 import 'mobile_sections.dart';
@@ -115,6 +116,19 @@ class _LiveEvents extends StatelessWidget {
             const Spacer(),
             actions,
           ],
+        ),
+        // Shake detection (station source estimation) card, KEVi's
+        // kyoshin event: shown with or without EEWs.
+        Align(
+          alignment: Alignment.bottomLeft,
+          child: AlertModule(
+            key: const ValueKey('mobile-live-shake'),
+            sourceEstimationOnly: true,
+            layoutBuilder: (content, _) => Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: content,
+            ),
+          ),
         ),
         if (!feed.alerts.isEmpty) ...[
           const SizedBox(height: 8),
