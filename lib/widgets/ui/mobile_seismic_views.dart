@@ -133,15 +133,27 @@ class _LiveEvents extends StatelessWidget {
           ],
         ),
         // Shake detection (station source estimation) card, KEVi's
-        // kyoshin event: shown with or without EEWs.
+        // kyoshin event, shown with or without EEWs; with neither, the
+        // original "no active EEW" standby card.
         Align(
           alignment: Alignment.bottomLeft,
           child: AlertModule(
             key: const ValueKey('mobile-live-shake'),
             sourceEstimationOnly: true,
-            layoutBuilder: (content, _) => Padding(
+            showStandby: feed.alerts.isEmpty,
+            layoutBuilder: (content, strip) => Padding(
               padding: const EdgeInsets.only(top: 8),
-              child: content,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  content,
+                  if (feed.alerts.isEmpty) ...[
+                    const SizedBox(height: 6),
+                    strip,
+                  ],
+                ],
+              ),
             ),
           ),
         ),

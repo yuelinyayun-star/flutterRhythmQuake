@@ -38,6 +38,7 @@ class AlertModule extends StatefulWidget {
     this.layoutBuilder,
     this.informationOnly = false,
     this.sourceEstimationOnly = false,
+    this.showStandby = true,
   });
 
   final Widget Function(Widget content, Widget bottomStrip)? layoutBuilder;
@@ -49,6 +50,11 @@ class AlertModule extends StatefulWidget {
   /// Phone live view: only the station source-estimation (shake detection)
   /// cards; nothing when there is none. Desktop keeps the default.
   final bool sourceEstimationOnly;
+
+  /// With [sourceEstimationOnly]: show the original "no active EEW" standby
+  /// card (or the weather alarm) when there is no source card. The live
+  /// view turns it off while its EEW card is shown.
+  final bool showStandby;
 
   @override
   State<AlertModule> createState() => _AlertModuleState();
@@ -322,7 +328,11 @@ class _AlertModuleState extends State<AlertModule> {
     _stopUnifiedPageTimer();
     if (widget.sourceEstimationOnly) {
       _syncFlashController(false);
-      return const SizedBox.shrink();
+      if (!widget.showStandby) return const SizedBox.shrink();
+      if (provider.shouldShowWeatherAlarm) {
+        return _buildWeatherAlarmCard(context, provider.weatherAlarm!);
+      }
+      return _buildStandbyState(context, provider);
     }
 
     final event = widget.informationOnly ? null : provider.currentEvent;
