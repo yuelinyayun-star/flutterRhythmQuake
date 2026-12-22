@@ -43,6 +43,7 @@ import '../widgets/ui/mobile_eew_card_host.dart' show mobileEewLocalIntensity;
 import '../widgets/ui/mobile_eew_live_card.dart' show mobileEewSCountdown;
 import '../state/active_alerts_selector.dart';
 import '../state/seismic_feed.dart';
+import '../state/seismic_map_scope.dart';
 import '../state/seismic_view_controller.dart' show SeismicView;
 import '../state/other_information.dart';
 import '../widgets/ui/mobile_weather_home.dart';
@@ -612,9 +613,19 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
                 ),
               ),
 
-            if (desktopSeismic ||
-                isPhone && _mobileSection == MobileSection.seismic)
-              const _NiedHypCurveOverlay(),
+            if (desktopSeismic)
+              const _NiedHypCurveOverlay()
+            else if (isPhone && _mobileSection == MobileSection.seismic)
+              // Station inference curves belong to the phone live view only.
+              ValueListenableBuilder<SeismicMapScope?>(
+                valueListenable: seismicMapScope,
+                builder: (context, scope, child) => Visibility(
+                  visible: scope?.showsStations ?? true,
+                  maintainState: true,
+                  child: child!,
+                ),
+                child: const _NiedHypCurveOverlay(),
+              ),
 
             // 6. 功能按钮
             if (desktopSeismic)
