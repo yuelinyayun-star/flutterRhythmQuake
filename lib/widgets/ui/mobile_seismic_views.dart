@@ -20,7 +20,7 @@ class MobileSeismicViews extends StatelessWidget {
     required this.feed,
     required this.provider,
     required this.stations,
-    required this.sidebar,
+    required this.sidebarBuilder,
     required this.actions,
     required this.information,
   });
@@ -28,7 +28,9 @@ class MobileSeismicViews extends StatelessWidget {
   final SeismicFeed feed;
   final QuakeProvider provider;
   final Widget stations;
-  final Widget sidebar;
+
+  /// The right info drawer with only the pages of [SeismicView].
+  final Widget Function(SeismicView view) sidebarBuilder;
   final Widget actions;
 
   /// The information view's events: information cards and the list.
@@ -49,14 +51,14 @@ class MobileSeismicViews extends StatelessWidget {
             key: const ValueKey('mobile-seismic-live'),
             topInset: top,
             stations: stations,
-            sidebar: sidebar,
+            sidebar: sidebarBuilder(SeismicView.live),
             events: _LiveEvents(feed: feed, provider: provider, actions: actions),
           ),
           SeismicView.information => MobileSeismicOverlays(
             key: const ValueKey('mobile-seismic-information'),
             topInset: top,
             stations: const SizedBox.shrink(),
-            sidebar: sidebar,
+            sidebar: sidebarBuilder(SeismicView.information),
             events: information,
           ),
           SeismicView.tsunami => MobileSeismicOverlays(

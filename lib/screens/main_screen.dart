@@ -43,6 +43,7 @@ import '../widgets/ui/mobile_eew_card_host.dart' show mobileEewLocalIntensity;
 import '../widgets/ui/mobile_eew_live_card.dart' show mobileEewSCountdown;
 import '../state/active_alerts_selector.dart';
 import '../state/seismic_feed.dart';
+import '../state/seismic_view_controller.dart' show SeismicView;
 import '../state/other_information.dart';
 import '../widgets/ui/mobile_weather_home.dart';
 import '../widgets/ui/desktop_weather_home.dart';
@@ -755,18 +756,22 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
               ),
             ),
           ),
-          sidebar: ValueListenableBuilder<StationSummaryData>(
-            valueListenable: _stationDataNotifier,
-            builder: (context, data, _) =>
-                ValueListenableBuilder<JmaLpgmBulletin?>(
-                  valueListenable: _jmaLpgmService.latestNotifier,
-                  builder: (context, _, _) =>
-                      ValueListenableBuilder<List<JmaMegaquakeAdvisory>>(
-                        valueListenable: _jmaMegaquakeService.activeNotifier,
-                        builder: (context, _, _) => _buildRightInfoDrawer(),
-                      ),
-                ),
-          ),
+          sidebarBuilder: (view) =>
+              ValueListenableBuilder<StationSummaryData>(
+                valueListenable: _stationDataNotifier,
+                builder: (context, data, _) =>
+                    ValueListenableBuilder<JmaLpgmBulletin?>(
+                      valueListenable: _jmaLpgmService.latestNotifier,
+                      builder: (context, _, _) =>
+                          ValueListenableBuilder<List<JmaMegaquakeAdvisory>>(
+                            valueListenable:
+                                _jmaMegaquakeService.activeNotifier,
+                            builder: (context, _, _) => _buildRightInfoDrawer(
+                              include: (key) => _phoneDrawerPageIn(view, key),
+                            ),
+                          ),
+                    ),
+              ),
           actions: _buildPhoneActions(context),
           information: AlertModule(
             informationOnly: true,
@@ -1166,7 +1171,23 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
     );
   }
 
-  Widget _buildRightInfoDrawer() {
+  /// Phone views split the drawer (plan section 8): the local estimate and
+  /// station detection in ①, earthquake attachments and other information
+  /// in ②; tsunami pages are replaced by the tsunami view ③.
+  static bool _phoneDrawerPageIn(SeismicView view, String key) =>
+      switch (view) {
+        SeismicView.live =>
+          key == _infoPageLocalEew || key == _infoPageNied || key == _infoPageSnet,
+        SeismicView.information =>
+          key == _infoPageCmt ||
+              key == _infoPageVolcano ||
+              key == _infoPageJmaLpgm ||
+              key == _infoPageJmaMegaquakeNankai ||
+              key == _infoPageJmaMegaquakeHokkaido,
+        SeismicView.tsunami => false,
+      };
+
+  Widget _buildRightInfoDrawer({bool Function(String key)? include}) {
     return Selector<QuakeProvider, int>(
       selector: (_, qp) {
         final jma = qp.jmaTsunami;
@@ -1387,6 +1408,9 @@ class _MainScreenState extends State<MainScreen> with TickerProviderStateMixin {
               ),
             ),
           );
+        }
+        if (include != null) {
+          mainPages.removeWhere((page) => !include(page.key));
         }
         _syncInfoCarouselPages(mainPages);
 
