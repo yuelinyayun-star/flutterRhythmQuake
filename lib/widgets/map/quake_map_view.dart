@@ -136,6 +136,8 @@ import 'package:provider/provider.dart';
 
 import '../../providers/quake_provider.dart';
 import '../../providers/map_state_provider.dart';
+import '../../state/seismic_map_scope.dart';
+import '../../state/seismic_view_controller.dart' show SeismicView;
 import '../../services/background_service.dart';
 import '../../services/weather_playback_controller.dart';
 import '../../services/obs_automation_input_service.dart';
@@ -1054,6 +1056,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
       },
     );
     widget.weatherPlayback?.addListener(_onWeatherPlaybackChanged);
+    seismicMapScope.addListener(_onSeismicMapScope);
     unawaited(_loadCencIrCameraGeography());
     _loadCameraDefaults();
     _volcanoSites = _volcanoMapService.sites;
@@ -3745,7 +3748,31 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     );
   }
 
+  /// Phone views (plan step 6): hide a layer the current view does not
+  /// draw, keeping its state. Desktop (no scope) always shows it.
+  Widget _seismicScopeGate(
+    bool Function(SeismicMapScope scope) show,
+    Widget child,
+  ) {
+    return ValueListenableBuilder<SeismicMapScope?>(
+      valueListenable: seismicMapScope,
+      child: child,
+      builder: (context, scope, child) => Visibility(
+        visible: scope == null || show(scope),
+        maintainState: true,
+        child: child!,
+      ),
+    );
+  }
+
   Widget _buildUnifiedIntensityLayerStack() {
+    return ValueListenableBuilder<SeismicMapScope?>(
+      valueListenable: seismicMapScope,
+      builder: (context, _, _) => _buildUnifiedIntensityLayerStackInner(),
+    );
+  }
+
+  Widget _buildUnifiedIntensityLayerStackInner() {
     return ValueListenableBuilder<String?>(
       valueListenable: _preferredInfoFillRevision,
       builder: (context, _, child) => Selector<QuakeProvider, int>(
@@ -3793,11 +3820,32 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     );
   }
 
+  static (List<UnifiedQuakeData>, List<QuakeMessage>) _scopedUnifiedEvents(
+    SeismicMapScope? scope,
+    List<UnifiedQuakeData> events,
+    List<QuakeMessage> mapEvents,
+  ) {
+    if (scope == null) return (events, mapEvents);
+    final count = math.min(events.length, mapEvents.length);
+    final keptEvents = <UnifiedQuakeData>[];
+    final keptMap = <QuakeMessage>[];
+    for (var i = 0; i < count; i++) {
+      if (!scope.includes(events[i])) continue;
+      keptEvents.add(events[i]);
+      keptMap.add(mapEvents[i]);
+    }
+    return (keptEvents, keptMap);
+  }
+
   List<Widget> _buildUnifiedIntensityLayers(
     BuildContext context,
     QuakeProvider provider,
   ) {
-    final selected = provider.selectedInformationMapEvent;
+    final scope = seismicMapScope.value;
+    if (scope != null && scope.showsTsunami) return const [];
+    final selected = scope == null || scope.showsInformation
+        ? provider.selectedInformationMapEvent
+        : null;
     if (selected != null && InformationEventFillLayer.supports(selected)) {
       final information = InformationEventFillLayer(
         key: ValueKey(
@@ -3833,15 +3881,21 @@ class _QuakeMapViewState extends State<QuakeMapView> {
           _buildManualCencEstimate(context, report, information),
       ];
     }
-    final unifiedEvents = provider.unifiedEvents;
-    final infoKeys = unifiedEvents
+    final allUnifiedEvents = provider.unifiedEvents;
+    final infoKeys = allUnifiedEvents
         .where((e) => !e.isEew)
         .map(_informationFillKey)
         .toSet();
     _informationFillExtents.removeWhere((key, _) => !infoKeys.contains(key));
-    if (unifiedEvents.isEmpty) return const [];
+    if (allUnifiedEvents.isEmpty) return const [];
 
-    final mapEvents = provider.unifiedMapEvents;
+    // Phone views draw only their own events; desktop keeps every event.
+    final (unifiedEvents, mapEvents) = _scopedUnifiedEvents(
+      scope,
+      allUnifiedEvents,
+      provider.unifiedMapEvents,
+    );
+    if (unifiedEvents.isEmpty) return const [];
     final lpgmCandidates =
         unifiedEvents
             .map(provider.activeJmaLpgmFor)
@@ -5985,6 +6039,16 @@ class _QuakeMapViewState extends State<QuakeMapView> {
     return true;
   }
 
+  SeismicView? _lastScopeView;
+
+  /// Phone view switch: let the camera policy frame the new view's content.
+  void _onSeismicMapScope() {
+    final view = seismicMapScope.value?.view;
+    if (view == _lastScopeView) return;
+    _lastScopeView = view;
+    _queueCameraPolicyRefresh();
+  }
+
   void _queueCameraPolicyRefresh({bool force = false}) {
     if (!mounted) return;
     _cameraPolicyForce = _cameraPolicyForce || force;
@@ -6135,6 +6199,41 @@ class _QuakeMapViewState extends State<QuakeMapView> {
         force: true,
         minInterval: Duration.zero,
       );
+      return;
+    }
+
+    // Phone tsunami view (plan step 6): frame the bulletin's epicenter at a
+    // coastal scale instead of following EEW or information.
+    if (seismicMapScope.value?.showsTsunami ?? false) {
+      final now = DateTime.now();
+      final tsunami = [
+        provider.jmaTsunami,
+        provider.nmefcTsunami,
+        provider.ptwcTsunami,
+        provider.ntwcTsunami,
+        provider.incoisTsunami,
+        ...provider.additionalTsunamis,
+      ].whereType<TsunamiMessage>().where(
+        (m) =>
+            m.isDisplayableAt(now) &&
+            QuakeCalculator.isUsableMapCoordinate(
+              m.epicenterLat ?? double.nan,
+              m.epicenterLng ?? double.nan,
+            ),
+      ).fold<TsunamiMessage?>(
+        null,
+        (best, m) =>
+            best == null || m.grade.index > best.grade.index ? m : best,
+      );
+      if (tsunami != null) {
+        mapState.smartMoveToCenter(
+          LatLng(tsunami.epicenterLat!, tsunami.epicenterLng!),
+          zoom: 5.0,
+          sourceTag: 'policy-tsunami-${tsunami.source.name}-${tsunami.id}',
+          force: force,
+          minInterval: Duration.zero,
+        );
+      }
       return;
     }
 
@@ -7974,6 +8073,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
   void dispose() {
     _releaseNiedAuthority(repaint: false, clearCatalogue: true, reason: 'RQ/niedAuthority.release.dispose');
     _displayExpiryLifecycle?.dispose();
+    seismicMapScope.removeListener(_onSeismicMapScope);
     widget.weatherPlayback?.removeListener(_onWeatherPlaybackChanged);
     final previous = _previousWeatherPlayback;
     _previousWeatherPlayback = null;
@@ -8543,60 +8643,89 @@ class _QuakeMapViewState extends State<QuakeMapView> {
               mapOnly: false,
               hideWhen: ProbePainting.withoutStations,
               additionalHideWhen: ProbePainting.withoutNiedStations,
-              child: _buildNiedStationLayer(),
+              child: _seismicScopeGate(
+                (scope) => scope.showsStations,
+                _buildNiedStationLayer(),
+              ),
             ),
             RuntimePaintGate(
               mapOnly: false,
               hideWhen: ProbePainting.withoutStations,
               additionalHideWhen: ProbePainting.withoutKmaStations,
-              child: _buildKmaStationLayer(),
+              child: _seismicScopeGate(
+                (scope) => scope.showsStations,
+                _buildKmaStationLayer(),
+              ),
             ),
             RuntimePaintGate(
               mapOnly: false,
               hideWhen: ProbePainting.withoutStations,
-              child: _buildCwaStationLayer(),
+              child: _seismicScopeGate(
+                (scope) => scope.showsStations,
+                _buildCwaStationLayer(),
+              ),
             ),
             RuntimePaintGate(
               mapOnly: false,
               hideWhen: ProbePainting.withoutStations,
-              child: _buildPAlertStationLayer(),
+              child: _seismicScopeGate(
+                (scope) => scope.showsStations,
+                _buildPAlertStationLayer(),
+              ),
             ),
             RuntimePaintGate(
               mapOnly: false,
               hideWhen: ProbePainting.withoutStations,
-              child: _buildSeisJsStationLayer(),
+              child: _seismicScopeGate(
+                (scope) => scope.showsStations,
+                _buildSeisJsStationLayer(),
+              ),
             ),
             RuntimePaintGate(
               mapOnly: false,
               hideWhen: ProbePainting.withoutStations,
               additionalHideWhen: ProbePainting.withoutSnetStations,
-              child: _buildSnetStationLayer(),
+              child: _seismicScopeGate(
+                (scope) => scope.showsStations,
+                _buildSnetStationLayer(),
+              ),
             ),
             RuntimePaintGate(
               mapOnly: false,
               hideWhen: ProbePainting.withoutStations,
-              child: _buildFdsnStationLayer(),
+              child: _seismicScopeGate(
+                (scope) => scope.showsStations,
+                _buildFdsnStationLayer(),
+              ),
             ),
             Selector<QuakeProvider, (UsgsShakeMapFrame?, String?)>(
               selector: (context, provider) =>
                   (provider.shakeMapFrame, provider.usgsShakeMap.status),
-              builder: (context, value, child) => UsgsShakeMapLayer(
-                frame: value.$1,
-                status: value.$2,
-                showLegend: false,
+              builder: (context, value, child) => _seismicScopeGate(
+                (scope) => scope.showsInformation,
+                UsgsShakeMapLayer(
+                  frame: value.$1,
+                  status: value.$2,
+                  showLegend: false,
+                ),
               ),
             ),
             Selector<QuakeProvider, (UsgsDyfiFrame?, String?)>(
               selector: (_, provider) =>
                   (provider.dyfiMapFrame, provider.usgsDyfi.status),
-              builder: (_, value, _) =>
-                  UsgsDyfiLayer(frame: value.$1, status: value.$2),
+              builder: (_, value, _) => _seismicScopeGate(
+                (scope) => scope.showsInformation,
+                UsgsDyfiLayer(frame: value.$1, status: value.$2),
+              ),
             ),
             Selector<QuakeProvider, CencIrData?>(
               selector: (context, provider) => provider.cencIrData,
               builder: (context, irData, child) {
                 if (irData == null) return const SizedBox.shrink();
-                return CencIrLayer(data: irData);
+                return _seismicScopeGate(
+                  (scope) => scope.showsInformation,
+                  CencIrLayer(data: irData),
+                );
               },
             ),
             const UserLocationLayer(),
@@ -8610,7 +8739,10 @@ class _QuakeMapViewState extends State<QuakeMapView> {
               ]),
               builder: (context, child) {
                 final palertSources = _visiblePAlertSources();
-                return buildPAlertInferenceMapLayers(palertSources);
+                return _seismicScopeGate(
+                  (scope) => scope.showsStations,
+                  buildPAlertInferenceMapLayers(palertSources),
+                );
               },
             ),
             Selector<MapStateProvider, bool>(
@@ -8625,13 +8757,16 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                       return const SizedBox.shrink();
                     }
                     return _InferencePaintGate(
-                      child: Stack(
+                      child: _seismicScopeGate(
+                        (scope) => scope.showsStations,
+                        Stack(
                         children: [
                           _buildSourceCandidateRegionLayer(sourceEvent),
                           _buildNiedHypAlgorithmCandidateLayer(sourceEvent),
                           _buildEstimatedEpicenterMarkers(sourceEvent),
                           _buildSourceTriggerStationLayer(sourceEvent),
                         ],
+                      ),
                       ),
                     );
                   },
@@ -8642,7 +8777,9 @@ class _QuakeMapViewState extends State<QuakeMapView> {
               selector: (context, provider) => provider.unifiedEvents
                   .where((event) => event.isVolcanoEvent)
                   .toList(growable: false),
-              builder: (context, volcanoEvents, child) {
+              builder: (context, volcanoEvents, child) => _seismicScopeGate(
+                (scope) => !scope.showsTsunami,
+                Builder(builder: (context) {
                 // API-pushed volcano events (WHEWS etc.) are not
                 // tied to the JMA volcano-site overlay switch.
                 if (volcanoEvents.isNotEmpty) {
@@ -8665,9 +8802,12 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                     return VolcanoLayer(sites: _volcanoSites);
                   },
                 );
-              },
+                }),
+              ),
             ),
-            Selector<QuakeProvider, int>(
+            ValueListenableBuilder<SeismicMapScope?>(
+              valueListenable: seismicMapScope,
+              builder: (context, _, _) => Selector<QuakeProvider, int>(
               selector: (context, provider) => _unifiedMapUiSignature(provider),
               builder: (context, signature, child) {
                 final provider = context.read<QuakeProvider>();
@@ -8692,7 +8832,8 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                 final sasmexEvents = unifiedEvents
                     .where((event) => event.source == 'sasmex')
                     .toList(growable: false);
-                if (sasmexEvents.isNotEmpty) {
+                final scope = seismicMapScope.value;
+                if (sasmexEvents.isNotEmpty && (scope?.showsEew ?? true)) {
                   allLayers.add(SasmexMapLayer(
                     events: sasmexEvents,
                     nativeMask: provider.nativeWaveDisplay?.sasmexState,
@@ -8712,6 +8853,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                       blinkOn: _blinkNotifier.value,
                       blinkListenable: _blinkNotifier,
                       waveColor: _unifiedWaveColor,
+                      scope: scope,
                     ),
                   );
                 }
@@ -8720,6 +8862,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
 
                 return Stack(children: allLayers);
               },
+            ),
             ),
             Selector<QuakeProvider, int>(
               selector: (context, provider) => _unifiedMapUiSignature(provider),
@@ -8745,7 +8888,10 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                     )
                     .map(FssnCmtMarker.fromQuakeMessage)
                     .toList();
-                return FssnCmtLayer(markers: cmts);
+                return _seismicScopeGate(
+                  (scope) => scope.showsInformation,
+                  FssnCmtLayer(markers: cmts),
+                );
               },
             ),
             Selector<MapStateProvider, (QuakeMessage?, HistoryMapProduct)>(
@@ -8754,7 +8900,10 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                 mapProvider.selectedHistoryProduct,
               ),
               builder: (context, selection, child) {
-                return HistoryMarkerLayer(event: selection.$1);
+                return _seismicScopeGate(
+                  (scope) => scope.showsInformation,
+                  HistoryMarkerLayer(event: selection.$1),
+                );
               },
             ),
             Selector<
@@ -8800,7 +8949,9 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                     cwa == null) {
                   return const SizedBox.shrink();
                 }
-                return Stack(
+                return _seismicScopeGate(
+                  (scope) => scope.showsTsunami,
+                  Stack(
                   children: [
                     if (ptwc != null)
                       InternationalTsunamiLayer(
@@ -8858,6 +9009,7 @@ class _QuakeMapViewState extends State<QuakeMapView> {
                         tsunami: nmefc,
                       ),
                   ],
+                ),
                 );
               },
             ),

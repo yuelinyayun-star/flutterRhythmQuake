@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import '../../core/intensity_class.dart';
 import '../../models/quake_message.dart';
@@ -8,6 +9,7 @@ import '../../models/native_wave_frame.dart';
 import '../../models/unified_event_presentation.dart';
 import '../../models/unified_quake_data.dart';
 import '../../services/native_wave_display.dart';
+import '../../state/seismic_map_scope.dart';
 import 'wave_layer.dart';
 
 String unifiedMapLayerKey({
@@ -34,6 +36,7 @@ class UnifiedEventWaveLayers extends StatelessWidget {
     this.blinkListenable,
     this.userPosition,
     this.nativeWaves,
+    this.scope,
   });
   final List<UnifiedQuakeData> events;
   final List<QuakeMessage> mapEvents;
@@ -42,6 +45,11 @@ class UnifiedEventWaveLayers extends StatelessWidget {
   final ValueListenable<bool>? blinkListenable;
   final LatLng? userPosition;
   final ValueListenable<Map<UnifiedQuakeData, NativeWaveFrame>>? nativeWaves;
+
+  /// Phone seismic view (null on desktop: everything drawn as before).
+  /// Filters EEW / information by view, dims final or cancelled EEWs and
+  /// labels each epicenter with its stable number.
+  final SeismicMapScope? scope;
 
   Color _waveColorForEvent(UnifiedQuakeData event) {
     final estimated = estimatedEewIntensityValue(event);
@@ -93,10 +101,13 @@ class UnifiedEventWaveLayers extends StatelessWidget {
           ),
     };
     final productKeys = <String>{};
+    final labels = <Marker>[];
     for (var i = 0; i < count; i++) {
       final u = events[i];
       final qm = mapEvents[i];
       if (_separateSymbol(u, qm)) continue;
+      final scope = this.scope;
+      if (scope != null && !scope.includes(u)) continue;
       final key = unifiedMapLayerKey(
         source: qm.source,
         eventId: u.eventId,
@@ -112,8 +123,13 @@ class UnifiedEventWaveLayers extends StatelessWidget {
           (qm.source != QuakeSourceType.sasmex ||
               NativeWaveDisplay.sasmexEnabled);
       final color = _waveColorForEvent(u);
+      final dimmed = scope?.dims(u) ?? false;
+      final index = scope?.displayIndexOf(u);
+      if (index != null) {
+        labels.add(_indexLabel(qm, index, color, dimmed: dimmed));
+      }
       Widget layer(NativeWaveFrame? frame) => IgnorePointer(
-        child: QuakeWaveLayer(
+        child: _dim(dimmed, QuakeWaveLayer(
           key: ValueKey('unified_$key'),
           event: qm,
           showWaves: u.isEew && (!native || frame != null),
@@ -124,7 +140,7 @@ class UnifiedEventWaveLayers extends StatelessWidget {
           blinkOn: u.isEew ? blinkOn : true,
           blinkListenable: u.isEew ? blinkListenable : null,
           sWaveColor: color,
-        ),
+        )),
       );
       if (native) {
         animated![layers.length] = (frames) => layer(frames[u]);
@@ -132,6 +148,9 @@ class UnifiedEventWaveLayers extends StatelessWidget {
       } else {
         layers.add(layer(null));
       }
+    }
+    if (labels.isNotEmpty) {
+      layers.add(IgnorePointer(child: MarkerLayer(markers: labels)));
     }
     if (source == null) return Stack(children: layers);
     return ValueListenableBuilder<Map<UnifiedQuakeData, NativeWaveFrame>>(
@@ -145,4 +164,39 @@ class UnifiedEventWaveLayers extends StatelessWidget {
       },
     );
   }
+
+  static Widget _dim(bool dimmed, Widget child) =>
+      dimmed ? Opacity(opacity: .45, child: child) : child;
+
+  static Marker _indexLabel(
+    QuakeMessage qm,
+    int index,
+    Color color, {
+    required bool dimmed,
+  }) => Marker(
+    point: LatLng(qm.latitude, qm.longitude),
+    width: 22,
+    height: 22,
+    alignment: const Alignment(1.6, -1.6),
+    child: Opacity(
+      opacity: dimmed ? .5 : 1,
+      child: Container(
+        key: ValueKey('eew_map_index_$index'),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: const Color(0xE6121318),
+          shape: BoxShape.circle,
+          border: Border.all(color: color, width: 1.5),
+        ),
+        child: Text(
+          '$index',
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 11,
+            fontWeight: FontWeight.bold,
+          ),
+        ),
+      ),
+    ),
+  );
 }

@@ -12,6 +12,7 @@ import '../providers/quake_provider.dart';
 import 'active_alerts.dart';
 import 'earthquake_information.dart';
 import 'other_information.dart';
+import 'seismic_map_scope.dart';
 import 'seismic_view_controller.dart';
 import 'shake_detection_state.dart';
 import 'tsunami_state.dart';
@@ -63,6 +64,24 @@ class SeismicFeed extends ChangeNotifier {
     _lastView = controller.view;
     _syncSelection();
     _timer = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
+    _publishMapScope();
+  }
+
+  /// Every listener notification also refreshes what the map draws.
+  @override
+  void notifyListeners() {
+    _publishMapScope();
+    super.notifyListeners();
+  }
+
+  void _publishMapScope() {
+    seismicMapScope.value = SeismicMapScope(
+      view: controller.view,
+      indices: {
+        for (final a in _alerts.snapshot.alerts)
+          if (a.displayIndex != null) a.key: a.displayIndex!,
+      },
+    );
   }
 
   final QuakeProvider _quake;
@@ -306,6 +325,7 @@ class SeismicFeed extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    seismicMapScope.value = null;
     _timer?.cancel();
     _quake.removeListener(_onQuake);
     _quake.jmaTsunamiListenable.removeListener(_onTsunami);
