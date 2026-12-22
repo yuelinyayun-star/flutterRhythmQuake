@@ -33,6 +33,21 @@ class SeismicViewSettings {
   final bool switchOnInformationUpdate;
   final bool switchOnTsunamiUpdate;
 
+  SeismicViewSettings copyWith({
+    bool? switchOnEewAnnounce,
+    bool? switchOnShakeDetect,
+    bool? switchOnInformationUpdate,
+    bool? switchOnTsunamiUpdate,
+  }) => SeismicViewSettings(
+    switchOnEewAnnounce: switchOnEewAnnounce ?? this.switchOnEewAnnounce,
+    switchOnShakeDetect: switchOnShakeDetect ?? this.switchOnShakeDetect,
+    switchOnInformationUpdate:
+        switchOnInformationUpdate ?? this.switchOnInformationUpdate,
+    switchOnTsunamiUpdate: switchOnTsunamiUpdate ?? this.switchOnTsunamiUpdate,
+    manualHold: manualHold,
+    tsunamiEntryAfterClear: tsunamiEntryAfterClear,
+  );
+
   /// After a manual switch, only the highest priority (new or upgraded EEW,
   /// warning-level tsunami) may take the view away for this long.
   final Duration manualHold;

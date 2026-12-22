@@ -73,6 +73,19 @@ class MobileSeismicViews extends StatelessWidget {
           fit: StackFit.expand,
           children: [
             Positioned.fill(child: body),
+            // ② tsunami entry (plan section 4): while a bulletin is in
+            // force, the information view links to the tsunami view.
+            if (view == SeismicView.information && feed.tsunamiActive)
+              Positioned(
+                top: MediaQuery.paddingOf(context).top + top,
+                left: 12,
+                child: MobileTsunamiHint(
+                  grade: feed.tsunamiGrade,
+                  prominent: false,
+                  label: '查看海啸',
+                  onTap: () => feed.selectView(SeismicView.tsunami),
+                ),
+              ),
             Positioned(
               top: MediaQuery.paddingOf(context).top + _switcherTop,
               left: 0,
@@ -167,11 +180,15 @@ class MobileTsunamiHint extends StatelessWidget {
     required this.grade,
     required this.prominent,
     required this.onTap,
+    this.label,
   });
 
   final TsunamiGrade grade;
   final bool prominent;
   final VoidCallback onTap;
+
+  /// Overrides the default "(grade) in force" text.
+  final String? label;
 
   @override
   Widget build(BuildContext context) {
@@ -202,7 +219,7 @@ class MobileTsunamiHint extends StatelessWidget {
               ),
               const SizedBox(width: 6),
               Text(
-                '${tsunamiGradeLabel(grade)}生效中',
+                label ?? '${tsunamiGradeLabel(grade)}生效中',
                 style: TextStyle(
                   color: prominent ? Colors.black : Colors.white,
                   fontSize: prominent ? 13 : 11,

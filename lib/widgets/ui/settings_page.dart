@@ -1,3 +1,5 @@
+import '../../state/seismic_view_settings_store.dart';
+import '../../state/seismic_view_controller.dart' show SeismicViewSettings;
 import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui';
@@ -1972,6 +1974,10 @@ class _SettingsPageState extends State<SettingsPage>
               ],
               _buildHideGridOnEewSwitch(),
               const _SettingsDivider(),
+              if (UiScale.isPhone(context)) ...[
+                ..._buildSeismicViewSwitches(),
+                const _SettingsDivider(),
+              ],
               _buildSideInfoAutoShowSwitch(),
               const _SettingsDivider(),
               _buildTsunamiSidebarSwitch(),
@@ -4185,6 +4191,70 @@ class _SettingsPageState extends State<SettingsPage>
       ),
     ),
   );
+
+  /// Phone seismic section: which events may switch between the live,
+  /// information and tsunami views (plan rule 15). Off = a badge only.
+  List<Widget> _buildSeismicViewSwitches() {
+    unawaited(SeismicViewSettingsStore.load());
+    Widget row({
+      required String title,
+      required String subtitle,
+      required IconData icon,
+      required bool Function(SeismicViewSettings s) value,
+      required void Function(bool v) onChanged,
+    }) => ValueListenableBuilder<SeismicViewSettings>(
+      valueListenable: SeismicViewSettingsStore.notifier,
+      builder: (context, settings, _) => _buildSettingRow(
+        title: title,
+        subtitle: subtitle,
+        leading: icon,
+        control: Align(
+          alignment: Alignment.centerRight,
+          child: Switch(
+            value: value(settings),
+            activeThumbColor: _accentColor,
+            activeTrackColor: _accentColor.withValues(alpha: 0.38),
+            inactiveThumbColor: Colors.white70,
+            inactiveTrackColor: Colors.white24,
+            onChanged: onChanged,
+          ),
+        ),
+      ),
+    );
+    return [
+      row(
+        title: '预警时切换到即时',
+        subtitle: '新预警第一报或升级时切到「即时」；关闭后只显示提醒点',
+        icon: Icons.notifications_active_outlined,
+        value: (s) => s.switchOnEewAnnounce,
+        onChanged: (v) => SeismicViewSettingsStore.update(eew: v),
+      ),
+      const _SettingsDivider(),
+      row(
+        title: '摇晃检测时切换到即时',
+        subtitle: '新检测到摇晃或等级上升时切到「即时」',
+        icon: Icons.sensors_outlined,
+        value: (s) => s.switchOnShakeDetect,
+        onChanged: (v) => SeismicViewSettingsStore.update(shake: v),
+      ),
+      const _SettingsDivider(),
+      row(
+        title: '情报更新时切换到情报',
+        subtitle: '收到新的地震情报时切到「情报」并选中该地震',
+        icon: Icons.article_outlined,
+        value: (s) => s.switchOnInformationUpdate,
+        onChanged: (v) => SeismicViewSettingsStore.update(information: v),
+      ),
+      const _SettingsDivider(),
+      row(
+        title: '海啸信息时切换到海啸',
+        subtitle: '海啸报发布、升级或更新时切到「海啸」',
+        icon: Icons.waves,
+        value: (s) => s.switchOnTsunamiUpdate,
+        onChanged: (v) => SeismicViewSettingsStore.update(tsunami: v),
+      ),
+    ];
+  }
 
   Widget _buildSideInfoAutoShowSwitch() {
     return _buildSettingRow(

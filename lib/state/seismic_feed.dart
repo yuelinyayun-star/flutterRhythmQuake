@@ -13,6 +13,7 @@ import 'active_alerts.dart';
 import 'earthquake_information.dart';
 import 'other_information.dart';
 import 'seismic_map_scope.dart';
+import 'seismic_view_settings_store.dart';
 import 'station_shake_detections.dart';
 import 'seismic_view_controller.dart';
 import 'shake_detection_state.dart';
@@ -41,14 +42,13 @@ class SeismicFeed extends ChangeNotifier {
     required this.localIntensity,
     this.otherInformation,
     ActiveAlertSelector? selector,
-    SeismicViewSettings settings = const SeismicViewSettings(),
     DateTime Function()? clock,
     this.shakeThreshold = ShakeLevel.medium,
   }) : _clock = clock ?? DateTime.now,
        _alerts = ActiveAlertsTracker(
          select: selector ?? fallbackActiveAlertSelector,
        ),
-       controller = SeismicViewController(settings: settings, clock: clock) {
+       controller = SeismicViewController(clock: clock) {
     _quake.addListener(_onQuake);
     _quake.jmaTsunamiListenable.addListener(_onTsunami);
     _quake.internationalTsunamiListenable.addListener(_onTsunami);
@@ -56,6 +56,9 @@ class SeismicFeed extends ChangeNotifier {
     _map.addListener(_onMap);
     _shake.addListener(_onShake);
     stationShakeDetections.addListener(_onShake);
+    SeismicViewSettingsStore.notifier.addListener(_onSettings);
+    _onSettings();
+    unawaited(SeismicViewSettingsStore.load());
     otherInformation?.addListener(_onOther);
     _seenOther.addAll(otherInformation?.value.map((i) => i.signature) ?? []);
     _syncAlerts();
@@ -198,6 +201,11 @@ class SeismicFeed extends ChangeNotifier {
       _afterViewChange();
     }
     return hasNew || upgrade || !identical(before, snapshot);
+  }
+
+  void _onSettings() {
+    final stored = SeismicViewSettingsStore.notifier.value;
+    controller.settings = stored.copyWith();
   }
 
   void _onOther() {
@@ -344,6 +352,7 @@ class SeismicFeed extends ChangeNotifier {
     _map.removeListener(_onMap);
     _shake.removeListener(_onShake);
     stationShakeDetections.removeListener(_onShake);
+    SeismicViewSettingsStore.notifier.removeListener(_onSettings);
     otherInformation?.removeListener(_onOther);
     super.dispose();
   }
